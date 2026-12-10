@@ -14,12 +14,16 @@ from __future__ import annotations
 
 import csv
 import json
+import os
 from pathlib import Path
 from typing import Any
 
+from built_once import built_once
 from state_store_support import seed_state
 
 from autoscout.pipeline import run_pipeline
+from autoscout.state_store import JSON_BACKEND
+from autoscout.state_store import STATE_BACKEND_ENV
 
 RUN_DATE = "2026-08-15"
 
@@ -424,6 +428,20 @@ EXPECTED_EVIDENCE_THRESHOLD = 5
 # ---------------------------------------------------------------------------
 
 
+def _built_run(tmp_path: Path) -> Path:
+    """The output directory of the fixture's pipeline run.
+
+    Every test only reads the run's output files. On the JSON backend the run
+    is built once per process and the tests read that one directory (#1341);
+    the output holds no path of the directory it was built in. Under SQLite
+    the state lives in the test's own database, so each test runs it.
+    """
+    if os.environ.get(STATE_BACKEND_ENV, JSON_BACKEND) == JSON_BACKEND:
+        return built_once("test_issue_327:fixture-run", _build_fixture) / "run"
+    output_dir, _state_dir = _build_fixture(tmp_path)
+    return output_dir
+
+
 def _load_review(output_dir: Path) -> Any:
     with (output_dir / "search-optimization-review.json").open(encoding="utf-8") as f:
         return json.load(f)
@@ -457,7 +475,7 @@ class TestIssue327OptimizationMetricsTests:
     # ------------------------------------------------------------------
 
     def test_schema_and_identity(self, tmp_path: Path) -> None:
-        output_dir, _state_dir = _build_fixture(tmp_path)
+        output_dir = _built_run(tmp_path)
         review = _load_review(output_dir)
         assert review["schema_version"] == 4
         assert review["artifact_type"] == "search-optimization-review"
@@ -472,7 +490,7 @@ class TestIssue327OptimizationMetricsTests:
     # ------------------------------------------------------------------
 
     def test_eligible_recall(self, tmp_path: Path) -> None:
-        output_dir, _state_dir = _build_fixture(tmp_path)
+        output_dir = _built_run(tmp_path)
         review = _load_review(output_dir)
         assert review["metrics"]["eligible_recall"] == EXPECTED_ELIGIBLE_RECALL
 
@@ -481,7 +499,7 @@ class TestIssue327OptimizationMetricsTests:
     # ------------------------------------------------------------------
 
     def test_cohort_coverage(self, tmp_path: Path) -> None:
-        output_dir, _state_dir = _build_fixture(tmp_path)
+        output_dir = _built_run(tmp_path)
         review = _load_review(output_dir)
         cov = review["metrics"]["cohort_coverage"]
         assert cov["rank_25"] == EXPECTED_COVERAGE_RANK_25
@@ -492,7 +510,7 @@ class TestIssue327OptimizationMetricsTests:
     # ------------------------------------------------------------------
 
     def test_density(self, tmp_path: Path) -> None:
-        output_dir, _state_dir = _build_fixture(tmp_path)
+        output_dir = _built_run(tmp_path)
         review = _load_review(output_dir)
         den = review["metrics"]["density"]
         assert den["rank_25"] == EXPECTED_DENSITY_RANK_25
@@ -503,7 +521,7 @@ class TestIssue327OptimizationMetricsTests:
     # ------------------------------------------------------------------
 
     def test_diversity(self, tmp_path: Path) -> None:
-        output_dir, _state_dir = _build_fixture(tmp_path)
+        output_dir = _built_run(tmp_path)
         review = _load_review(output_dir)
         div = review["metrics"]["diversity"]
         assert div["rank_25"]["canonical"] == EXPECTED_DIVERSITY_RANK_25_CANONICAL
@@ -516,7 +534,7 @@ class TestIssue327OptimizationMetricsTests:
     # ------------------------------------------------------------------
 
     def test_median_ranks(self, tmp_path: Path) -> None:
-        output_dir, _state_dir = _build_fixture(tmp_path)
+        output_dir = _built_run(tmp_path)
         review = _load_review(output_dir)
         assert review["metrics"]["median_ranks"] == EXPECTED_MEDIAN_RANKS
 
@@ -525,7 +543,7 @@ class TestIssue327OptimizationMetricsTests:
     # ------------------------------------------------------------------
 
     def test_workload(self, tmp_path: Path) -> None:
-        output_dir, _state_dir = _build_fixture(tmp_path)
+        output_dir = _built_run(tmp_path)
         review = _load_review(output_dir)
         wl = review["metrics"]["workload"]
 
@@ -563,7 +581,7 @@ class TestIssue327OptimizationMetricsTests:
     # ------------------------------------------------------------------
 
     def test_warnings(self, tmp_path: Path) -> None:
-        output_dir, _state_dir = _build_fixture(tmp_path)
+        output_dir = _built_run(tmp_path)
         review = _load_review(output_dir)
         assert review["metrics"]["warnings"] == EXPECTED_WARNINGS
 
@@ -572,7 +590,7 @@ class TestIssue327OptimizationMetricsTests:
     # ------------------------------------------------------------------
 
     def test_evidence_labels(self, tmp_path: Path) -> None:
-        output_dir, _state_dir = _build_fixture(tmp_path)
+        output_dir = _built_run(tmp_path)
         review = _load_review(output_dir)
         metrics = review["metrics"]
         ec = metrics["evidence_classification"]
@@ -596,7 +614,7 @@ class TestIssue327OptimizationMetricsTests:
     # ------------------------------------------------------------------
 
     def test_examples(self, tmp_path: Path) -> None:
-        output_dir, _state_dir = _build_fixture(tmp_path)
+        output_dir = _built_run(tmp_path)
         review = _load_review(output_dir)
         examples = review["examples"]
 
@@ -632,7 +650,7 @@ class TestIssue327OptimizationMetricsTests:
     # ------------------------------------------------------------------
 
     def test_false_negative_audit(self, tmp_path: Path) -> None:
-        output_dir, _state_dir = _build_fixture(tmp_path)
+        output_dir = _built_run(tmp_path)
         review = _load_review(output_dir)
         fn_audit = review["false_negative_audit"]
 
@@ -647,7 +665,7 @@ class TestIssue327OptimizationMetricsTests:
     # ------------------------------------------------------------------
 
     def test_markdown_completeness(self, tmp_path: Path) -> None:
-        output_dir, _state_dir = _build_fixture(tmp_path)
+        output_dir = _built_run(tmp_path)
         review = _load_review(output_dir)
         md = _load_markdown(output_dir)
 
@@ -683,7 +701,7 @@ class TestIssue327OptimizationMetricsTests:
     # ------------------------------------------------------------------
 
     def test_artifact_agreement(self, tmp_path: Path) -> None:
-        output_dir, _state_dir = _build_fixture(tmp_path)
+        output_dir = _built_run(tmp_path)
         review = _load_review(output_dir)
         md = _load_markdown(output_dir)
 
@@ -783,7 +801,7 @@ class TestIssue327OptimizationMetricsTests:
     # ------------------------------------------------------------------
 
     def test_canonical_unchanged(self, tmp_path: Path) -> None:
-        output_dir, _state_dir = _build_fixture(tmp_path)
+        output_dir = _built_run(tmp_path)
         with (output_dir / "editor-facing.csv").open(encoding="utf-8", newline="") as handle:
             rows = list(csv.DictReader(handle))
         assert len(rows) == 55
@@ -799,7 +817,7 @@ class TestIssue327OptimizationMetricsTests:
     # ------------------------------------------------------------------
 
     def test_preserves_326_contract(self, tmp_path: Path) -> None:
-        output_dir, _state_dir = _build_fixture(tmp_path)
+        output_dir = _built_run(tmp_path)
         review = _load_review(output_dir)
 
         assert review["ordering_method"]["kind"] == "deterministic lexicographic"
@@ -836,7 +854,7 @@ class TestIssue327OptimizationMetricsTests:
         The first is the decisive peer explanation and the second is a
         summary naming the decisive factor.
         """
-        output_dir, _state_dir = _build_fixture(tmp_path)
+        output_dir = _built_run(tmp_path)
         review = _load_review(output_dir)
 
         # Find candidates that cross >=7 peers.

@@ -398,6 +398,17 @@ def _read_project(repo_root: Path) -> dict[str, Any] | None:
     return project if isinstance(project, dict) else None
 
 
+def setup_extras(repo_root: Path) -> tuple[str, ...]:
+    """The extras ``./scripts/setup-venv`` installs by default: those this gate keeps on the machine (#1247).
+
+    The packages are read from the checkout's current ``.venv`` (none when
+    there is none or it cannot list them) and the extras remembered here.
+    """
+    venv = ServerVenv(repo_root)
+    installed = (venv.installed() if venv.exists() else None) or {}
+    return environment_plan(_read_project(repo_root) or {}, installed, remembered_extras(repo_root)).extras
+
+
 def package_changes(before: Mapping[str, str], after: Mapping[str, str]) -> list[dict[str, str]]:
     """Each package whose version changed, appeared or went away; ``""`` stands for absent."""
     old = {package_key(name): (name, version) for name, version in before.items()}
@@ -643,6 +654,10 @@ UNCHECKED_MANUAL_RUN_LINE = (
 KIRKUS_SKIPPED_UNCHECKED_LINE = (
     "Сбор Kirkus не запущен: эта версия кода не проходила проверку на этом сервере. "
     "Ночной поиск проверит код и сам соберёт Kirkus."
+)
+AMAZON_SKIPPED_UNCHECKED_LINE = (
+    "Сбор списков Amazon не запущен: эта версия кода не проходила проверку на этом сервере. "
+    "Пропущенные списки соберёт ручной запуск после проверки."
 )
 
 

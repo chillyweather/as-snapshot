@@ -17,6 +17,7 @@ import threading
 from pathlib import Path
 from typing import Any
 
+import pytest
 from adjudication_test_support import AUTHOR
 from adjudication_test_support import OPERATION_DATE
 from adjudication_test_support import TITLE
@@ -50,6 +51,11 @@ from autoscout.grounded_description import REASON_FEWER_THAN_TWO
 from autoscout.grounded_description import canonicalize_url
 from autoscout.json_io import read_json
 from autoscout.russian_workflow import completion_message
+
+# These tests drive the Codex CLI path, so the adjudication pin is on the Codex CLI
+# whatever the repository pin names (#1065): on another backend the adapter
+# would build a client that ignores the runner seam.
+pytestmark = pytest.mark.usefixtures("pin_on_codex_cli")
 
 # A guess from the title that clears the depth floor: two sentences, more
 # than 200 characters. No rule selected this shape before the issue.

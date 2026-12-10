@@ -11,6 +11,7 @@ import errno
 import hashlib
 import json
 import os
+import stat
 import tempfile
 import uuid
 from collections.abc import Iterator
@@ -571,7 +572,8 @@ class WeeklyReportStore:
             except OSError:
                 had_error = True
                 continue
-            if path.is_file():
+            # The status just read says whether it is a regular file: no second stat (#1341).
+            if stat.S_ISREG(stat_result.st_mode):
                 signatures[artifact.name] = _stat_signature(stat_result)
         return signatures, had_error
 

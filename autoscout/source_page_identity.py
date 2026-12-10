@@ -2,10 +2,16 @@
 
 from __future__ import annotations
 
+import copy
+import functools
 import html
-import json
 import re
+import threading
+import weakref
+from collections import OrderedDict
 from collections.abc import Callable
+from collections.abc import Collection
+from collections.abc import Hashable
 from collections.abc import Mapping
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -18,14 +24,24 @@ from typing import ClassVar
 from typing import Literal
 from typing import TypeVar
 from urllib.parse import parse_qs
+from urllib.parse import parse_qsl
 from urllib.parse import unquote
 from urllib.parse import urljoin
 from urllib.parse import urlsplit
 
+from autoscout.author_spans import AUTHOR_MARKER_RE
+from autoscout.author_spans import marked_byline_grounding_primary
 from autoscout.http_evidence import validate_head_404_fallback_declaration
 from autoscout.isbn_author_verification import verified_author
+from autoscout.kept_within import kept_within
+from autoscout.kept_within import size_of
+from autoscout.list_page_run import book_level_link
+from autoscout.list_page_run import entry_book_link
 from autoscout.ranking_author_policy import ranking_row_author_required
 from autoscout.ranking_author_policy import validate_ranking_author_optional_declaration
+from autoscout.ranking_contributors import RankingContributorDeclaration
+from autoscout.ranking_contributors import ranking_contributors_declared
+from autoscout.ranking_contributors import validate_ranking_contributor_declaration
 from autoscout.ranking_detail_route import RankingDetailRoute
 from autoscout.ranking_detail_route import ranking_detail_fields_from_html
 from autoscout.ranking_detail_route import ranking_detail_requested_fields
@@ -38,8 +54,10 @@ from autoscout.ranking_identity import ranking_identity_declared
 from autoscout.ranking_identity import validate_ranking_identity_declaration
 from autoscout.ranking_request import validate_ranking_request_declaration
 from autoscout.ranking_response import validate_ranking_response_declaration
+from autoscout.source_metadata import PAGE_CATEGORY_ALLOWLIST_FIELD
+from autoscout.source_metadata import PAGE_CATEGORY_HEADING_MISSING
 from autoscout.source_metadata import RANKING_RANK_SOURCES
-from autoscout.source_proposals import normalize_source_identity
+from autoscout.source_proposals import page_identity
 from autoscout.source_week_freshness import source_week_freshness_error
 
 _VOID_TAGS: set[str] = {
@@ -274,6 +292,101 @@ def _normalize_whitespace(text: str) -> str:
     return re.sub(r"\s+", " ", text).strip()
 
 
+# Query parameters an Audible chart product link may lose without naming
+# another book (Issue #1065).  Every name was seen on the Audible chart
+# captures (tests/fixtures/issue-411-retained-run,
+# tests/fixtures/issue-432-chart-baseline and the model-qualification
+# benchmark), where it varies per page load or chart slot while the /pd/ path
+# names the book.  Names compare exactly, case included, because the captures
+# spell both ``pageLoadId`` and ``ref_pageloadid``.  Add a name only when an
+# Audible capture shows it is tracking.  The allowance is for Audible chart
+# entries only: on other sites a parameter such as ``id`` names the book
+# (Hugendubel's ``/de/product?id=<ISBN>``).
+TRACKING_QUERY_PARAMETERS = frozenset(
+    {"ref", "ref_pageloadid", "pf_rd_p", "pf_rd_r", "plink", "pageLoadId", "creativeId"}
+)
+
+
+def link_without_tracking(link: str) -> str | None:
+    """*link* without its query and fragment, when its query holds only known tracking parameters.
+
+    ``None`` when the query carries any other parameter, or cannot be parsed:
+    that parameter may name the book, so the bare link must not stand for it.
+    An empty query, a fragment alone included, has nothing to check.
+    """
+    try:
+        query = urlsplit(link).query
+        pairs = parse_qsl(query, keep_blank_values=True, strict_parsing=True) if query else []
+    except ValueError:
+        return None
+    for name, _value in pairs:
+        if name not in TRACKING_QUERY_PARAMETERS:
+            return None
+    return re.split(r"[?#]", link, maxsplit=1)[0]
+
+
+def _www_toggled(url: str) -> str:
+    """*url* with a leading ``www.`` added to or removed from its host, as text, never raising."""
+    scheme, separator, rest = url.partition("://")
+    if not separator:
+        return url
+    netloc, slash, path = rest.partition("/")
+    toggled = netloc[4:] if netloc.casefold().startswith("www.") else "www." + netloc
+    return f"{scheme}://{toggled}{slash}{path}"
+
+
+@functools.lru_cache(maxsize=8)
+def _audible_chart_product_hrefs(html_content: str, source_page: str) -> tuple[str, ...]:
+    """The product link of every ranked Audible chart entry; cached, as a gate checks every row of one page.
+
+    An entry is ranked when its text starts with a rank, as
+    :func:`audible_chart_ranks` reads it; a product link elsewhere on the page,
+    such as a featured title in the navigation, is not a chart row.
+    """
+    return _ranked_audible_product_hrefs(audible_chart_entries(html_content, source_page))
+
+
+def _ranked_audible_product_hrefs(entries: list[tuple[str, str, str]]) -> tuple[str, ...]:
+    return tuple(
+        href
+        for href, _anchor, context in entries
+        if "/pd/" in href and re.match(r"\d{1,3}(?:\.|\D)", normalize_visible_text(context))
+    )
+
+
+def audible_chart_hrefs_for_bare_url(
+    html_content: str, source_page: str, evidence_url: str, *, parsed: ParsedCapture | None = None
+) -> tuple[str, ...]:
+    """The chart entry links *evidence_url* stands for once their tracking parameters are removed (Issue #1065).
+
+    DeepSeek returns an Audible product link without its ``?ref=...`` tracking
+    parameters.  *evidence_url* qualifies only when it has no query or
+    fragment of its own and names a ``/pd/`` product path; it is resolved
+    against *source_page* and compared with and without ``www.``.  It is
+    matched only against the product link of a ranked chart entry, never
+    against any other link on the page, and only when that link's query holds
+    nothing but :data:`TRACKING_QUERY_PARAMETERS`.  The links are returned
+    sorted; an empty tuple means no match.  A malformed URL matches nothing.
+    *parsed*, when given, is the pass's capture of this page (Issue #718);
+    without it the chart rows are read once per page and kept.
+    """
+    if not evidence_url or "?" in evidence_url or "#" in evidence_url:
+        return ()
+    try:
+        absolute = urljoin(source_page, evidence_url)
+        if "/pd/" not in urlsplit(absolute).path:
+            return ()
+    except ValueError:
+        return ()
+    wanted = {absolute, _www_toggled(absolute)}
+    hrefs = (
+        _ranked_audible_product_hrefs(audible_chart_entries(html_content, source_page, parsed=parsed))
+        if parsed is not None
+        else _audible_chart_product_hrefs(html_content, source_page)
+    )
+    return tuple(sorted(href for href in hrefs if link_without_tracking(href) in wanted))
+
+
 def normalize_visible_text(text: str) -> str:
     """Normalize parsed/unescaped visible text for deterministic matching."""
     return _normalize_whitespace(text).casefold()
@@ -288,15 +401,6 @@ LINK_KIND_AUTHOR = "author"
 LINK_KIND_NAVIGATION = "navigation"
 
 
-# Explicit primary-author marker prefixes, matched against visible entry
-# context after the title/rank/action labels are stripped. The collector uses
-# the stricter colon form below for anchor text so titles containing ``By`` do
-# not become author links; the feasibility seam uses this broader locale-aware
-# form for visible marker runs.
-AUTHOR_MARKER_RE = re.compile(
-    r"^\s*(?:(?:by|von|par)\s*:?\s+|(?:от|de|di|author)\s*:\s*|автор\s*:\s*)",
-    flags=re.IGNORECASE,
-)
 # Anchor text has no surrounding structural evidence. Requiring the explicit
 # colon form for marker links prevents a valid title such as ``By the River``
 # from being classified as an author link.
@@ -804,7 +908,7 @@ def amazon_charts_entries(
 
 def amazon_charts_ranks(html_content: str, source_page: str) -> list[int]:
     """Return Amazon Charts block ranks in document order."""
-    return [block.rank for block in _amazon_charts_blocks(html_content, source_page)]
+    return [block.rank for block in capture_for(html_content, source_page, None).amazon_charts_blocks()]
 
 
 def amazon_charts_mention_is_grounded(
@@ -851,8 +955,18 @@ def _parse(markup: str) -> _VisibleTextCollector:
 _T = TypeVar("_T")
 
 
-def _source_key(source: Mapping[str, Any]) -> str:
-    return json.dumps(source, sort_keys=True, default=repr)
+def _source_key(value: Any) -> Hashable:
+    """A declaration as a cache key: each part by its type and content, so a list and a tuple differ.
+
+    A declaration's validator tells a list from a tuple, so two declarations
+    that read alike in JSON may still get different answers. Mappings are
+    keyed by content, whatever the order of their keys.
+    """
+    if isinstance(value, Mapping):
+        return (type(value), frozenset((_source_key(key), _source_key(item)) for key, item in value.items()))
+    if isinstance(value, list | tuple):
+        return (type(value), tuple(_source_key(item) for item in value))
+    return (type(value), repr(value))
 
 
 class ParsedCapture:
@@ -862,30 +976,66 @@ class ParsedCapture:
     every mention's grounding check, so a page with N entries is parsed once
     per kind rather than N times. Every result is a pure function of the
     markup, the source page URL, and the declaration it is keyed by, so reuse
-    cannot change a grounding decision. It lives for one page in one pass and
-    is never stored.
+    cannot change a grounding decision, and no caller changes a result it
+    reads. ``recent_capture`` keeps the captures of the last few pages, so a
+    page validated again, entry by entry or in another pass, is not parsed
+    again (#1341).
     """
 
-    def __init__(self, html_content: str, source_page: str = "") -> None:
+    def __init__(self, html_content: str, source_page: str = "", *, _page: ParsedCapture | None = None) -> None:
         self.html_content = html_content
         self.source_page = source_page
         self._results: dict[tuple[Any, ...], Any] = {}
+        # The page's own capture, which ``recent_capture`` may keep: what
+        # this capture keeps (a section, a detail page) counts against it.
+        # A weak reference, and none on the page's own capture, so no
+        # capture is part of a reference cycle: it is freed as soon as it is
+        # let go, not when the cycle collector next runs.
+        self._page = None if _page is None else weakref.ref(_page)
+        self._recent_key: tuple[str, str] | None = None
+        self._kept_bytes = 0
 
     def _once(self, key: tuple[Any, ...], build: Callable[[], _T]) -> _T:
         if key not in self._results:
-            self._results[key] = build()
-        result: _T = self._results[key]
-        return result
+            result = build()
+            self._results[key] = result
+            # A page that is gone is no longer among the recent captures.
+            page = self._page_capture()
+            if page is not None:
+                page._grew(key, result)
+        found: _T = self._results[key]
+        return found
+
+    def _page_capture(self) -> ParsedCapture | None:
+        return self if self._page is None else self._page()
+
+    def _grew(self, key: tuple[Any, ...], result: object) -> None:
+        """Count a new parse of this page against what ``recent_capture`` may keep, and stop keeping a heavy page."""
+        if self._recent_key is None:
+            return
+        weight = size_of(key, result.html_content if isinstance(result, ParsedCapture) else result)
+        with _RECENT_LOCK:
+            self._kept_bytes += weight
+            if self._kept_bytes > _CAPTURE_BYTES and self._recent_key is not None:
+                if _RECENT_CAPTURES.get(self._recent_key) is self:
+                    del _RECENT_CAPTURES[self._recent_key]
+                self._recent_key = None
 
     def subpage(self, markup: str) -> ParsedCapture:
         """Return the capture of another page of the same pass, such as a detail page."""
-        return self._once(("subpage", markup), lambda: ParsedCapture(markup, self.source_page))
+        return self._once(
+            ("subpage", markup), lambda: ParsedCapture(markup, self.source_page, _page=self._page_capture())
+        )
 
     def visible_text(self) -> _VisibleTextCollector:
         return self._once(("visible_text",), lambda: _parse(self.html_content))
 
-    def entry_blocks(self) -> _EntryBlockCollector:
-        return self._once(("entry_blocks",), lambda: _entry_blocks(self.html_content, self.source_page))
+    def entry_blocks(self, entry_scope_selector: str = "") -> _EntryBlockCollector:
+        """Return the page's entry blocks; with a declared scope, only its entry rows, each one block."""
+        return self._once(
+            ("entry_blocks", entry_scope_selector),
+            lambda: _entry_blocks(self.html_content, self.source_page, entry_scope_selector),
+        )
 
     def amazon_charts_blocks(self) -> list[_AmazonChartsBlock]:
         return self._once(("amazon_charts_blocks",), lambda: _amazon_charts_blocks(self.html_content, self.source_page))
@@ -915,7 +1065,11 @@ class ParsedCapture:
 
         def build() -> ParsedCapture | None:
             section_html = entry_section_html(self.html_content, section_heading)
-            return None if section_html is None else ParsedCapture(section_html, self.source_page)
+            return (
+                None
+                if section_html is None
+                else ParsedCapture(section_html, self.source_page, _page=self._page_capture())
+            )
 
         return self._once(("section", section_heading), build)
 
@@ -937,13 +1091,57 @@ class ParsedCapture:
         )
 
 
+# A capture keeps every parse asked of it, the sections and detail pages it
+# was asked for included, for as long as someone holds it, so a pass parses
+# its page once per kind (#718). What outlives the passes is what
+# ``recent_capture`` keeps: the last four pages' captures, each only while
+# what it holds (its page, its parses, and the captures inside it with
+# theirs) weighs 10 MiB at most, so 40 MiB at most for any inputs. A capture
+# that grows past that leaves the recent captures; whoever holds it goes on
+# with all its parses, and it is freed when they let go. The densest list
+# page among the fixtures, Spiegel's (697 KB), keeps 12 times itself, about
+# 8 MiB, once its text and entries are read. The suite finds 99 per cent of
+# the repeats that eight captures found in the last four (#1341).
+_CAPTURE_BYTES = 10 * 2**20
+_CAPTURES_KEPT = 4
+_RECENT_CAPTURES: OrderedDict[tuple[str, str], ParsedCapture] = OrderedDict()
+_RECENT_LOCK = threading.Lock()
+
+
+def recent_capture(html_content: str, source_page: str = "") -> ParsedCapture:
+    """Return the capture of this page, shared with every recent call for the same page (#1341).
+
+    A page heavier than a capture's budget is not kept.
+    """
+    key = (html_content, source_page)
+    with _RECENT_LOCK:
+        kept = _RECENT_CAPTURES.get(key)
+        if kept is not None:
+            _RECENT_CAPTURES.move_to_end(key)
+            return kept
+    capture = ParsedCapture(html_content, source_page)
+    page_bytes = size_of(key)
+    if page_bytes > _CAPTURE_BYTES:
+        return capture
+    with _RECENT_LOCK:
+        kept = _RECENT_CAPTURES.setdefault(key, capture)
+        if kept is capture:
+            capture._recent_key = key
+            capture._kept_bytes = page_bytes
+            while len(_RECENT_CAPTURES) > _CAPTURES_KEPT:
+                _RECENT_CAPTURES.popitem(last=False)[1]._recent_key = None
+        else:
+            _RECENT_CAPTURES.move_to_end(key)
+    return kept
+
+
 def capture_for(html_content: str, source_page: str | None, parsed: ParsedCapture | None) -> ParsedCapture:
-    """Return *parsed* when it is the capture of this page, or a fresh one for a single call.
+    """Return *parsed* when it is the capture of this page, or the page's recent capture.
 
     A None *source_page* is a caller that resolves no links, so any source page matches.
     """
     if parsed is None:
-        return ParsedCapture(html_content, source_page or "")
+        return recent_capture(html_content, source_page or "")
     if parsed.html_content != html_content or source_page not in (None, parsed.source_page):
         raise ValueError("parsed capture is not the capture of this page")
     return parsed
@@ -960,6 +1158,18 @@ def visible_page_text(html_content: str) -> str:
     attribute-hidden markup do not.
     """
     return _joined_visible_text(_parse(html_content))
+
+
+def _table_header_row_found(table_rows: list[list[str]], headers: list[str]) -> bool:
+    return any(
+        all(any(normalize_visible_text(header) in normalize_visible_text(cell) for cell in row) for header in headers)
+        for row in table_rows
+    )
+
+
+def table_header_row_found(html_content: str, headers: list[str]) -> bool:
+    """Say whether one visible table row has a cell holding each of ``expected_table_headers``."""
+    return _table_header_row_found(_parse(html_content).table_rows, headers)
 
 
 def parse_heading_texts(html_content: str) -> list[str]:
@@ -1042,7 +1252,7 @@ EntryScopeFailure = Literal[
 
 @dataclass(frozen=True)
 class EntryScopeResult:
-    """The unique visible declared scope or its typed parser failure."""
+    """The visible declared scope (one element, or rows under one declared root) or its typed parser failure."""
 
     failure_cause: EntryScopeFailure | None = None
     selector_classes: tuple[str, ...] = ()
@@ -1062,13 +1272,15 @@ class _EntryScopeFrame:
 
 
 class _EntryScopeCollector(HTMLParser):
-    """Find one declared scope and its visible direct-child entry containers."""
+    """Find the declared scope elements and their visible direct-child entry containers."""
 
     def __init__(self, selector_classes: tuple[str, ...]) -> None:
         super().__init__(convert_charrefs=True)
         self.selector_classes = selector_classes
         self.frames: list[_EntryScopeFrame] = []
         self.scopes: list[_EntryScopeFrame] = []
+        # Elements anywhere on the page that the selector's first part matches.
+        self.root_count = 0
 
     def _matches_prefix(self, class_tokens: frozenset[str]) -> bool:
         prefix = self.selector_classes[:-1]
@@ -1087,6 +1299,8 @@ class _EntryScopeCollector(HTMLParser):
             token for name, value in attrs if name.casefold() == "class" for token in (value or "").split()
         )
         scope_match = self._matches_prefix(class_tokens)
+        if self.selector_classes[0] in class_tokens:
+            self.root_count += 1
         frame = _EntryScopeFrame(tag, hidden, chrome, class_tokens, scope_match)
         parent_scope = self.frames[-1] if self.frames and self.frames[-1].scope_match else None
         if parent_scope is not None and self.selector_classes[-1] in class_tokens:
@@ -1135,23 +1349,34 @@ class _EntryScopeCollector(HTMLParser):
 
 
 def parse_entry_scope(html_content: str, entry_scope_selector: str) -> EntryScopeResult:
-    """Parse the unique declared scope using the visible-title selector grammar."""
+    """Parse the declared scope using the visible-title selector grammar.
+
+    The scope path may match several elements only when the element the
+    selector's first part matches is unique on the page: every scope then
+    descends from that one declared root through the declared direct-child
+    chain, such as one list laid out in several rows (Issue #1311), and their
+    direct-child entries are one list in document order. A two-part selector,
+    whose first part is the scope itself, matches one scope. Any other
+    several matches are ambiguous. Every scope must be visible and outside
+    page chrome; the text and candidate-entry checks apply to the scopes
+    together."""
     selector_classes = _entry_scope_selector_classes(entry_scope_selector)
     collector = _EntryScopeCollector(selector_classes)
     collector.feed(html_content)
     collector.close()
-    if len(collector.scopes) > 1:
-        return EntryScopeResult(failure_cause="entry_scope_ambiguous", selector_classes=selector_classes)
-    if not collector.scopes:
+    scopes = collector.scopes
+    if not scopes:
         return EntryScopeResult(failure_cause="entry_scope_missing", selector_classes=selector_classes)
-    scope = collector.scopes[0]
-    if scope.hidden:
+    # Scope matching follows the declared direct-child chain, so with one root on the page every scope descends from it.
+    if len(scopes) > 1 and (len(selector_classes) == 2 or collector.root_count != 1):
+        return EntryScopeResult(failure_cause="entry_scope_ambiguous", selector_classes=selector_classes)
+    if any(scope.hidden for scope in scopes):
         return EntryScopeResult(failure_cause="entry_scope_hidden", selector_classes=selector_classes)
-    if scope.chrome:
+    if any(scope.chrome for scope in scopes):
         return EntryScopeResult(failure_cause="entry_scope_chrome", selector_classes=selector_classes)
-    if not _normalize_whitespace(" ".join(scope.parts)):
+    if not _normalize_whitespace(" ".join(part for scope in scopes for part in scope.parts)):
         return EntryScopeResult(failure_cause="entry_scope_empty", selector_classes=selector_classes)
-    candidate_count = scope.visible_candidate_count
+    candidate_count = sum(scope.visible_candidate_count for scope in scopes)
     if candidate_count == 0:
         return EntryScopeResult(failure_cause="entry_scope_no_candidate_entries", selector_classes=selector_classes)
     return EntryScopeResult(selector_classes=selector_classes)
@@ -1254,15 +1479,19 @@ class _VisiblePageIdentityCollector(HTMLParser):
                 frame.parts.append(data)
 
 
-def parse_visible_page_identity(html_content: str, visible_title_selector: str = "") -> VisiblePageIdentityResult:
+def parse_visible_page_identity(
+    html_content: str, visible_title_selector: str = "", *, parsed: _VisibleTextCollector | None = None
+) -> VisiblePageIdentityResult:
     """Parse a declared visible page-title element or, without one, h1-h6.
 
     A supplied selector is authoritative and validated before parsing, so
     malformed operator input always raises ``ValueError``. Selector failures
     are returned as explicit causes in deterministic precedence order.
+    *parsed*, when given, is ``_parse(html_content)``, already made by the
+    caller, whose headings are read instead of parsing the page again.
     """
     if not visible_title_selector:
-        headings = parse_heading_texts(html_content)
+        headings = parsed.headings if parsed is not None else parse_heading_texts(html_content)
         if headings:
             return VisiblePageIdentityResult(identity_texts=tuple(headings))
         return VisiblePageIdentityResult()
@@ -1302,6 +1531,9 @@ class RankingRow:
     narrow contract-specific exception, not a change to generic parsing.
     Rank is read from the declared row field, or assigned from one-based row
     order when the ranking contract declares ``document_order``.
+    Title and author are clean of a declared title suffix and declared
+    contributor roles (Issue #1277); the ``raw_`` fields keep what the page
+    prints, for fixtures and fingerprints.
     """
 
     rank: str
@@ -1312,6 +1544,15 @@ class RankingRow:
     identifier_error: str = ""
     detail_url: str = ""
     detail_link_error: str = ""
+    raw_title: str = ""
+    raw_author: str = ""
+    role_excluded: bool = False
+    role_error: str = ""
+
+    @property
+    def role_eligible(self) -> bool:
+        """Whether the contributor roles let this row be fetched, extracted and grounded."""
+        return not self.role_excluded and not self.role_error
 
 
 @dataclass
@@ -1465,6 +1706,46 @@ def _identifier_from_values(values: list[str]) -> tuple[str, str]:
     return valid[0], ""
 
 
+# The HTML tree-construction rules for open elements (#1274).  A tag closes an
+# open element only when no element in the tag's scope is open inside it.
+_CELL_TAGS = frozenset({"td", "th"})
+_SECTION_TAGS = frozenset({"tbody", "tfoot", "thead"})
+_P_ENDING_TAGS = _HEADING_TAGS | frozenset(
+    "address article aside blockquote details dialog div dl fieldset figcaption figure footer form header hgroup hr"
+    " main menu nav ol p pre search section table ul".split()
+)
+_TABLE_SCOPE = frozenset({"foreignobject", "noscript", "table", "template"})
+_SCOPE = _TABLE_SCOPE | _CELL_TAGS | {"caption", "object"}
+_P_SCOPE = _SCOPE | {"button"}
+# HTML's special elements.  "html" and "body" are left out: their end tags end no block.
+_SPECIAL_TAGS = (
+    _P_ENDING_TAGS
+    | _P_SCOPE
+    | frozenset(
+        "applet center colgroup dd dir dt iframe li listing marquee noembed noframes plaintext script select style"
+        " summary tbody textarea tfoot thead tr xmp".split()
+    )
+)
+_ITEM_SCOPE = _SPECIAL_TAGS - {"address", "div", "p"}
+# A start tag closes open elements whose end tag may be omitted: the tags closed, and the scope.
+_IMPLIED_ENDS: dict[str, tuple[frozenset[str], frozenset[str]]] = {
+    **dict.fromkeys(_CELL_TAGS, (_CELL_TAGS | {"caption"}, _TABLE_SCOPE)),
+    "tr": (_CELL_TAGS | {"caption", "tr"}, _TABLE_SCOPE),
+    **dict.fromkeys(_SECTION_TAGS, (_CELL_TAGS | _SECTION_TAGS | {"caption", "tr"}, _TABLE_SCOPE)),
+    "li": (frozenset({"li"}), _ITEM_SCOPE),
+    **dict.fromkeys(("dt", "dd"), (frozenset({"dt", "dd"}), _ITEM_SCOPE)),
+    **dict.fromkeys(_P_ENDING_TAGS, (frozenset({"p"}), _SPECIAL_TAGS)),
+}
+# The scope of an end tag.  An inline element's end tag closes no special element.
+_END_SCOPES: dict[str, frozenset[str]] = {
+    **dict.fromkeys(_SPECIAL_TAGS, _SCOPE),
+    **dict.fromkeys(_CELL_TAGS | _SECTION_TAGS | {"caption", "table", "tr"}, _TABLE_SCOPE),
+    "li": _SCOPE | {"ol", "ul"},
+    "p": _P_SCOPE,
+    **dict.fromkeys(("noscript", "template"), frozenset()),
+}
+
+
 class _RankingRowCollector(HTMLParser):
     """Collect bounded rows and selected fields from visible HTML."""
 
@@ -1488,7 +1769,8 @@ class _RankingRowCollector(HTMLParser):
         self.elements: list[tuple[str, frozenset[str], bool]] = []
         self.rows: list[_RankingRowBuilder] = []
         self.active_row: _RankingRowBuilder | None = None
-        self.active_field: tuple[str, _RankingRowBuilder, list[str], bool] | None = None
+        # Open fields as (element depth, field name, text parts), outermost first.
+        self.open_fields: list[tuple[int, str, list[str]]] = []
         self.detail_link_frames: list[tuple[int, list[str]]] = []
         self.row_depth = 0
 
@@ -1498,12 +1780,12 @@ class _RankingRowCollector(HTMLParser):
             return ()
         return tuple(part.strip()[1:] for part in value.split(">") if part.strip().startswith("."))
 
-    def _matches(self, classes: frozenset[str], selector: tuple[str, ...]) -> bool:
+    @staticmethod
+    def _matches(classes: frozenset[str], selector: tuple[str, ...], ancestors: list[frozenset[str]]) -> bool:
         if not selector or selector[-1] not in classes:
             return False
         if len(selector) == 1:
             return True
-        ancestors = [element[1] for element in self.elements[:-1]]
         if len(ancestors) < len(selector) - 1:
             return False
         return all(
@@ -1512,14 +1794,24 @@ class _RankingRowCollector(HTMLParser):
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         tag = tag.casefold()
+        self._close_implied_ends(tag)
         hidden = _push_visibility(self.visibility, tag, attrs)
         classes = frozenset(
             token for name, value in attrs if name.casefold() == "class" for token in (value or "").split()
         )
         parent_hidden = any(element[2] for element in self.elements)
         effective_hidden = hidden or parent_hidden
-        self.elements.append((tag, classes, effective_hidden))
-        if self.active_row is None and self._matches(classes, self.row_classes) and not effective_hidden:
+        ancestors = [element[1] for element in self.elements]
+        # A void element has no content and no end tag, so it never opens anything.
+        is_void = tag in _VOID_TAGS
+        if not is_void:
+            self.elements.append((tag, classes, effective_hidden))
+        if (
+            self.active_row is None
+            and not is_void
+            and self._matches(classes, self.row_classes, ancestors)
+            and not effective_hidden
+        ):
             self.active_row = _RankingRowBuilder()
             self.rows.append(self.active_row)
             self.row_depth = len(self.elements)
@@ -1534,10 +1826,15 @@ class _RankingRowCollector(HTMLParser):
             for name, value in attrs:
                 if name.casefold() == self.identifier_attribute and value:
                     self.active_row.identifier_values.append(value)
-        if self.detail_link_classes and self._matches(classes, self.detail_link_classes) and not effective_hidden:
+        if (
+            self.detail_link_classes
+            and self._matches(classes, self.detail_link_classes, ancestors)
+            and not effective_hidden
+        ):
             values: list[str] = []
             self.active_row.detail_link_matches.append(values)
-            self.detail_link_frames.append((len(self.elements), values))
+            if not is_void:
+                self.detail_link_frames.append((len(self.elements), values))
             if tag == "a":
                 href = next((value for name, value in attrs if name.casefold() == "href"), None)
                 values.append(str(href or "").strip())
@@ -1546,8 +1843,7 @@ class _RankingRowCollector(HTMLParser):
             for _depth, values in self.detail_link_frames:
                 values.append(str(href or "").strip())
         for field_name, selector in self.field_classes.items():
-            if self._matches(classes, selector):
-                parts: list[str] = []
+            if self._matches(classes, selector, ancestors):
                 if field_name == "identifier" and self.identifier_attribute:
                     value = next(
                         (value for name, value in attrs if name.casefold() == self.identifier_attribute),
@@ -1555,37 +1851,62 @@ class _RankingRowCollector(HTMLParser):
                     )
                     if value:
                         self.active_row.identifier_values.append(value)
-                self.active_field = (field_name, self.active_row, parts, field_name == "identifier")
+                if not is_void:
+                    self.open_fields.append((len(self.elements), field_name, []))
                 break
 
     def handle_endtag(self, tag: str) -> None:
         tag = tag.casefold()
         if self.active_row is not None:
             self.active_row.raw_parts.append(f"</{tag}>")
-        if self.active_field is not None and self.elements and self.elements[-1][0] == tag:
-            field_name, row, parts, _allow_hidden = self.active_field
-            value = _normalize_whitespace(" ".join(parts))
-            if value:
-                if field_name == "identifier":
-                    row.identifier_values.append(value)
-                else:
-                    setattr(row, field_name, value)
-            self.active_field = None
-        if self.detail_link_frames:
-            matching_depth = len(self.elements)
-            if self.detail_link_frames[-1][0] == matching_depth and self.elements[-1][0] == tag:
-                self.detail_link_frames.pop()
-        closing_row = (
-            self.active_row is not None and len(self.elements) == self.row_depth and self.elements[-1][0] == tag
-        )
-        if closing_row:
+        # Any heading end tag ends the open heading.
+        closes = _HEADING_TAGS if tag in _HEADING_TAGS else {tag}
+        if depth := self._open_depth(closes, _END_SCOPES.get(tag, _SPECIAL_TAGS)):
+            self._close_elements(depth)
+
+    def _open_depth(self, tags: Collection[str], scope: frozenset[str]) -> int:
+        """Return the depth of the innermost open element in *tags* within *scope*, or 0."""
+        for depth in range(len(self.elements), 0, -1):
+            tag = self.elements[depth - 1][0]
+            if tag in tags:
+                return depth
+            if tag in scope:
+                break
+        return 0
+
+    def _close_implied_ends(self, tag: str) -> None:
+        closes, scope = _IMPLIED_ENDS.get(tag, (frozenset(), frozenset()))
+        while depth := self._open_depth(closes, scope):
+            # A block inside a paragraph row stays part of that row.
+            if depth <= self.row_depth and "p" in closes and tag != "p":
+                return
+            self._close_elements(depth)
+        # A heading ends another only when that one is the innermost open element.
+        if tag in _HEADING_TAGS and self.elements and self.elements[-1][0] in _HEADING_TAGS:
+            self._close_elements(len(self.elements))
+
+    def _close_elements(self, depth: int) -> None:
+        """Close the element at *depth* and everything open inside it."""
+        while self.open_fields and self.open_fields[-1][0] >= depth:
+            self._close_field()
+        while self.detail_link_frames and self.detail_link_frames[-1][0] >= depth:
+            self.detail_link_frames.pop()
+        if depth <= self.row_depth:
             self.active_row = None
             self.row_depth = 0
-        _pop_visibility(self.visibility, tag)
-        for index in range(len(self.elements) - 1, -1, -1):
-            if self.elements[index][0] == tag:
-                del self.elements[index:]
-                break
+        # Both stacks hold every open non-void element.
+        del self.visibility[depth - 1 :]
+        del self.elements[depth - 1 :]
+
+    def _close_field(self) -> None:
+        _depth, field_name, parts = self.open_fields.pop()
+        value = _normalize_whitespace(" ".join(parts))
+        if self.active_row is None or not value:
+            return
+        if field_name == "identifier":
+            self.active_row.identifier_values.append(value)
+        else:
+            setattr(self.active_row, field_name, value)
 
     def handle_data(self, data: str) -> None:
         if self.active_row is None or not data.strip():
@@ -1594,21 +1915,59 @@ class _RankingRowCollector(HTMLParser):
         hidden = bool(self.visibility and self.visibility[-1].hidden)
         if not hidden:
             self.active_row.text_parts.append(data)
-        if self.active_field is not None:
-            field_name, row, parts, allow_hidden = self.active_field
-            if not hidden or allow_hidden:
+        for _depth, field_name, parts in self.open_fields:
+            if not hidden or field_name == "identifier":
                 parts.append(data)
 
     def close(self) -> None:
-        if self.active_row is not None:
-            self.active_row = None
+        self._close_elements(1)
         super().close()
+
+
+class _Declaration:
+    """A source declaration that compares and hashes by its content, for a cache key."""
+
+    __slots__ = ("key", "source")
+
+    def __init__(self, source: dict[str, Any]) -> None:
+        self.source = source
+        self.key = _source_key(source)
+
+    def __hash__(self) -> int:
+        return hash(self.key)
+
+    def __eq__(self, other: object) -> bool:
+        return isinstance(other, _Declaration) and other.key == self.key
 
 
 def ranking_rows(
     html_content: str, source: dict[str, Any], *, detail_route: RankingDetailRoute | None = None
 ) -> list[RankingRow]:
-    """Return rows using only explicitly declared ranking-row selectors."""
+    """Return rows using only explicitly declared ranking-row selectors.
+
+    One collection pass asks for the rows of its page from several checks;
+    the rows are a pure function of the page, the declaration and the route,
+    so those of the last few pages are kept (#1341), and each caller gets its
+    own list.
+    """
+    return list(_recent_ranking_rows(html_content, _Declaration(source), detail_route))
+
+
+# Eight pages and their rows: about 15 MiB for pages of 976 KB (#1341). What
+# a page keeps is weighed, and the eight are kept within 16 MiB
+# (``kept_within``), whatever a page holds; a heavier page is read again.
+@kept_within(16 * 2**20, 8)
+def _recent_ranking_rows(
+    html_content: str, declaration: _Declaration, detail_route: RankingDetailRoute | None
+) -> tuple[RankingRow, ...]:
+    # The kept key holds a copy taken now, not the caller's declaration, which it may change later.
+    declaration.source = copy.deepcopy(declaration.source)
+    return tuple(_parsed_ranking_rows(html_content, declaration.source, detail_route))
+
+
+def _parsed_ranking_rows(
+    html_content: str, source: dict[str, Any], detail_route: RankingDetailRoute | None
+) -> list[RankingRow]:
     collector = _RankingRowCollector(source)
     collector.feed(html_content)
     collector.close()
@@ -1617,6 +1976,8 @@ def ranking_rows(
         route = RankingDetailRoute.from_source(source)
     rows: list[RankingRow] = []
     rank_source = _ranking_rank_source(source)
+    declaration = RankingContributorDeclaration.from_source(source)
+    author_optional = not ranking_row_author_required(source)
     for row_index, row in enumerate(collector.rows, start=1):
         identifier = ""
         identifier_error = ""
@@ -1628,11 +1989,19 @@ def ranking_rows(
             identifier, identifier_error = _identifier_from_pattern(
                 "".join(row.raw_parts), collector.identifier_pattern
             )
+        # A catalog-verified author is already clean; only a printed field states roles.
+        contributors = declaration.contributors(row.author, author_optional=author_optional)
+        title = declaration.title(row.title)
+        fallback_author = "" if row.author else verified_author(source, identifier, title)
         rows.append(
             RankingRow(
                 rank=(str(row_index) if rank_source == "document_order" else _normalized_selector_rank(row.rank)),
-                title=row.title,
-                author=row.author or verified_author(source, identifier, row.title),
+                title=title,
+                author=contributors.author or fallback_author,
+                raw_title=row.title,
+                raw_author=row.author or fallback_author,
+                role_excluded=contributors.excluded,
+                role_error=contributors.error,
                 identifier=identifier,
                 text=_normalize_whitespace(" ".join(row.text_parts)),
                 identifier_error=identifier_error,
@@ -2477,30 +2846,30 @@ def server_rendered_list_entries(
     The bounded-context rules are shared with the configured-source collectors
     (``audible_chart_entries`` and friends) so a probe verdict and the later
     fixture grounding contract parse the same markup the same way."""
-    scope_result = parse_entry_scope(html_content, entry_scope_selector) if entry_scope_selector else None
-    if scope_result is not None and scope_result.failure_cause is not None:
+    # A list page run asks for the entries of each page again and again (#1341).
+    page = recent_capture(html_content, source_page)
+    if entry_scope_selector and page.entry_scope(entry_scope_selector).failure_cause is not None:
         return []
-    collector = _EntryBlockCollector(source_page, entry_scope_selector=entry_scope_selector)
-    collector.feed(html_content)
-    collector.close()
-    return [
-        SourceListEntry(
-            url=record.href,
-            title=record.anchor_text,
-            context=record.context,
-            block_tag=record.block_tag,
-            in_nav=record.in_nav,
-            in_header=record.in_header,
-            in_footer=record.in_footer,
-            block_id=record.block_id,
-            link_kind=record.link_kind,
-            author_elements=record.author_elements,
-            author_evidence=record.author_evidence,
-            marker_evidence=record.marker_evidence,
-            inferred_author_evidence=record.inferred_author_evidence,
-        )
-        for record in collector.records
-    ]
+    return [_source_list_entry(record) for record in page.entry_blocks(entry_scope_selector).records]
+
+
+def _source_list_entry(record: _EntryBlockRecord) -> SourceListEntry:
+    """Return one collected anchor as the list entry the probe reads."""
+    return SourceListEntry(
+        url=record.href,
+        title=record.anchor_text,
+        context=record.context,
+        block_tag=record.block_tag,
+        in_nav=record.in_nav,
+        in_header=record.in_header,
+        in_footer=record.in_footer,
+        block_id=record.block_id,
+        link_kind=record.link_kind,
+        author_elements=record.author_elements,
+        author_evidence=record.author_evidence,
+        marker_evidence=record.marker_evidence,
+        inferred_author_evidence=record.inferred_author_evidence,
+    )
 
 
 def server_rendered_entry_rows(html_content: str, entry_scope_selector: str) -> list[str]:
@@ -3400,6 +3769,8 @@ def exact_book_list_mention_is_grounded(
     authors: list[str],
     evidence_url: str,
     parsed: ParsedCapture | None = None,
+    entry_scope_selector: str = "",
+    book_link_pattern: re.Pattern[str] | None = None,
 ) -> bool:
     """Verify that a mention's title, every primary author, and evidence URL
     are grounded in a single server-rendered <a> element on the captured page.
@@ -3423,6 +3794,25 @@ def exact_book_list_mention_is_grounded(
       title as one block element, as in
       ``<a><p>2026</p><h2>Stay Alive</h2><p>Ian Buruma</p></a>``.
 
+    A source that declares *entry_scope_selector* bounds its entries the way
+    the probe reads them (Issue #1311): only links inside the declared entry
+    rows ground, and each row is one entry, so the author of a ``div`` card
+    never grounds the next card's book. Only a link the probe reads as a
+    book link grounds there (``entry_book_link``), so a "Read more" action
+    in a card never becomes a book. A page whose scope the probe would
+    refuse grounds nothing. In a declared row whose byline carries an
+    author marker, every primary author must be named in the byline's
+    primary part, cut as the probe cuts it and before a "with" and a
+    capitalised word (``marked_byline_grounding_primary``), so a translator
+    or co-writer named after it never grounds as an author, not even through
+    a link of its own inside the byline (Issue #1316); a row without a
+    marked byline keeps the rule above.
+
+    A source that declares *book_link_pattern* (``list_page_book_link_pattern``)
+    grounds only an evidence URL that is a book-level link of the list by
+    that pattern (``book_level_link``), so a genre link beside the title is
+    never a book (Issue #1316).
+
     *parsed*, when given, is the pass's capture of *html_content* (Issue #718).
     """
     if not authors:
@@ -3431,8 +3821,21 @@ def exact_book_list_mention_is_grounded(
     normalized_authors = {normalize_visible_text(a) for a in authors if a.strip()}
     if not normalized_title or not normalized_authors or normalized_title in normalized_authors:
         return False
-    for record in capture_for(html_content, source_page, parsed).entry_blocks().records:
+    page = capture_for(html_content, source_page, parsed)
+    if entry_scope_selector and page.entry_scope(entry_scope_selector).failure_cause is not None:
+        return False
+    for record in page.entry_blocks(entry_scope_selector).records:
         if normalize_visible_text(record.href) != normalize_visible_text(evidence_url):
+            continue
+        # In the declared rows only the links the probe reads as books ground, so a "Read more" action never does.
+        # A declared book-link pattern decides what a book of the list is, so a genre link never grounds.
+        entry = _source_list_entry(record)
+        if entry_scope_selector:
+            if not entry_book_link(entry, source_page, book_link_pattern):
+                continue
+        elif book_link_pattern is not None and not book_level_link(
+            record.href, source_page, source_page, book_link_pattern
+        ):
             continue
         # A leading year segment followed by more card text is listing
         # metadata, whatever element holds the title after it. A numeric
@@ -3456,15 +3859,81 @@ def exact_book_list_mention_is_grounded(
         if not title_matches:
             continue
         normalized_context = normalize_visible_text(record.context)
-        if all(author in normalized_context for author in normalized_authors):
+        if all(author in normalized_context for author in normalized_authors) and (
+            not entry_scope_selector or _authors_in_marked_byline(entry, normalized_authors)
+        ):
             return True
         # URL+title matched but not all authors in this link's context. Keep
         # looking: a later same-URL link may be the fully grounded entry.
     return False
 
 
-def _entry_blocks(html_content: str, source_page: str) -> _EntryBlockCollector:
-    collector = _EntryBlockCollector(source_page)
+def _authors_in_marked_byline(entry: SourceListEntry, normalized_authors: set[str]) -> bool:
+    """Say whether every author is named in the primary part of the entry's marked byline.
+
+    A byline is read where the probe reads one: a marker run, or an
+    author-marked element such as ``<span class="by-author">by <a>…</a>
+    ; translated by <a>…</a></span>``. True for an entry without a marked
+    byline: its context alone grounds the authors. Otherwise each author
+    must be named in the primary part of one of its marked bylines, cut as
+    the probe cuts it and also before a "with" and a capitalised word
+    (``marked_byline_grounding_primary``, Issue #1316).
+
+    The enclosing byline's cut is authoritative: an evidence text found
+    inside another one, such as a translator's link that reads "by Lindsey
+    Ford" or carries ``itemprop="author"`` within "by Rosa Montero ;
+    translated by Lindsey Ford", names no primary author of its own.
+
+    The card's whole byline line is cut first: the card's visible text in
+    reading order, inline links included, from where its first marked byline
+    starts. An author must also be named in that line's primary part, so a
+    link whose text falls after the cut, such as an author-marked link "by
+    Lindsey Ford" after the plain text "by Rosa Montero ; translated", is
+    never primary however its own evidence reads (Issue #1316).
+    """
+    texts = {
+        normalized: text
+        for text in (*entry.marker_evidence, *entry.author_evidence, *entry.author_elements)
+        if (normalized := normalize_visible_text(text))
+    }
+    outermost = [
+        text
+        for normalized, text in texts.items()
+        if not any(normalized != other and normalized in other for other in texts)
+    ]
+    marked = [(text, primary) for text in outermost if (primary := marked_byline_grounding_primary(text)) is not None]
+    if not marked:
+        return True
+    primaries = [normalize_visible_text(primary) for _text, primary in marked]
+    line_primary = _card_byline_primary(entry.context, [text for text, _primary in marked])
+    return all(
+        any(author in primary for primary in primaries) and (line_primary is None or author in line_primary)
+        for author in normalized_authors
+    )
+
+
+def _card_byline_primary(context: str, bylines: Sequence[str]) -> str | None:
+    """Return the primary part of a card's byline line, normalized, or ``None`` when no byline is found in it.
+
+    *context* is the card's visible text in reading order, inline links
+    included; the line runs from the earliest of the marked *bylines* found
+    in it to the card's end, and is cut as a marked byline is cut for
+    grounding (``marked_byline_grounding_primary``).
+    """
+    line = _normalize_whitespace(context)
+    starts = [
+        match.start()
+        for byline in bylines
+        if (match := re.search(re.escape(_normalize_whitespace(byline)), line, flags=re.IGNORECASE)) is not None
+    ]
+    if not starts:
+        return None
+    primary = marked_byline_grounding_primary(line[min(starts) :])
+    return None if primary is None else normalize_visible_text(primary)
+
+
+def _entry_blocks(html_content: str, source_page: str, entry_scope_selector: str = "") -> _EntryBlockCollector:
+    collector = _EntryBlockCollector(source_page, entry_scope_selector=entry_scope_selector)
     collector.feed(html_content)
     collector.close()
     return collector
@@ -3968,7 +4437,8 @@ def incomplete_ranking_debug_for_page(
     except Exception:
         return {}
     debug = incomplete_ranking_debug(str(page_data.get("html", "")), source, len(rows), detail_route=detail_route)
-    return _with_skipped_detail_rows(debug, source, page_data, len(rows))
+    debug = _with_skipped_detail_rows(debug, source, page_data, len(rows))
+    return _with_role_error_rows(debug, source, rows, detail_route=detail_route)
 
 
 def _with_skipped_detail_rows(
@@ -4017,6 +4487,48 @@ def _with_skipped_detail_rows(
             "detail_pages_skipped": records,
             "detail_pages_skipped_count": count,
             "left_out_titles": [record["title"] for record in records if record["title"].strip()],
+        }
+    except Exception:
+        return debug
+
+
+def _with_role_error_rows(
+    debug: dict[str, Any],
+    source: Mapping[str, Any],
+    rows: list[RankingRow],
+    *,
+    detail_route: RankingDetailRoute | None = None,
+) -> dict[str, Any]:
+    """Add the rows left out for an unreadable contributor field to the coverage record (Issue #1277).
+
+    They are reported as skipped detail rows are (Issue #1163): the readable
+    row count drops and each book is named by title. Never raises.
+    """
+    try:
+        errored = ranking_role_error_rows(rows, source, route=detail_route)
+        if not errored:
+            return debug
+        try:
+            exact, _, _ = ranking_row_bounds(source)
+        except ValueError:
+            exact = None
+        count = len(errored)
+        observed = debug.get("raw_row_count", len(rows))
+        warning = (
+            f"unreadable contributor roles: {count} row{'s were' if count != 1 else ' was'} left out "
+            f"({errored[0].role_error})"
+        )
+        return {
+            **debug,
+            "incomplete_ranking": True,
+            "incomplete_ranking_warning": "; ".join(
+                part for part in (str(debug.get("incomplete_ranking_warning", "")).strip(), warning) if part
+            ),
+            "expected_raw_row_count": debug.get("expected_raw_row_count", exact if exact is not None else len(rows)),
+            "raw_row_count": max(observed - count, 0),
+            "ranking_list_row_count": len(rows),
+            "role_error_rows": [{"rank": row.rank, "title": row.title, "reason": row.role_error} for row in errored],
+            "left_out_titles": [*debug.get("left_out_titles", []), *(row.title for row in errored if row.title)],
         }
     except Exception:
         return debug
@@ -4119,6 +4631,9 @@ def validate_ranking_contract_metadata(source: Mapping[str, Any]) -> str:
     author_optional_error = validate_ranking_author_optional_declaration(source)
     if author_optional_error:
         return author_optional_error
+    contributor_error = validate_ranking_contributor_declaration(source)
+    if contributor_error:
+        return contributor_error
     request_error = validate_ranking_request_declaration(source)
     if request_error:
         return request_error
@@ -4369,10 +4884,24 @@ def _ranking_author_display_key(value: str) -> str:
     return normalized
 
 
+def eligible_ranking_rows(
+    rows: list[RankingRow], source: Mapping[str, Any], *, route: RankingDetailRoute | None = None
+) -> list[RankingRow]:
+    """Return the rows the title exclusions and contributor roles leave, in row order, before any detail fetch."""
+    return [row for row in ranking_rows_after_title_exclusions(rows, source, route=route) if row.role_eligible]
+
+
+def ranking_role_error_rows(
+    rows: list[RankingRow], source: Mapping[str, Any], *, route: RankingDetailRoute | None = None
+) -> list[RankingRow]:
+    """Return the rows whose contributor field cannot be read and that no title exclusion drops (Issue #1277)."""
+    return [row for row in ranking_rows_after_title_exclusions(rows, source, route=route) if row.role_error]
+
+
 def ranking_rows_after_title_exclusions(
     rows: list[RankingRow], source: Mapping[str, Any], *, route: RankingDetailRoute | None = None
 ) -> list[RankingRow]:
-    """Apply the shared pre-detail title exclusion policy in row order."""
+    """Apply the title exclusions to the titles as the page prints them."""
     detail_fields = route.requested_fields if route is not None else ranking_detail_requested_fields(source)
     if "category" in detail_fields:
         return list(rows)
@@ -4381,19 +4910,21 @@ def ranking_rows_after_title_exclusions(
     return [
         row
         for row in rows
-        if not any(term and term in normalize_visible_text(row.title) for term in normalized_exclusions)
+        if not any(
+            term and term in normalize_visible_text(row.raw_title or row.title) for term in normalized_exclusions
+        )
     ]
 
 
 def validate_ranking_detail_row_urls(rows: list[RankingRow]) -> str:
     """Validate row detail-link errors and duplicate URL identities once."""
-    seen_urls: set[str] = set()
+    seen_urls: set[tuple[str, str]] = set()
     for row in rows:
         if row.detail_link_error:
             return row.detail_link_error
         if not row.detail_url:
             return "ranking row detail link is missing"
-        identity = normalize_source_identity(row.detail_url)
+        identity = page_identity(row.detail_url)
         if identity in seen_urls:
             return "ranking rows contain duplicate detail URL"
         seen_urls.add(identity)
@@ -4404,7 +4935,7 @@ def _ranking_detail_rows_for_fetch(
     source: Mapping[str, Any], html_content: str, route: RankingDetailRoute | None = None
 ) -> list[RankingRow]:
     rows = ranking_rows(html_content, dict(source), detail_route=route)
-    return ranking_rows_after_title_exclusions(rows, source, route=route)
+    return eligible_ranking_rows(rows, source, route=route)
 
 
 def ranking_detail_fetch_plan(
@@ -4426,7 +4957,7 @@ def ranking_detail_fetch_plan(
         return [], row_count_error
     for row in rows:
         required_row_fields: tuple[tuple[str, str], ...] = (("rank", row.rank), ("title", row.title))
-        if ranking_row_author_required(source):
+        if row.role_eligible and ranking_row_author_required(source):
             required_row_fields += (("author", row.author),)
         missing = [field for field, value in required_row_fields if not value]
         if "isbn" not in detail_fields and not row.identifier:
@@ -4489,13 +5020,13 @@ def _ranking_detail_rows_with_pages(
             f"ranking detail evidence skips {len(raw_skipped)} pages but "
             f"ranking_detail_max_failed_pages is {route.max_failed_pages}"
         )
-    rows_by_identity = {normalize_source_identity(row.detail_url): row for row in rows}
-    skipped_identities: set[str] = set()
+    rows_by_identity = {page_identity(row.detail_url): row for row in rows}
+    skipped_identities: set[tuple[str, str]] = set()
     for item in raw_skipped:
         if not isinstance(item, Mapping):
             return [], "ranking detail skipped page must be an object"
         try:
-            identity = normalize_source_identity(str(item.get("detail_url", "")).strip())
+            identity = page_identity(str(item.get("detail_url", "")).strip())
         except ValueError:
             return [], "ranking detail skipped page does not match a surviving ranking row"
         row = rows_by_identity.get(identity)
@@ -4511,7 +5042,7 @@ def _ranking_detail_rows_with_pages(
         skipped_identities.add(identity)
     if len(skipped_identities) >= len(rows):
         return [], "ranking detail evidence skips every surviving ranking row"
-    return [row for row in rows if normalize_source_identity(row.detail_url) not in skipped_identities], ""
+    return [row for row in rows if page_identity(row.detail_url) not in skipped_identities], ""
 
 
 def validate_ranking_detail_pages(
@@ -4560,7 +5091,7 @@ def validate_ranking_detail_pages(
         return "ranking detail evidence must contain a detail_pages list"
     if len(raw_pages) != len(rows):
         return f"ranking detail evidence count {len(raw_pages)} does not match surviving ranking rows {len(rows)}"
-    seen_urls: set[str] = set()
+    seen_urls: set[tuple[str, str]] = set()
     max_response_bytes = source.get("max_response_bytes", 750_000)
     for row, raw_page in zip(rows, raw_pages, strict=True):
         if not isinstance(raw_page, Mapping):
@@ -4574,7 +5105,7 @@ def validate_ranking_detail_pages(
             return "ranking detail evidence detail_url does not match its list row"
         if not route.same_url(resolved_url, detail_url):
             return "ranking detail evidence was redirected or resolved to a different URL"
-        detail_identity = normalize_source_identity(detail_url)
+        detail_identity = page_identity(detail_url)
         if detail_identity in seen_urls:
             return "ranking detail evidence contains a duplicate detail URL"
         seen_urls.add(detail_identity)
@@ -4634,7 +5165,10 @@ def ranking_mention_is_grounded(
         wanted_identifier = ranking_entry_isbn(isbn)
         if not wanted_identifier:
             return False
-        for row in page.ranking_rows(declarative_source, detail_route):
+        rows = page.ranking_rows(declarative_source, detail_route)
+        if ranking_contributors_declared(declarative_source):
+            rows = eligible_ranking_rows(rows, declarative_source, route=detail_route)
+        for row in rows:
             list_fields_match = (
                 normalize_visible_text(row.rank) == rank
                 and normalize_visible_text(row.title) == wanted[0]
@@ -4644,9 +5178,7 @@ def ranking_mention_is_grounded(
             if not list_fields_match:
                 continue
             if detail_route:
-                if not row.detail_url or not normalize_source_identity(evidence_url) == normalize_source_identity(
-                    row.detail_url
-                ):
+                if not row.detail_url or not detail_route.same_url(evidence_url, row.detail_url):
                     continue
                 if not detail_route.has_isbn and row.identifier != wanted_identifier:
                     continue
@@ -4683,12 +5215,9 @@ def ranking_mention_is_grounded(
         matching_pages = [
             page
             for page in detail_pages
-            if normalize_source_identity(str(page.get("source_page", "")).strip())
-            == normalize_source_identity(evidence_url)
-            and normalize_source_identity(str(page.get("detail_url", page.get("resolved_url", ""))).strip())
-            == normalize_source_identity(evidence_url)
-            and normalize_source_identity(str(page.get("resolved_url", "")).strip())
-            == normalize_source_identity(evidence_url)
+            if detail_route.same_url(str(page.get("source_page", "")), evidence_url)
+            and detail_route.same_url(str(page.get("detail_url", page.get("resolved_url", ""))), evidence_url)
+            and detail_route.same_url(str(page.get("resolved_url", "")), evidence_url)
         ]
         if len(matching_pages) != 1:
             return False
@@ -4810,6 +5339,19 @@ def between_editions_reason(source: Mapping[str, Any], page_data: Mapping[str, A
     return str(source[BETWEEN_EDITIONS_REASON_FIELD]).strip()
 
 
+PAGE_SHAPE_ERROR_PREFIX = "page shape validation failed: "
+
+
+def page_shape_failure_status(error: str) -> str:
+    """The safe failure status of a :func:`validate_page_shape` error.
+
+    A page without a declared category heading has its own status, so the
+    run record names it without reading the message (Issue #1205).
+    """
+    reason = error.removeprefix(PAGE_SHAPE_ERROR_PREFIX).partition(":")[0]
+    return reason if reason == PAGE_CATEGORY_HEADING_MISSING else "page_shape"
+
+
 def validate_page_shape(
     source: dict[str, Any],
     page_data: dict[str, Any],
@@ -4848,6 +5390,12 @@ def validate_page_shape(
         if sorted(ranks) != list(range(1, 21)):
             return "page shape validation failed: Amazon Charts chart must contain exact ranks 1 through 20 once each"
         return ""
+    if PAGE_CATEGORY_ALLOWLIST_FIELD in source:
+        from autoscout.page_category_allowlist import page_shape_error as page_category_shape_error
+
+        category_error = page_category_shape_error(str(page_data.get("html", "")), source)
+        if category_error:
+            return f"{PAGE_SHAPE_ERROR_PREFIX}{category_error}"
     expected_heading = str(source.get("expected_page_heading", "")).strip()
     expected_sort = str(source.get("expected_sort_label", "")).strip()
     expected_range = str(source.get("expected_range_marker", "")).strip()
@@ -4870,11 +5418,14 @@ def validate_page_shape(
     ):
         return ""
 
-    parsed = _parse(str(page_data.get("html", "")))
+    # The pass grounding this page's entries reads the same parse (#1341).
+    parsed = recent_capture(
+        str(page_data.get("html", "")), str(page_data.get("source_page", "")).strip()
+    ).visible_text()
     if expected_heading and not ranking_contract:
         normalized = normalize_visible_text(expected_heading)
         identity = parse_visible_page_identity(
-            str(page_data.get("html", "")), str(source.get("visible_title_selector", ""))
+            str(page_data.get("html", "")), str(source.get("visible_title_selector", "")), parsed=parsed
         )
         if identity.failure_cause is not None or not any(
             normalized == normalize_visible_text(heading) for heading in identity.identity_texts
@@ -4919,16 +5470,8 @@ def validate_page_shape(
     missing_markers = [marker for marker in expected_markers if normalize_visible_text(marker) not in visible_text]
     if missing_markers:
         return f"page shape validation failed: expected visible markers not found: {', '.join(missing_markers)}"
-    if expected_headers:
-        header_match = any(
-            all(
-                any(normalize_visible_text(header) in normalize_visible_text(cell) for cell in row)
-                for header in expected_headers
-            )
-            for row in parsed.table_rows
-        )
-        if not header_match:
-            return "page shape validation failed: expected headers not found in one table row"
+    if expected_headers and not _table_header_row_found(parsed.table_rows, expected_headers):
+        return "page shape validation failed: expected headers not found in one table row"
     source_week_error = source_week_freshness_error(source, " ".join(parsed.visible_parts), reference_date)
     if source_week_error:
         return f"page shape validation failed: {source_week_error}"
@@ -4974,10 +5517,16 @@ def validate_page_shape(
             return f"page shape validation failed: {exc}"
         if row_count_error:
             return f"page shape validation failed: {row_count_error}"
+        # One unreadable contributor field loses its row; a page that has nothing else is unreadable.
+        role_errors = ranking_role_error_rows(rows, source, route=detail_route)
+        if role_errors and not eligible_ranking_rows(rows, source, route=detail_route):
+            return (
+                "page shape validation failed: no ranking row has readable contributor roles; "
+                f"row {role_errors[0].rank}: {role_errors[0].role_error}"
+            )
     if str(source.get("contract_family", "")).strip().casefold() == "award-list":
         from autoscout.award_list import AwardListError
         from autoscout.award_list import award_page
-        from autoscout.award_list import page_identity
 
         page_reference_date, unreadable_field = _page_reference_date_result(page_data)
         if unreadable_field:

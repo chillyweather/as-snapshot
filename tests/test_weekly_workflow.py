@@ -965,6 +965,10 @@ class WeeklyWorkflowIntegrationTests(unittest.TestCase):
             from autoscout.isbn_completion import ProductionIsbnCompletionStage
 
             adapters.isbn_completion = ProductionIsbnCompletionStage(getter_factory=lambda: None)
+            # Work-age completion too: the command would bind the live Open Library getter (#1341).
+            from autoscout.work_age import ProductionWorkAgeCompletionStage
+
+            adapters.work_age_completion = ProductionWorkAgeCompletionStage(getter_factory=lambda: None)
 
             opened_calls: list[str] = []
 

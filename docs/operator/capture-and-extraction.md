@@ -36,9 +36,12 @@ python -m autoscout prepare-codex-extraction \
   --live
 ```
 
-   Each source gets one capture attempt and at most one retry after a timeout or a rate limit (issue #1005); The capture-stage source runs record both attempts under `capture_attempts` in the `source-runs.json` written by `prepare-codex-extraction` and in the `capture` stage detail of `workflow-log.json`. See `docs/weekly-runtime-budget.md`.
+   Each source gets one capture attempt and at most one retry after a timeout or a rate limit (issue #1005), except a source under a Host Policy entry with a cap (Amazon), which gets no retry (#1393); the capture-stage source runs record both attempts under `capture_attempts` in the `source-runs.json` written by `prepare-codex-extraction` and in the `capture` stage detail of `workflow-log.json`. See `docs/weekly-runtime-budget.md`.
 
 4. **Codex extraction**: in a Codex session, feed each work item from `codex-extraction-worklist.json` to Codex. Each work item carries an `extraction_contract` block — obey it exactly; it is the same contract the collector validates against.
+Give Codex the file the contract names in `capture_file`.
+That is the retained capture, except for an item with `extractor_input_file` (a ranking source that declares contributor roles or title suffixes, ADR 0025): its contract names that derived copy with clean rows.
+The copy is ignored by git and written again by `prepare-codex-extraction`; validation still reads the item's own `capture_file` and `capture_sha256`.
 Save each extraction artifact under the `expected_extraction_file` filename from the worklist (e.g. `codex-extraction.json`).
 
 5. **Finalize**:
@@ -76,7 +79,8 @@ python -m autoscout render-review \
 9. **Editor review** from `weekly-review.md` or `weekly-review.html`.
    Both list the books under the date they were added, newest first; the latest run's date carries «последний запуск».
    There is no «Новые» group (#1057).
-   The HTML tabs are «Все» (every book), «Без решения» (the same timeline without the books the editor decided), «Обновлённые» and «Сделки и права» (rights leads) (#1063). There is no «С решением» tab: a book with a decision stays in «Все».
+   The HTML tabs are «Все» (every book), «Без решения» (the same timeline without the books the editor decided), «Обновлённые», «Наблюдать» (the books and leads the editor watches, #1203), «Лучшее за <год>» (the undecided books on that year's best-of lists, shown only when there are some, #1305), «Сделки и права» (rights leads) (#1063) and «Источники» (the source statistics, #1296). There is no «С решением» tab: a book with a decision stays in «Все».
+   A tab with no card is left out; see [Review format contract](one-request-path.md#review-format-contract-278).
    With `editorial_fit_ordering` on and a recorded fit score, the books of one date are ordered by fit score, and only «Без решения» becomes one list by score with no date sections; see [Review format contract](one-request-path.md#review-format-contract-278).
    A book whose last material change is within 14 days of the review date (`UPDATED_WINDOW_DAYS` in `autoscout/review_dates.py`) stays under its date and shows «⬆ обновлено» with its change date in every tab (the «Обновлено» column in Markdown).
    «Обновлённые» lists those books again under the date of the change, newest first.
@@ -218,6 +222,8 @@ For a fresh weekly scout, the workflow is:
 3. `finalize-codex-run --output-dir runs/current-weekly-pilot-russian/ --live-config configs/current-weekly-pilot-live.json` scans for capture and extraction artifacts and generates `codex-replay-config.json`.
 4. `run-mvp --config runs/current-weekly-pilot-russian/codex-replay-config.json` ingests the Codex-produced extraction artifacts into the normal pipeline.
 
+Every page request of step 1 goes through the Web Door (#1393, `docs/operator/web-door.md`): a source on a Host Policy entry waits that entry's delay within its own allowance, and a refused or capped source fails by name and is listed among the source problems.
+
 Sources with both a capture file and an extraction artifact become `codex-extraction-replay` entries. Source runs in the Codex-operated path report `collection_mode=codex-capture`. `run-health` emits `source_codex=` diagnostics for Codex-operated sources.
 
 ### Annual and monthly sources are collected on Sundays (#1057)
@@ -263,6 +269,30 @@ prompt:
   extract only from the named capture file, and confirm that every `evidence_url`
   is either the configured source page URL or a link present in that capture's
   `html` field.
+  For an Audible chart source only (contract family `audible-chart`, English
+  and German), the checks also accept a chart entry's `/pd/` product link
+  without its tracking parameters, such as `?ref=…&pf_rd_p=…`, which DeepSeek
+  drops (Issue #1065). The bare URL may be relative, absolute, or on the other
+  `www` host. It must match the product link of a ranked chart row, never
+  another link on the page, and that link's query may hold only the names in
+  `TRACKING_QUERY_PARAMETERS`. Collection then stores the chart row's link,
+  tracking parameters included, before the chart's grounding check runs; when
+  two rows carry the product, it keeps the one whose rank, title and authors
+  the grounding accepts. Every other source still needs the link exactly as the
+  page gives it.
+- On a ranking table that prints its week in a source note, such as
+  `Source: Circana BookScan, for the week ended Sep. 19, 2026`, a `source_week`
+  given as the ISO date of that same day (`2026-09-19`) is replaced with the
+  note's own text (`Sep. 19, 2026`) before grounding, which compares the week as
+  text (Issue #1065). The note is read by the reader the freshness check of #763
+  ages. Any other value, a different day, a note with no readable week, or a
+  note that prints any ISO date itself is grounded as given. Undated and
+  declarative rankings are unchanged.
+- On an `audiobook-ranking` source (Audiobooks.com), the rules tell the model
+  that `evidence_note` must not mention rank, position, sales, units, copies, a
+  chart week or a debut, not even to deny them, and give an example note that
+  the note filter accepts. The rule is stated for the same family the filter
+  applies to (Issue #1065).
 
 Treat the contract as binding. Most of it is enforced: an invented evidence URL,
 a changed `signal_type` or `signal_strength`, and any missing family-specific

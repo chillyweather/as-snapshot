@@ -16,9 +16,10 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlencode
-from urllib.request import HTTPRedirectHandler
 from urllib.request import Request
-from urllib.request import build_opener
+
+from autoscout import elapsed_time
+from autoscout import web_door
 
 MAX_BYTES = 100_000
 MAX_RECORDS = 5
@@ -187,15 +188,21 @@ def verified_author(source: Mapping[str, Any], isbn: str, title: str) -> str:
     return matched
 
 
-class _NoRedirect(HTTPRedirectHandler):
-    def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> None:
-        return None
+def _through_the_door(request: Request, timeout: float) -> Any:
+    """Send *request* through the Web Door, following no redirect (#1394).
+
+    DNB has no Host Policy entry, so the door adds no pause: the lookup is one
+    request a command. A redirect reaches the caller as the ``HTTPError`` it is.
+    """
+    return web_door.send(
+        request, owner=object(), wait=elapsed_time.sleep, timeout=timeout, redirects=web_door.NO_REDIRECTS
+    )
 
 
 def lookup_author(isbn: str, title: str, *, opener: Any = None) -> dict[str, str]:
-    """One bounded request, no retries or redirects, no secondary requests."""
+    """One bounded request through the Web Door, no retries or redirects, no secondary requests."""
     url = query_url(isbn)
-    open_request = opener or build_opener(_NoRedirect()).open
+    open_request = opener or _through_the_door
     request = Request(
         url, headers={"User-Agent": "AutoScout/0.1 ISBN author verification", "Accept": "application/xml"}
     )

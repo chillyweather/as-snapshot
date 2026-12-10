@@ -1,4 +1,4 @@
-"""Editorial Taste Profile commands: editorial-profile, audit-editorial-notes."""
+"""Editorial Taste Profile commands: editorial-profile, audit-editorial-notes, rights-holder-notes."""
 
 from __future__ import annotations
 
@@ -17,6 +17,10 @@ from autoscout.editorial_taste_profile import add_profile_entry
 from autoscout.editorial_taste_profile import list_profile_entries
 from autoscout.editorial_taste_profile import revoke_profile_entry
 from autoscout.editorial_taste_profile import set_profile_entry_terms
+from autoscout.rights_holder_notes import NoteRequest
+from autoscout.rights_holder_notes import add_note
+from autoscout.rights_holder_notes import list_notes
+from autoscout.rights_holder_notes import remove_note
 
 
 def _register_editorial_profile(subparsers: SubParsers) -> None:
@@ -195,7 +199,57 @@ def _handle_audit_editorial_notes(args: argparse.Namespace) -> int:
     return code
 
 
+def _register_rights_holder_notes(subparsers: SubParsers) -> None:
+    parser = subparsers.add_parser(
+        "rights-holder-notes", help="List, add or remove the editor's notes on rights holders shown on review cards."
+    )
+    notes_subparsers = parser.add_subparsers(dest="notes_command", required=True)
+    from autoscout.repository_root import repository_root
+
+    # Resolved here, so the weekly-run guard reads the directory the command writes.
+    state_dir = repository_root() / "runs" / "current-weekly-pilot-russian"
+    state_help = "State directory holding rights-holder-notes.json (default: runs/current-weekly-pilot-russian)."
+    confirm_help = "Apply after editor confirmation. Without this flag, prints the preview and returns code 3."
+    notes_list = notes_subparsers.add_parser("list", help="List the notes in effect. Read-only.")
+    notes_list.add_argument("--state-dir", type=Path, default=state_dir, help=state_help)
+    notes_list.add_argument("--json", action="store_true", help="Print one JSON object.")
+    notes_add = notes_subparsers.add_parser("add", help="Add one note for a rights-holder group.")
+    notes_add.add_argument("--group", required=True, help="A rights-holder group, or a publisher or imprint of one.")
+    notes_add.add_argument("--kind", required=True, help="cannot (Ourhouse cannot work with it) or works")
+    notes_add.add_argument(
+        "--text",
+        required=True,
+        help="The editor's words, verbatim, on one line: surrounding whitespace is dropped; nothing else is changed.",
+    )
+    notes_add.add_argument(
+        "--date",
+        default=None,
+        help="The note's day, YYYY-MM-DD. A preview defaults to today; a confirmed add needs the date the preview showed.",
+    )
+    notes_add.add_argument(
+        "--new-group", action="store_true", default=False, help="Store the note under a name that is no group yet."
+    )
+    notes_add.add_argument("--state-dir", type=Path, default=state_dir, help=state_help)
+    notes_add.add_argument("--confirmed-by-editor", action="store_true", default=False, help=confirm_help)
+    notes_remove = notes_subparsers.add_parser("remove", help="Remove one note by its id (from list).")
+    notes_remove.add_argument("--id", required=True)
+    notes_remove.add_argument("--state-dir", type=Path, default=state_dir, help=state_help)
+    notes_remove.add_argument("--confirmed-by-editor", action="store_true", default=False, help=confirm_help)
+
+
+def _handle_rights_holder_notes(args: argparse.Namespace) -> int:
+    if args.notes_command == "list":
+        return list_notes(args.state_dir, json_output=args.json)
+    if args.notes_command == "add":
+        request = NoteRequest(args.group, args.kind, args.text, args.date, args.new_group)
+        return add_note(args.state_dir, request, confirmed_by_editor=args.confirmed_by_editor)
+    if args.notes_command == "remove":
+        return remove_note(args.state_dir, args.id, confirmed_by_editor=args.confirmed_by_editor)
+    return 1
+
+
 COMMANDS: dict[str, CliCommand] = {
     "editorial-profile": CliCommand(_register_editorial_profile, _handle_editorial_profile),
     "audit-editorial-notes": CliCommand(_register_audit_editorial_notes, _handle_audit_editorial_notes),
+    "rights-holder-notes": CliCommand(_register_rights_holder_notes, _handle_rights_holder_notes),
 }

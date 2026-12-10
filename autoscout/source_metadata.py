@@ -5,6 +5,18 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any
 
+from autoscout.annual_edition import ANNUAL_EDITION_FIELD
+from autoscout.list_page_run import LIST_PAGE_BOOK_LINK_PATTERN_FIELD
+from autoscout.list_page_run import LIST_PAGE_EXPECTED_BOOKS_FIELD
+from autoscout.list_page_run import LIST_PAGE_MAX_PAGES_FIELD
+from autoscout.list_page_run import LIST_PAGE_QUERY_PARAM_FIELD
+from autoscout.list_page_run import LIST_PAGE_REQUEST_DELAY_FIELD
+from autoscout.ranking_contributors import RANKING_AUTHOR_EXCLUDED_ROLES_FIELD
+from autoscout.ranking_contributors import RANKING_AUTHOR_IGNORED_ROLES_FIELD
+from autoscout.ranking_contributors import RANKING_AUTHOR_ROLE_FORMAT_FIELD
+from autoscout.ranking_contributors import RANKING_AUTHOR_ROLE_FORMATS
+from autoscout.ranking_contributors import RANKING_AUTHOR_ROLES_FIELD
+from autoscout.ranking_contributors import RANKING_TITLE_SUFFIXES_FIELD
 from autoscout.ranking_identity import RANKING_IDENTITY_FIELDS_FIELD
 from autoscout.ranking_identity import RANKING_IDENTITY_URL_TEMPLATE_FIELD
 from autoscout.ranking_request import RANKING_REQUEST_BODY_FIELD
@@ -14,6 +26,12 @@ from autoscout.ranking_request import RANKING_REQUEST_METHODS
 from autoscout.ranking_request import RANKING_REQUEST_PAGE_FIELD
 from autoscout.ranking_response import RANKING_RESPONSE_HTML_FIELD
 from autoscout.ranking_response import RANKING_RESPONSE_LAST_PAGE_FIELD
+
+# The exact page headings whose books an agent-extracted source collects.  See
+# ``autoscout.page_category_allowlist``.
+PAGE_CATEGORY_ALLOWLIST_FIELD = "page_category_allowlist"
+# Why a page without one of those headings is refused.
+PAGE_CATEGORY_HEADING_MISSING = "page_category_heading_missing"
 
 SOURCE_METADATA_FIELDS: tuple[str, ...] = (
     "language",
@@ -170,6 +188,86 @@ RANKING_TABLE_FIELD_SPECS: tuple[RankingMetadataFieldSpec, ...] = (
         probe_scope="first",
         probe_help="Kirkus genre label a listing card must carry to be collected. Repeatable.",
     ),
+    # Issue #1337: a book list published as static JSON files, read and filtered by code.
+    RankingMetadataFieldSpec(
+        "json_book_list_index_url",
+        "string",
+        probe_option="--json-book-list-index-url",
+        probe_dest="json_book_list_index_urls",
+        probe_help="JSON book list: https URL of the JSON array of book records, on the source URL's host.",
+    ),
+    RankingMetadataFieldSpec(
+        "json_book_list_detail_url",
+        "string",
+        probe_option="--json-book-list-detail-url",
+        probe_dest="json_book_list_detail_urls",
+        probe_help="JSON book list: optional https URL of the JSON object of detail records keyed by the join key.",
+    ),
+    RankingMetadataFieldSpec(
+        "json_book_list_join_key",
+        "string",
+        probe_option="--json-book-list-join-key",
+        probe_dest="json_book_list_join_keys",
+        probe_help="JSON book list: the index field whose value keys a record's detail record.",
+    ),
+    RankingMetadataFieldSpec(
+        "json_book_list_fields",
+        "object",
+        probe_option="--json-book-list-fields",
+        probe_dest="json_book_list_fields",
+        probe_help=(
+            'JSON book list: JSON {"title": "index.title", "author": "index.author", "tags": "index.tags", '
+            '"isbn13": "detail.isbn13"}, the file and field of each.'
+        ),
+    ),
+    RankingMetadataFieldSpec(
+        "json_book_list_include_tags",
+        "list",
+        repeatable=True,
+        probe_option="--json-book-list-include-tag",
+        probe_dest="json_book_list_include_tags",
+        probe_scope="first",
+        probe_help="JSON book list: a tag every collected book carries, compared exactly. Repeatable.",
+    ),
+    RankingMetadataFieldSpec(
+        "json_book_list_exclude_tags",
+        "list",
+        repeatable=True,
+        probe_option="--json-book-list-exclude-tag",
+        probe_dest="json_book_list_exclude_tags",
+        probe_scope="first",
+        probe_help="JSON book list: a tag that leaves a book out, compared exactly. Repeatable.",
+    ),
+    RankingMetadataFieldSpec(
+        "json_book_list_min_records",
+        "int",
+        probe_option="--json-book-list-min-records",
+        probe_dest="json_book_list_min_records",
+        probe_help="JSON book list: the fewest records the index may hold; fewer fails the source.",
+    ),
+    RankingMetadataFieldSpec(
+        "json_book_list_min_books",
+        "int",
+        probe_option="--json-book-list-min-books",
+        probe_dest="json_book_list_min_books",
+        probe_help="JSON book list: the fewest books left after the tag filter; fewer fails the source.",
+    ),
+    RankingMetadataFieldSpec(
+        "json_book_list_max_response_bytes",
+        "int",
+        probe_option="--json-book-list-max-response-bytes",
+        probe_dest="json_book_list_max_response_bytes",
+        probe_help="JSON book list: optional bound of one response, up to 1000000 bytes (default 750000).",
+    ),
+    RankingMetadataFieldSpec(
+        "json_book_list_request_delay_seconds",
+        "int",
+        probe_option="--json-book-list-request-delay-seconds",
+        probe_dest="json_book_list_request_delay_seconds",
+        probe_help="JSON book list: pause before the detail request, in seconds (1 to 60).",
+    ),
+    # Issue #1261: the genre labels the Kirkus source leaves out by design; never probed.
+    RankingMetadataFieldSpec("kirkus_excluded_genre_labels", "list", repeatable=True),
     # Issue #945: the PM deals source reads the result of its own pass and is never probed.
     RankingMetadataFieldSpec("pm_max_collection_age_days", "int"),
     RankingMetadataFieldSpec("pm_category_labels", "list", repeatable=True),
@@ -178,6 +276,45 @@ RANKING_TABLE_FIELD_SPECS: tuple[RankingMetadataFieldSpec, ...] = (
     # Issue #955: the PW issue reviews source reads the result of its own pass and is never probed.
     RankingMetadataFieldSpec("pw_max_issue_age_days", "int"),
     RankingMetadataFieldSpec("pw_excluded_subsections", "list", repeatable=True),
+    # Issue #1306: the declared run of numbered pages of an exact book list.
+    # These belong to the exact-book-list family; ``autoscout.list_page_run``
+    # validates them and refuses them on every other family.
+    RankingMetadataFieldSpec(
+        LIST_PAGE_QUERY_PARAM_FIELD,
+        "string",
+        probe_option="--list-page-query-param",
+        probe_dest="list_page_query_params",
+        probe_help="Exact-book-list query parameter that numbers the list's pages; page 1 is the URL itself.",
+    ),
+    RankingMetadataFieldSpec(
+        LIST_PAGE_MAX_PAGES_FIELD,
+        "int",
+        probe_option="--list-page-max-pages",
+        probe_dest="list_page_max_pages",
+        probe_help="Exact-book-list page cap, the page that ends the run included (3 to 20).",
+    ),
+    RankingMetadataFieldSpec(
+        LIST_PAGE_REQUEST_DELAY_FIELD,
+        "int",
+        probe_option="--list-page-request-delay-seconds",
+        probe_dest="list_page_request_delay_seconds",
+        probe_help="Exact-book-list pause before every page request after the first, in seconds (1 to 60).",
+    ),
+    RankingMetadataFieldSpec(
+        LIST_PAGE_BOOK_LINK_PATTERN_FIELD,
+        "string",
+        probe_option="--list-page-book-link-pattern",
+        probe_dest="list_page_book_link_patterns",
+        probe_help="Regular expression the path of every book-level link of the list matches, e.g. ^/book-reviews/.",
+    ),
+    # Issue #1316: optional; a run that links fewer distinct books fails the source.
+    RankingMetadataFieldSpec(
+        LIST_PAGE_EXPECTED_BOOKS_FIELD,
+        "int",
+        probe_option="--list-page-expected-books",
+        probe_dest="list_page_expected_books",
+        probe_help="Optional number of books the paged exact book list publishes; a run linking fewer fails.",
+    ),
     # Issue #577: the bounded annual award list. These declare a year, a
     # category heading, and a row format instead of a reporting period.
     RankingMetadataFieldSpec(
@@ -206,7 +343,7 @@ RANKING_TABLE_FIELD_SPECS: tuple[RankingMetadataFieldSpec, ...] = (
         "string",
         probe_option="--award-row-selector",
         probe_dest="award_row_selectors",
-        probe_help="Award-list row element: li, p, tr, dd, div, or a .class selector.",
+        probe_help="Award-list row element: li, p, tr, dd, div, or a .class selector; h2 or h3 inside a rows container.",
     ),
     RankingMetadataFieldSpec(
         "award_row_format",
@@ -261,6 +398,29 @@ RANKING_TABLE_FIELD_SPECS: tuple[RankingMetadataFieldSpec, ...] = (
         probe_dest="award_category_label_elements",
         probe_help="Optional bold element a paragraph that labels an award category is set in: b or strong.",
     ),
+    # Issue #1279: a page whose year is only in prose, with no category
+    # heading, and with title and author in separate elements of each row.
+    RankingMetadataFieldSpec(
+        "award_year_phrase",
+        "string",
+        probe_option="--award-year-phrase",
+        probe_dest="award_year_phrases",
+        probe_help="Optional prize name with {year}, for example '新書大賞{year}'; the year is read only there.",
+    ),
+    RankingMetadataFieldSpec(
+        "award_rows_container",
+        "string",
+        probe_option="--award-rows-container",
+        probe_dest="award_rows_containers",
+        probe_help="Optional class selector of the one element holding the rows; replaces the category heading.",
+    ),
+    RankingMetadataFieldSpec(
+        "award_row_fields",
+        "object",
+        probe_option="--award-row-fields",
+        probe_dest="award_row_fields",
+        probe_help='Optional JSON {"title": "h4", "author": "h5, .name"}: the row elements; replaces the row format.',
+    ),
     RankingMetadataFieldSpec("metadata_ranking_table", "bool"),
     RankingMetadataFieldSpec(
         "ranking_head_404_get_fallback",
@@ -308,6 +468,52 @@ RANKING_TABLE_FIELD_SPECS: tuple[RankingMetadataFieldSpec, ...] = (
         probe_option="--ranking-author-optional",
         probe_dest="ranking_author_optional",
         probe_help="Declare that a bounded ranking row may legitimately carry no author.",
+    ),
+    # Issue #1277, ADR 0025: how the author field prints contributor roles and
+    # which series names end the titles.
+    RankingMetadataFieldSpec(
+        RANKING_AUTHOR_ROLE_FORMAT_FIELD,
+        "string",
+        probe_option="--ranking-author-role-format",
+        probe_dest="ranking_author_role_formats",
+        probe_choices=RANKING_AUTHOR_ROLE_FORMATS,
+        probe_help="How the row author field prints contributor roles. Aligned by URL order.",
+    ),
+    RankingMetadataFieldSpec(
+        RANKING_AUTHOR_ROLES_FIELD,
+        "list",
+        repeatable=True,
+        probe_option="--ranking-author-role",
+        probe_dest="ranking_author_roles",
+        probe_scope="first",
+        probe_help="One whole role word that marks an author. Repeatable.",
+    ),
+    RankingMetadataFieldSpec(
+        RANKING_AUTHOR_IGNORED_ROLES_FIELD,
+        "list",
+        repeatable=True,
+        probe_option="--ranking-author-ignored-role",
+        probe_dest="ranking_author_ignored_roles",
+        probe_scope="first",
+        probe_help="One whole role word whose names are left out of the author value. Repeatable.",
+    ),
+    RankingMetadataFieldSpec(
+        RANKING_AUTHOR_EXCLUDED_ROLES_FIELD,
+        "list",
+        repeatable=True,
+        probe_option="--ranking-author-excluded-role",
+        probe_dest="ranking_author_excluded_roles",
+        probe_scope="first",
+        probe_help="One whole role word that drops its row, such as a translator's. Repeatable.",
+    ),
+    RankingMetadataFieldSpec(
+        RANKING_TITLE_SUFFIXES_FIELD,
+        "list",
+        repeatable=True,
+        probe_option="--ranking-title-suffix",
+        probe_dest="ranking_title_suffixes",
+        probe_scope="first",
+        probe_help="One text, such as a series name, removed from the end of a row title. Repeatable.",
     ),
     RankingMetadataFieldSpec(
         RANKING_REQUEST_METHOD_FIELD,
@@ -550,6 +756,13 @@ RANKING_TABLE_FIELD_SPECS: tuple[RankingMetadataFieldSpec, ...] = (
         "int",
         detail_route=True,
     ),
+    # Issue #1281: how many seconds of the capture budget one detail page of
+    # this route earns. Absent means the default allowance.
+    RankingMetadataFieldSpec(
+        "ranking_detail_page_allowance_seconds",
+        "int",
+        detail_route=True,
+    ),
 )
 RANKING_TABLE_FIELDS: tuple[str, ...] = tuple(spec.name for spec in RANKING_TABLE_FIELD_SPECS)
 RANKING_DETAIL_CONFIG_FIELDS: tuple[str, ...] = tuple(
@@ -585,6 +798,12 @@ SOURCE_SCAFFOLD_METADATA_FIELDS: tuple[str, ...] = (
     *SOURCE_SCAFFOLD_OPTIONAL_METADATA_FIELDS,
 )
 
+# Operator declarations that are one JSON object and apply to a source of any
+# contract family. ``annual_edition`` is the edition declaration every annual
+# source carries (Issue #680); onboarding writes it verbatim (Issue #1293), and
+# ``autoscout.annual_edition`` alone validates its shape.
+SOURCE_OBJECT_METADATA_FIELDS: tuple[str, ...] = (ANNUAL_EDITION_FIELD,)
+
 EXACT_BOOK_LIST_FIELDS: tuple[str, ...] = (
     "metadata_exact_book_list",
     "expected_signal_strength",
@@ -604,6 +823,8 @@ SOURCE_TRANSPORT_FIELDS: tuple[str, ...] = ("max_response_bytes",)
 
 SOURCE_LIFECYCLE_FIELDS: tuple[str, ...] = ("lifecycle_status", "lifecycle_note")
 SOURCE_ARTIFACT_METADATA_FIELDS: tuple[str, ...] = (
+    # Issue #1205: the page check runs on every replay of a capture too.
+    PAGE_CATEGORY_ALLOWLIST_FIELD,
     "headline_card_titles",
     "children_byline_markers",
     "eligibility_outside_knowledge",

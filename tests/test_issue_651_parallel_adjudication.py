@@ -22,6 +22,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+import pytest
 from state_store_support import seed_state
 
 from autoscout.description_adjudication import ADJUDICATION_CALL_TIMEOUT_SECONDS
@@ -34,6 +35,11 @@ from autoscout.grounded_description import REASON_NOT_ATTEMPTED_STAGE_BUDGET
 from autoscout.grounded_description import BoundedHTTPError
 from autoscout.grounded_description import BoundedHTTPFetcher
 from autoscout.json_io import read_json
+
+# These tests drive the Codex CLI path, so the adjudication pin is on the Codex CLI
+# whatever the repository pin names (#1065): on another backend the adapter
+# would build a client that ignores the runner seam.
+pytestmark = pytest.mark.usefixtures("pin_on_codex_cli")
 
 OPERATION_DATE = "2026-09-14"
 

@@ -12,6 +12,8 @@ from contextlib import redirect_stderr
 from pathlib import Path
 from unittest.mock import patch
 
+from cli_support import run_cli
+
 from autoscout.cli.weekly import run_mvp as _cli_run_mvp
 from autoscout.codex_workflow import prepare_codex_extraction
 from autoscout.config import load_validated_config
@@ -447,20 +449,7 @@ class CLIValidationExitTests(unittest.TestCase):
                 encoding="utf-8",
             )
             output_dir = tmp_path / "out"
-            result = subprocess.run(
-                [
-                    sys.executable,
-                    "-m",
-                    "autoscout",
-                    "run-mvp",
-                    "--config",
-                    str(bad_config),
-                    "--output-dir",
-                    str(output_dir),
-                ],
-                capture_output=True,
-                text=True,
-            )
+            result = run_cli("run-mvp", "--config", str(bad_config), "--output-dir", str(output_dir))
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("validation failed", result.stderr)
 
@@ -473,20 +462,7 @@ class CLIValidationExitTests(unittest.TestCase):
                 encoding="utf-8",
             )
             output_dir = tmp_path / "out"
-            result = subprocess.run(
-                [
-                    sys.executable,
-                    "-m",
-                    "autoscout",
-                    "prepare-codex-extraction",
-                    "--config",
-                    str(bad_config),
-                    "--output-dir",
-                    str(output_dir),
-                ],
-                capture_output=True,
-                text=True,
-            )
+            result = run_cli("prepare-codex-extraction", "--config", str(bad_config), "--output-dir", str(output_dir))
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("validation failed", result.stderr)
 

@@ -36,7 +36,10 @@ def _mixed_rows():
     undecided, updated and leads; the editor's decision alone splits the books.
 
     Product rule changed on 2026-11-19 (authorized by the operator): the "decided" tab is gone;
-    nobody opens it, and a book with a decision stays in the "all" tab."""
+    nobody opens it, and a book with a decision stays in the "all" tab.
+
+    Product rule changed by #1305 (decided by Dima on 2026-12-03, Track 1 slice 4): the seasonal
+    tab «Лучшее за <год>» copies the undecided books on the year's best-of lists."""
     return [
         _row(idx=1, title="Fresh Book", update_delta="new", first_seen_date="2026-11-14"),
         _row(idx=2, title="Waiting Book", update_delta="unchanged", lifecycle_label="Previously seen"),
@@ -67,6 +70,12 @@ def _mixed_rows():
             editor_status="maybe_watch",
             first_seen_date="2026-09-01",
         ),
+        _row(
+            idx=9,
+            title="Listed Book",
+            lifecycle_label="Previously seen",
+            year_end_lists=[{"source_name": "PW Best Books 2026", "kind": "best-of", "year": 2026}],
+        ),
     ]
 
 
@@ -93,12 +102,16 @@ def _titles(fragment: str) -> list[str]:
 
 
 def test_the_tabs_in_order_with_their_counts():
-    html = build_html_review(_mixed_rows(), _summary(total_count=8, run_date="2026-11-14"))
+    html = build_html_review(_mixed_rows(), _summary(total_count=9, run_date="2026-11-14"))
 
     assert _tabs(html) == [
-        ("all", "Все", 6),
-        ("undecided", "Без решения", 3),
+        ("all", "Все", 7),
+        ("undecided", "Без решения", 4),
         ("updated", "Обновлённые", 1),
+        # «Наблюдать» added by #1203, operator decision of 2026-11-25.
+        ("watch", "Наблюдать", 1),
+        # «Лучшее за 2026» added by #1305, Dima's decision of 2026-12-03.
+        ("bestof", "Лучшее за 2026", 1),
         ("leads", "Сделки и права", 2),
     ]
     assert "С решением" not in html
@@ -106,7 +119,7 @@ def test_the_tabs_in_order_with_their_counts():
 
 
 def test_books_are_written_once_in_the_timeline_with_their_decision():
-    html = build_html_review(_mixed_rows(), _summary(total_count=8, run_date="2026-11-14"))
+    html = build_html_review(_mixed_rows(), _summary(total_count=9, run_date="2026-11-14"))
 
     timeline = _panel(html, "all")
     assert sorted(_cards(timeline), key=lambda card: card[1]) == [
@@ -115,6 +128,7 @@ def test_books_are_written_once_in_the_timeline_with_their_decision():
         ("yes", "Decided New Book"),
         ("yes", "Decided Updated Book"),
         ("no", "Fresh Book"),
+        ("no", "Listed Book"),
         ("no", "Waiting Book"),
     ]
     # A new or updated book with a decision is a decided book like any other.
@@ -124,8 +138,11 @@ def test_books_are_written_once_in_the_timeline_with_their_decision():
     # Leads are only in their own tab.
     assert _titles(_panel(html, "leads")) == ["Deal Book", "Decided Deal"]
     assert "Deal Book" not in timeline
-    # Every card appears once on the page, plus one copy in «Обновлённые».
-    assert html.count('<details class="cand') == 8 + 1
+    # Every card appears once on the page, plus one copy in «Обновлённые»,
+    # one copy in «Наблюдать» (#1203, operator decision of 2026-11-25)
+    # and one in «Лучшее за 2026» (#1305, Dima's decision of 2026-12-03).
+    assert html.count('<details class="cand') == 9 + 1 + 1 + 1
+    assert _titles(_panel(html, "bestof")) == ["Listed Book"]
     assert _titles(_panel(html, "updated")) == ["Decided Updated Book"]
 
 

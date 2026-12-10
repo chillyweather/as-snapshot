@@ -9,6 +9,8 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+import pytest
+
 from autoscout.codex_recovery import MAX_CAPTURE_RETRIES
 from autoscout.codex_recovery import CodexCliExtractionAgent
 from autoscout.codex_recovery import CodexResumeAdapter
@@ -24,6 +26,9 @@ from autoscout.codex_recovery import _read_resume_marker
 from autoscout.codex_recovery import _write_resume_marker
 from autoscout.codex_recovery import build_codex_extraction_prompt
 from autoscout.helper_metadata import HELPER_METADATA_FIELDS
+
+# These tests run the Codex CLI path from the default pin (#1065).
+pytestmark = pytest.mark.usefixtures("pin_on_codex_cli")
 
 
 class _UnavailableAgent:
@@ -239,9 +244,12 @@ class CodexCliExtractionAgentTests(unittest.TestCase):
                 # decided on --disable memories in issue #414. Issue #731
                 # replaced the issue #411 rule that no model or reasoning
                 # override reaches the command: extraction now passes the
-                # repository pin from configs/codex-model-pin.json, and a pin change
-                # is a reviewed commit that updates this list. No profile
-                # override reaches the command.
+                # pin from configs/codex-model-pin.json. Since #1065 the
+                # repository's extraction pin is on OpenCode Go, so this test
+                # runs on the all-Codex pin of ``pin_on_codex_cli``; the
+                # repository pin's own tripwire is in
+                # test_issue_731_codex_model_pin.py. No profile override
+                # reaches the command.
                 self.assertEqual(
                     command,
                     [

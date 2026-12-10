@@ -23,6 +23,7 @@ from datetime import date
 from datetime import timedelta
 from typing import Any
 
+from autoscout.editor_decisions import WATCH_STATUS
 from autoscout.review_presentation import LIFECYCLE_LABELS
 from autoscout.review_presentation import lifecycle_label
 
@@ -42,6 +43,22 @@ RUSSIAN_MONTHS_GENITIVE = (
     "декабря",
 )
 
+# Month names in the nominative, as a month alone is written: «октябрь 2026».
+RUSSIAN_MONTHS_NOMINATIVE = (
+    "январь",
+    "февраль",
+    "март",
+    "апрель",
+    "май",
+    "июнь",
+    "июль",
+    "август",
+    "сентябрь",
+    "октябрь",
+    "ноябрь",
+    "декабрь",
+)
+
 UNKNOWN_DATE_HEADING = "Дата неизвестна"
 UNKNOWN_CHANGE_DATE_HEADING = "Дата изменения неизвестна"
 UPDATED_MARK = "⬆ обновлено"
@@ -52,13 +69,23 @@ ARCHIVE_DECIDED_SENTENCE = "Книга с решением выходит из �
 UPDATED_WINDOW_DAYS = 14
 
 
+def russian_plural(count: int, one: str, few: str, many: str) -> str:
+    """The Russian plural form of a noun after *count*: «книга» for 1, «книги» for 3, «книг» for 14."""
+    if count % 10 == 1 and count % 100 != 11:
+        return one
+    if 2 <= count % 10 <= 4 and not 12 <= count % 100 <= 14:
+        return few
+    return many
+
+
+def russian_count(count: int, one: str, few: str, many: str) -> str:
+    """The count with the Russian plural form of its noun: «1 книга», «3 книги», «14 книг»."""
+    return f"{count} {russian_plural(count, one, few, many)}"
+
+
 def russian_days(count: int) -> str:
     """«1 день», «3 дня», «14 дней»: the count with the Russian plural form of «день»."""
-    if count % 10 == 1 and count % 100 != 11:
-        return f"{count} день"
-    if 2 <= count % 10 <= 4 and not 12 <= count % 100 <= 14:
-        return f"{count} дня"
-    return f"{count} дней"
+    return russian_count(count, "день", "дня", "дней")
 
 
 # The note of the «Обновлённые» tab, built from the window so the two cannot drift apart.
@@ -137,6 +164,22 @@ def long_russian_date(iso: str) -> str:
     return f"{int(day)} {RUSSIAN_MONTHS_GENITIVE[int(month) - 1]} {year}"
 
 
+def russian_month(iso: str) -> str:
+    """«октябрь 2026» for "2026-10" or a day of that month; any other text is returned as it is."""
+    parts = _date_parts(iso if len(iso) != 7 else f"{iso}-01")
+    if parts is None:
+        return iso
+    return f"{RUSSIAN_MONTHS_NOMINATIVE[int(parts[1]) - 1]} {parts[0]}"
+
+
+def russian_month_genitive(iso: str) -> str:
+    """«марта 2022» for "2022-03" or a day of that month, the genitive a «since» needs; other text is returned as it is."""
+    parts = _date_parts(iso if len(iso) != 7 else f"{iso}-01")
+    if parts is None:
+        return iso
+    return f"{RUSSIAN_MONTHS_GENITIVE[int(parts[1]) - 1]} {parts[0]}"
+
+
 def short_russian_date(iso: str, run_date: str) -> str:
     """«12 ноября» for a date in the run's year, «12 ноября 2025» otherwise."""
     parts = _date_parts(iso)
@@ -212,9 +255,14 @@ def reading_order(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return [row for section in date_sections(rows) for row in section.rows]
 
 
+def added_on_run_date(row: dict[str, Any], run_date: str) -> bool:
+    """True for a card outside an archive block added on *run_date*: «добавлено в последний запуск»."""
+    return bool(run_date) and not row.get("archive_pending") and added_date(row) == run_date
+
+
 def added_on_run_date_count(rows: list[dict[str, Any]], run_date: str) -> int:
     """How many cards outside an archive block were added on *run_date*."""
-    return sum(1 for row in rows if not row.get("archive_pending") and run_date and added_date(row) == run_date)
+    return sum(1 for row in rows if added_on_run_date(row, run_date))
 
 
 def marked_updated_count(rows: list[dict[str, Any]], review_day: str) -> int:
@@ -236,3 +284,41 @@ def updated_sections(rows: list[dict[str, Any]], review_day: str) -> list[DateSe
     sections = sorted(by_date.values(), key=lambda section: section.date, reverse=True)
     sections.sort(key=lambda section: section.date == "")
     return sections
+
+
+# The watched books (#1203): every card with the decision «Наблюдать».
+WATCH_DUE_TOOLTIP = "Пора вернуться к этой книге"
+WATCH_TAB_NOTE = (
+    "Книги и сделки с решением «Наблюдать»: сначала те, к которым пора вернуться, затем по дате возврата, "
+    "книги без даты — в конце. Каждая из них остаётся и в своём списке."
+)
+
+
+def return_date(row: dict[str, Any]) -> str:
+    """The ISO day the editor means to come back to a watched card, or "" when it has none."""
+    value = str(row.get("editor_return_date", "") or "").strip()
+    return value if _iso_day(value) is not None else ""
+
+
+def is_watch_due(row: dict[str, Any], run_date: str) -> bool:
+    """True for a watched card whose return date is on or before *run_date*."""
+    returned, review = return_date(row), _iso_day(run_date)
+    return bool(returned) and review is not None and date.fromisoformat(returned) <= review
+
+
+def watch_order(rows: list[dict[str, Any]], run_date: str) -> list[dict[str, Any]]:
+    """The cards with the decision «Наблюдать», in the order of their tab.
+
+    First the cards whose return date has come (on or before *run_date*),
+    earliest first; then the future dates, nearest first; then the cards
+    without a date. Cards of one date keep the order the review lists them in.
+    Without a readable *run_date* no card is due, so every dated card sorts by
+    its date.
+    """
+    watched = [row for row in reading_order(rows) if str(row.get("editor_status", "") or "").strip() == WATCH_STATUS]
+    return sorted(watched, key=lambda row: (not is_watch_due(row, run_date), not return_date(row), return_date(row)))
+
+
+def watch_due_count(rows: list[dict[str, Any]], run_date: str) -> int:
+    """How many watched cards are due on *run_date*."""
+    return sum(1 for row in watch_order(rows, run_date) if is_watch_due(row, run_date))

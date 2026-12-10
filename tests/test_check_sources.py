@@ -10,8 +10,8 @@ from typing import Any
 
 import pytest
 
-import autoscout.source_collectors as collectors_module
 from autoscout.source_check import check_sources
+from tests.door_fakes import DoorSeam
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -123,14 +123,14 @@ def test_repo_pilot_config_replay_probe_is_green(capsys: pytest.CaptureFixture[s
 
 
 def test_repo_pilot_nonfiction_replay_uses_fixtures_without_network(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+    door_seam: DoorSeam, tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Fixture-mode Nonfiction.fr capture must be precollected without HTTP."""
 
     def forbidden_urlopen(*_args: Any, **_kwargs: Any) -> Any:
         raise AssertionError("fixture-mode Nonfiction.fr attempted network access")
 
-    monkeypatch.setattr(collectors_module, "urlopen", forbidden_urlopen)
+    door_seam.opener(forbidden_urlopen)
     output_dir = tmp_path / "source-check"
     exit_code = check_sources(ROOT / "configs/current-weekly-pilot.json", output_dir=output_dir, live=False)
     out = capsys.readouterr().out

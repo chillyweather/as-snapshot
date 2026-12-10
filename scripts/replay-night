@@ -1,0 +1,51 @@
+#!/usr/bin/env bash
+# Night Replay launcher (issues #1359, #1360).
+#
+# Callable without spelling `python`. Resolves a usable project
+# interpreter deterministically (same policy as scripts/run-weekly)
+# and execs the offline, read-only replay of past nights' first half.
+#
+# Usage (from repository root or any subdirectory):
+#   ./scripts/replay-night 2026-12-07
+#   ./scripts/replay-night 2026-11-01..2026-12-07 --summary
+#   ./scripts/replay-night .. --jobs 4
+#   ./scripts/replay-night --list
+#
+# Exit codes: 0 every night identical, 1 some night differs, 2 refused or
+# an error in some night, 3 some night not replayable, 4 reserved (Tape
+# Miss). A mixed range returns the first present of 2, 1, 4, 3, 0. The
+# contract is docs/agents/contracts/night-replay.md.
+
+set -euo pipefail
+
+# -- Resolve repository root ------------------------------------------------
+# Pure Bash builtins before interpreter resolution: `dirname` is an external
+# command and would print a confusing "command not found" on a controlled or
+# empty PATH, so the script directory comes from parameter expansion of
+# BASH_SOURCE[0] plus the builtin cd/pwd instead.
+SCRIPT_PATH="${BASH_SOURCE[0]}"
+SCRIPT_DIR="${SCRIPT_PATH%/*}"
+if [[ "${SCRIPT_DIR}" == "${SCRIPT_PATH}" ]]; then
+    # No slash in the path: the script was named without a directory prefix.
+    SCRIPT_DIR="."
+fi
+REPO_ROOT="$(cd -- "${SCRIPT_DIR}/.." && pwd)"
+
+# -- Resolve project interpreter --------------------------------------------
+# 1. The project-local virtualenv (fastest, no PATH lookup).
+declare VENV_PYTHON="${REPO_ROOT}/.venv/bin/python"
+if [[ -x "${VENV_PYTHON}" ]]; then
+    INTERPRETER="${VENV_PYTHON}"
+elif command -v python3 >/dev/null 2>&1; then
+    # 2. Host python3 (fallback).
+    INTERPRETER="$(command -v python3)"
+else
+    echo "auto-scout: no usable Python interpreter found" >&2
+    echo "  checked: ${VENV_PYTHON} (not executable)" >&2
+    echo "  python3 not on PATH" >&2
+    exit 1
+fi
+
+# -- Canonical invocation ----------------------------------------------------
+cd "${REPO_ROOT}"
+exec "${INTERPRETER}" -m autoscout.night_replay "$@"

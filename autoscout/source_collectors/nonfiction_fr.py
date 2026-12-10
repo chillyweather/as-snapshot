@@ -1,9 +1,9 @@
 from __future__ import annotations
 
 import json
-import re
 import xml.etree.ElementTree as ET
 from calendar import month_name
+from collections.abc import Mapping
 from dataclasses import dataclass
 from email.utils import parsedate_to_datetime
 from pathlib import Path
@@ -12,16 +12,23 @@ from urllib.error import HTTPError
 from urllib.error import URLError
 from urllib.request import Request
 
+from autoscout import web_door
+from autoscout.client_stack import REFUSAL_HTTP_STATUSES
+from autoscout.client_stack import refusal_debug
 from autoscout.helper_metadata import HelperMetadataError
 from autoscout.helper_metadata import enrich_with_helper_metadata
 from autoscout.helper_metadata import load_helper_metadata
 from autoscout.json_io import read_json
 from autoscout.json_io import write_json
+from autoscout.nonfiction_fr_card import is_complete_nonfiction_fr_book
+from autoscout.nonfiction_fr_card import nonfiction_fr_book_blocks
+from autoscout.source_collectors.agent_fetch import WEB_DOOR_REFUSED_STATUS
+from autoscout.source_collectors.agent_fetch import capture_send
+from autoscout.source_collectors.agent_fetch import door_refusal_debug
 from autoscout.source_collectors.base import CollectorResult
+from autoscout.source_collectors.base import CollectorRunError
 from autoscout.source_collectors.base import _collector_error
-from autoscout.source_collectors.base import clean_text
 from autoscout.source_collectors.base import collector_request_headers
-from autoscout.source_collectors.base import collectors_pkg
 from autoscout.source_collectors.base import likely_blocked_response
 from autoscout.source_collectors.base import resolve_config_path
 from autoscout.source_collectors.base import same_domain
@@ -49,8 +56,10 @@ class NonfictionFrCollector:
         live_fetch = self.variant == "live" and not (
             source.get("rss_fixture_file") or source.get("review_pages_fixture_file")
         )
+        # One run token for every request of this collection, as capture's (#1393).
+        owner = object()
         if live_fetch:
-            rss_text, debug_metadata = live_nonfiction_fr_rss(source)
+            rss_text, debug_metadata = live_nonfiction_fr_rss(source, owner=owner)
             pages: dict[str, Any] = {}
         else:
             rss_text, pages, debug_metadata = configured_nonfiction_fr_inputs(config_path, source)
@@ -84,7 +93,16 @@ class NonfictionFrCollector:
                 continue
             page = pages.get(item_url)
             if live_fetch:
-                page = live_nonfiction_fr_review_page(item_url, source)
+                try:
+                    page = live_nonfiction_fr_review_page(item_url, source, owner=owner)
+                except CollectorRunError as exc:
+                    # A review page the Web Door refused (its redirect led into a
+                    # Host Policy entry) loses its item, as a page resolved
+                    # elsewhere does; the feed still fails the source (#1393).
+                    if exc.debug_metadata.get("safe_failure_status") != WEB_DOOR_REFUSED_STATUS:
+                        raise
+                    dropped.append({"guid": guid, "reason": "review_page_refused_by_web_door"})
+                    continue
             if not isinstance(page, dict):
                 dropped.append({"guid": guid, "reason": "review_page_unavailable"})
                 continue
@@ -97,7 +115,7 @@ class NonfictionFrCollector:
             # already counts for one, so count the extra blocks found.
             raw_mention_count += max(0, len(blocks) - 1)
             review_date = nonfiction_fr_review_date(str(entry.get("pub_date", "")))
-            complete_blocks = [block for block in blocks if _is_complete_book(block)]
+            complete_blocks = [block for block in blocks if is_complete_nonfiction_fr_book(block)]
             if not review_date or not complete_blocks:
                 dropped.extend(
                     {"guid": guid, "reason": "not_a_complete_book_review"} for _ in range(max(1, len(blocks)))
@@ -107,7 +125,7 @@ class NonfictionFrCollector:
             # Failing closed is per book: an incomplete block in a multi-book
             # card is recorded and dropped without losing its complete siblings.
             for block in blocks:
-                if not _is_complete_book(block):
+                if not is_complete_nonfiction_fr_book(block):
                     dropped.append({"guid": guid, "reason": "incomplete_book_in_card"})
             for metadata in complete_blocks:
                 mentions.append(
@@ -235,8 +253,12 @@ def configured_nonfiction_fr_inputs(
     )
 
 
-def nonfiction_fr_max_new_items(source: dict[str, Any]) -> int:
-    raw_value = source.get("max_new_items_per_run", 12)
+# The review pages one live collection reads when the source declares no limit of its own.
+DEFAULT_MAX_NEW_ITEMS = 12
+
+
+def nonfiction_fr_max_new_items(source: Mapping[str, Any]) -> int:
+    raw_value = source.get("max_new_items_per_run", DEFAULT_MAX_NEW_ITEMS)
     try:
         value = int(raw_value)
     except (TypeError, ValueError):
@@ -252,7 +274,16 @@ def nonfiction_fr_max_new_items(source: dict[str, Any]) -> int:
     return value
 
 
-def _fetch_nonfiction_fr_document(url: str, source: dict[str, Any], *, max_bytes: int) -> tuple[str, str]:
+def _fetch_nonfiction_fr_document(
+    url: str, source: dict[str, Any], *, max_bytes: int, owner: object | None = None
+) -> tuple[str, str]:
+    """Read one nonfiction.fr document through the Web Door, following its redirects, each hop checked (#1393).
+
+    No delay is declared, as before; the Host Policy's ``nonfiction-fr`` entry
+    asks a pause between the feed and each review page (#1395). A wait the door
+    asks for is paid from the source's capture allowance, and a refusal fails
+    the source by name.
+    """
     request = Request(url, headers=collector_request_headers())
     try:
         timeout = float(source.get("timeout_seconds", 10))
@@ -267,16 +298,29 @@ def _fetch_nonfiction_fr_document(url: str, source: dict[str, Any], *, max_bytes
             debug_metadata={"collector_kind": "nonfiction-fr", "safe_failure_status": "invalid_timeout"},
         )
     try:
-        with collectors_pkg().urlopen(request, timeout=timeout) as response:
+        with capture_send(
+            request,
+            source,
+            owner=owner if owner is not None else object(),
+            collector_kind="nonfiction-fr",
+            label="Nonfiction.fr live collection",
+            timeout=timeout,
+            redirects=web_door.FOLLOW_REDIRECTS,
+        ) as response:
             resolved_url = response.geturl()
             body = response.read(max_bytes + 1)
+    except web_door.WebDoorRefusal as refusal:
+        raise _collector_error(
+            f"Nonfiction.fr live collection refused by the Web Door: {refusal.describe()}",
+            debug_metadata=door_refusal_debug(refusal, "nonfiction-fr"),
+        ) from None
     except TimeoutError:
         raise _collector_error(
             "Nonfiction.fr live collection failed: request timed out",
             debug_metadata={"collector_kind": "nonfiction-fr", "safe_failure_status": "timeout"},
         )
     except HTTPError as exc:
-        status = "skipped" if exc.code in {401, 403, 429} else "failed"
+        status = "skipped" if exc.code in REFUSAL_HTTP_STATUSES else "failed"
         raise _collector_error(
             f"Nonfiction.fr live collection failed: HTTP {exc.code}",
             status=status,
@@ -284,6 +328,7 @@ def _fetch_nonfiction_fr_document(url: str, source: dict[str, Any], *, max_bytes
                 "collector_kind": "nonfiction-fr",
                 "safe_failure_status": "source_blocked" if status == "skipped" else "http_error",
                 "http_status": str(exc.code),
+                **(refusal_debug() if status == "skipped" else {}),
             },
         )
     except URLError as exc:
@@ -301,12 +346,16 @@ def _fetch_nonfiction_fr_document(url: str, source: dict[str, Any], *, max_bytes
         raise _collector_error(
             "Nonfiction.fr live collection blocked by CAPTCHA-like response",
             status="skipped",
-            debug_metadata={"collector_kind": "nonfiction-fr", "safe_failure_status": "source_blocked"},
+            debug_metadata={
+                "collector_kind": "nonfiction-fr",
+                "safe_failure_status": "source_blocked",
+                **refusal_debug(),
+            },
         )
     return resolved_url, text
 
 
-def live_nonfiction_fr_rss(source: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+def live_nonfiction_fr_rss(source: dict[str, Any], *, owner: object | None = None) -> tuple[str, dict[str, Any]]:
     if not source.get("enable_live"):
         raise _collector_error(
             "Nonfiction.fr live collection requires enable_live: true",
@@ -316,7 +365,7 @@ def live_nonfiction_fr_rss(source: dict[str, Any]) -> tuple[str, dict[str, Any]]
     url = str(source.get("url", "")).strip()
     if not url:
         raise _collector_error("Nonfiction.fr live collection requires a configured RSS URL")
-    resolved_url, rss_text = _fetch_nonfiction_fr_document(url, source, max_bytes=400_000)
+    resolved_url, rss_text = _fetch_nonfiction_fr_document(url, source, max_bytes=400_000, owner=owner)
     if normalize_source_identity(resolved_url) != normalize_source_identity(url):
         raise _collector_error(
             "Nonfiction.fr RSS resolved to a different source target",
@@ -329,8 +378,10 @@ def live_nonfiction_fr_rss(source: dict[str, Any]) -> tuple[str, dict[str, Any]]
     return rss_text, {"live_fetch": True, "source_url": url, "resolved_url": resolved_url}
 
 
-def live_nonfiction_fr_review_page(item_url: str, source: dict[str, Any]) -> dict[str, str]:
-    resolved_url, markup = _fetch_nonfiction_fr_document(item_url, source, max_bytes=500_000)
+def live_nonfiction_fr_review_page(
+    item_url: str, source: dict[str, Any], *, owner: object | None = None
+) -> dict[str, str]:
+    resolved_url, markup = _fetch_nonfiction_fr_document(item_url, source, max_bytes=500_000, owner=owner)
     return {"resolved_url": resolved_url, "html": markup}
 
 
@@ -413,121 +464,6 @@ def nonfiction_fr_rss_entries(rss_text: str) -> list[dict[str, str]]:
             }
         )
     return entries
-
-
-def nonfiction_fr_book_blocks(markup: str) -> list[dict[str, Any]]:
-    """Return one metadata dict per book block in the review's book card.
-
-    A joint review card holds one container per reviewed book. When those
-    containers are present, each starts a book: a container with exactly one ``<h6>``
-    title is that book, and a container with no title or several titles
-    cannot be attributed to one book, so it yields incomplete blocks rather
-    than lending its authors or facts to a neighbour. A card without identified
-    book containers falls back to the titles: everything from one ``<h6>``
-    up to the next (or the end of the card) belongs to that book, and content
-    before the first ``<h6>`` belongs to no book. Fields a block does not carry stay
-    empty so the caller can fail closed per book instead of per article.
-    """
-    book_card = re.search(
-        r"<aside\b[^>]*class=[\"'][^\"']*\bpost-content__book\b[^\"']*[\"'][^>]*>(.*?)</aside>",
-        markup,
-        flags=re.IGNORECASE | re.DOTALL,
-    )
-    if not book_card:
-        return []
-    card = book_card.group(1)
-    containers = _nonfiction_fr_book_containers(card)
-    if not containers:
-        headings = list(_NONFICTION_FR_TITLE.finditer(card))
-        return [
-            _nonfiction_fr_book_block(
-                clean_text(heading.group(1)),
-                card[heading.end() : headings[index + 1].start() if index + 1 < len(headings) else len(card)],
-            )
-            for index, heading in enumerate(headings)
-        ]
-    blocks: list[dict[str, Any]] = []
-    for segment in containers:
-        titles = list(_NONFICTION_FR_TITLE.finditer(segment))
-        if len(titles) == 1:
-            blocks.append(_nonfiction_fr_book_block(clean_text(titles[0].group(1)), segment))
-        elif len(titles) > 1:
-            blocks.extend(_nonfiction_fr_book_block(clean_text(title.group(1)), "") for title in titles)
-        else:
-            blocks.append(_nonfiction_fr_book_block("", segment))
-    return blocks
-
-
-_NONFICTION_FR_TITLE = re.compile(r"<h6\b[^>]*>(.*?)</h6>", flags=re.IGNORECASE | re.DOTALL)
-_NONFICTION_FR_DIV_TAG = re.compile(r"</?div\b[^>]*>", flags=re.IGNORECASE)
-
-
-def _nonfiction_fr_book_containers(card: str) -> list[str]:
-    """Extract the site's book-card divs without treating inner images as books."""
-    stack: list[tuple[int, bool]] = []
-    found: list[tuple[int, int]] = []
-    for match in _NONFICTION_FR_DIV_TAG.finditer(card):
-        if match.group().startswith("</"):
-            if not stack:
-                continue
-            start, is_book = stack.pop()
-            if is_book:
-                found.append((start, match.end()))
-            continue
-        class_match = re.search(r"\sclass\s*=\s*[\"']([^\"']*)[\"']", match.group(), flags=re.IGNORECASE)
-        classes = set(class_match.group(1).split()) if class_match else set()
-        stack.append((match.start(), "flex" in classes))
-    found.sort()
-    selected: list[tuple[int, int]] = []
-    for start, end in found:
-        if not selected or start >= selected[-1][1]:
-            selected.append((start, end))
-    return [card[start:end] for start, end in selected]
-
-
-def _nonfiction_fr_book_block(title: str, segment: str) -> dict[str, Any]:
-    authors = [
-        clean_text(value)
-        for value in re.findall(
-            r"<a\b[^>]*href=[\"'][^\"']*fiche-auteur[^\"']*[\"'][^>]*>(.*?)</a>",
-            segment,
-            flags=re.IGNORECASE | re.DOTALL,
-        )
-    ]
-    facts = [
-        clean_text(value)
-        for value in re.findall(
-            r"<p\b[^>]*class=[\"'][^\"']*\bf-pn\b[^\"']*[\"'][^>]*>(.*?)</p>",
-            segment,
-            flags=re.IGNORECASE | re.DOTALL,
-        )
-    ]
-    years = [fact for fact in facts if re.fullmatch(r"(?:19|20)\d{2}", fact)]
-    page_counts = [fact for fact in facts if re.fullmatch(r"\d+\s+pages?", fact, flags=re.IGNORECASE)]
-    if len(years) > 1 or len(page_counts) > 1:
-        # A book has one year and one page count, so a repeat means the
-        # block holds more than one book's facts: fail closed.
-        facts = []
-    publication_year = next((fact for fact in facts if re.fullmatch(r"(?:19|20)\d{2}", fact)), "")
-    publisher = next(
-        (
-            fact
-            for fact in facts
-            if fact != publication_year and not re.fullmatch(r"\d+\s+pages?", fact, flags=re.IGNORECASE)
-        ),
-        "",
-    )
-    return {
-        "title": title,
-        "primary_authors": [author for author in authors if author],
-        "publication_year": publication_year,
-        "publisher": publisher,
-    }
-
-
-def _is_complete_book(block: dict[str, Any]) -> bool:
-    """Say whether a book block carries the full Source Mention identity."""
-    return bool(block["title"] and block["primary_authors"] and block["publication_year"] and block["publisher"])
 
 
 def nonfiction_fr_review_date(raw_date: str) -> str:

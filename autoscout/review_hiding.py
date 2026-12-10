@@ -11,6 +11,9 @@ A third reason is the editor's own decision on another edition of the book:
 an undecided card whose linked records she marked already known or rejected
 is withheld too, on the same terms. Dismissing the link, or changing that
 decision, brings the card back.
+
+A fourth is the category of a book only one source reported: a source can
+declare categories it no longer collects (``hidden_card_categories``, #1205).
 """
 
 from __future__ import annotations
@@ -26,8 +29,11 @@ from autoscout.config import resolve_weekly_portfolio_or_raise
 from autoscout.editorial_taste_profile import PreparedRule
 from autoscout.editorial_taste_profile import hard_rule_hidden_record
 from autoscout.editorial_taste_profile import rule_matchable_candidate
+from autoscout.hidden_card_categories import CategoryHide
+from autoscout.hidden_card_categories import category_hides
 from autoscout.identity import normalize_identity_text
 from autoscout.json_io import read_json_or_default
+from autoscout.work_age import CATALOGUE_WORK_ONLY_SIGNAL
 
 HIDDEN_FROM_REVIEW_ARTIFACT = "hidden-from-review.json"
 RETIRED_CARDS_HIDDEN_FIELD = "retired_cards_hidden"
@@ -37,6 +43,7 @@ EARLIER_SOURCE_NAMES_FIELD = "earlier_source_names"
 HIDDEN_BY_HARD_RULE = "hard_rule"
 HIDDEN_BY_RETIRED_SOURCE = "retired_source"
 HIDDEN_BY_DECIDED_EDITION = "decided_other_edition"
+HIDDEN_BY_SOURCE_CATEGORY = "source_category"
 
 # A decision that settles the book whatever the edition: she knows it, or she
 # does not want it. A book she is interested in is different: a new edition of
@@ -44,9 +51,10 @@ HIDDEN_BY_DECIDED_EDITION = "decided_other_edition"
 EDITOR_STATUSES_THAT_SETTLE_A_BOOK = frozenset({"already_known", "reject"})
 # How the Markdown and the HTML review name these cards in the withheld count.
 DECIDED_EDITION_HIDDEN_LABEL = "уже решённых в другом издании"
+SOURCE_CATEGORY_HIDDEN_LABEL = "из рубрик, которые источник больше не собирает"
 
 # A card the editor is still working with stays in the review after its
-# sources are retired: her own decision is a reason to keep seeing the book.
+# sources are retired, or its category is no longer collected: her own decision is a reason to keep seeing the book.
 EDITOR_STATUSES_KEPT_AFTER_RETIREMENT = frozenset({"interested", "maybe_watch", "needs_deeper_analysis"})
 
 
@@ -79,13 +87,27 @@ def withdrawn_source_names_from_config(config_path: Path) -> frozenset[str]:
     configuration, so a render never mistakes a wrong path for "no source
     is retired".
     """
+    return withdrawn_source_names(_configured_sources(config_path))
+
+
+def category_hides_from_config(config_path: Path) -> tuple[CategoryHide, ...]:
+    """Read the categories each source hides from a weekly configuration file, on the same terms."""
+    return category_hides(_configured_sources(config_path))
+
+
+def configured_sources_from_config(config_path: Path) -> list[Any]:
+    """Read the configured portfolio's sources from a weekly configuration file, on the same terms."""
+    return _configured_sources(config_path)
+
+
+def _configured_sources(config_path: Path) -> list[Any]:
     if not config_path.is_file():
         raise ValueError(f"configuration file not found: {config_path}")
     raw = read_json_or_default(config_path, {})
     if not isinstance(raw, dict):
         raise ValueError(f"configuration is not a JSON object: {config_path}")
     sources = resolve_weekly_portfolio_or_raise(raw, config_path).get("sources", [])
-    return withdrawn_source_names(sources if isinstance(sources, list) else [])
+    return sources if isinstance(sources, list) else []
 
 
 def evidence_source_names(evidence: Any) -> set[str]:
@@ -112,12 +134,14 @@ def review_hidden_record(
     withdrawn_sources: frozenset[str],
     *,
     editor_status: str = "",
+    category_hides: Sequence[CategoryHide] = (),
 ) -> dict[str, Any] | None:
     """Return why *record* is withheld from the review, or ``None`` when it is shown.
 
     A Hard Rule is the editor's own "never", so it applies whatever she
-    decided about the single book. Source retirement is weaker: it spares a
-    card that carries one of ``EDITOR_STATUSES_KEPT_AFTER_RETIREMENT``.
+    decided about the single book. Source retirement and a source's hidden
+    categories are weaker: they spare a card that carries one of
+    ``EDITOR_STATUSES_KEPT_AFTER_RETIREMENT``.
 
     A caller that judges many records passes *hard_rules* prepared once with
     ``prepare_rules`` (#1165).
@@ -127,17 +151,34 @@ def review_hidden_record(
         hidden = hard_rule_hidden_record(candidate, hard_rules)
         if hidden is not None:
             return {**hidden, "hidden_by": HIDDEN_BY_HARD_RULE}
-    if not withdrawn_sources or editor_status.strip() in EDITOR_STATUSES_KEPT_AFTER_RETIREMENT:
+    if not (withdrawn_sources or category_hides) or editor_status.strip() in EDITOR_STATUSES_KEPT_AFTER_RETIREMENT:
         return None
     source_names = sorted(evidence_source_names(candidate.data["source_evidence"]))
     # A source that reported the book in an earlier run counts like a current one.
     earlier_names = remembered_source_names(record, candidate.data["source_evidence"])
-    if not source_names or not {*source_names, *earlier_names} <= withdrawn_sources:
+    if not source_names:
         return None
-    return {
+    all_names = {*source_names, *earlier_names}
+    card = {
         "identity_key": candidate.identity_key(),
         "title": str(candidate.data.get("title", "")),
         "primary_authors": list(candidate.data.get("primary_authors", [])),
+    }
+    if not all_names <= withdrawn_sources:
+        hide = next((hide for hide in category_hides if all_names == {hide.source_name} and hide.hides(record)), None)
+        if hide is None:
+            return None
+        category = str(record.get("candidate_category", "")).strip()
+        return {
+            **card,
+            "hidden_by": HIDDEN_BY_SOURCE_CATEGORY,
+            "source_name": hide.source_name,
+            "category": category,
+            "reason": f"The only source that reported this card, {hide.source_name}, no longer collects "
+            f"its category: {category}",
+        }
+    return {
+        **card,
         "hidden_by": HIDDEN_BY_RETIRED_SOURCE,
         "retired_sources": source_names,
         "reason": "Every source that reported this card is retired with its cards withdrawn: "
@@ -177,11 +218,16 @@ def link_names_the_same_book(signals: Sequence[str], titles: tuple[Sequence[str]
     Titles are matched up to the colon, so the volumes of a series match
     too. *titles* holds the known titles of each record: when both sides
     carry subtitles and share none, the link stays a hint, unless the two
-    records have the same ISBN.
+    records have the same ISBN. A pair only a shared catalogue work reports
+    (``catalogue_work_only``, #1353) stays a hint; a shared catalogue work
+    changes nothing in the answer for a pair another rule reports (hiding on
+    a confirmed catalogue link is #1374).
     """
     if not {"same_given_name", "nickname"} & set(signals) or "author_missing" in signals:
         return False
     if "title_containment" in signals:
+        return False
+    if CATALOGUE_WORK_ONLY_SIGNAL in signals:
         return False
     if "isbn_match" in signals:
         return True

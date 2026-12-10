@@ -18,6 +18,7 @@ from autoscout.source_page_identity import ranking_rows
 from autoscout.source_page_identity import validate_page_shape
 from autoscout.source_page_identity import validate_ranking_contract_metadata
 from autoscout.source_page_identity import validate_ranking_detail_pages
+from tests.door_fakes import DoorSeam
 
 FIXTURE_DIR = Path(__file__).parent / "fixtures" / "issue-585-ranking-detail-route"
 
@@ -1145,8 +1146,9 @@ def test_duplicate_detail_urls_fail_before_network() -> None:
     assert "duplicate detail URL" in error
 
 
-def test_live_detail_fetch_uses_detail_category_without_title_filtering(monkeypatch: pytest.MonkeyPatch) -> None:
-    import autoscout.source_collectors as collectors
+def test_live_detail_fetch_uses_detail_category_without_title_filtering(
+    door_seam: DoorSeam, monkeypatch: pytest.MonkeyPatch
+) -> None:
     from autoscout.source_collectors import fetch_agent_source_page
 
     source = grounded_detail_source(
@@ -1161,7 +1163,7 @@ def test_live_detail_fetch_uses_detail_category_without_title_filtering(monkeypa
             return _FakeResponse(url, two_row_list_html())
         return _FakeResponse(url, detail_page()[0]["html"])
 
-    monkeypatch.setattr(collectors, "urlopen", opener)
+    door_seam.opener(opener)
     page, _debug = fetch_agent_source_page(
         tmp_path := __import__("pathlib").Path("."),
         tmp_path,
@@ -1177,11 +1179,12 @@ def test_live_detail_fetch_uses_detail_category_without_title_filtering(monkeypa
     assert all(item["source_page"] == item["detail_url"] for item in page["detail_pages"])
 
 
-def test_live_detail_fetch_enforces_cap_before_any_detail_request(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_live_detail_fetch_enforces_cap_before_any_detail_request(
+    door_seam: DoorSeam, monkeypatch: pytest.MonkeyPatch
+) -> None:
     from datetime import date
     from pathlib import Path
 
-    import autoscout.source_collectors as collectors
     from autoscout.source_collectors import CollectorRunError
     from autoscout.source_collectors import fetch_agent_source_page
 
@@ -1196,7 +1199,7 @@ def test_live_detail_fetch_enforces_cap_before_any_detail_request(monkeypatch: p
         calls.append(request.full_url)
         return _FakeResponse(request.full_url, two_row_list_html())
 
-    monkeypatch.setattr(collectors, "urlopen", opener)
+    door_seam.opener(opener)
     with pytest.raises(CollectorRunError, match="max_pages"):
         fetch_agent_source_page(Path("."), Path("."), source, reference_date=date(2026, 8, 24))
     assert calls == ["https://example.test/ranking"]

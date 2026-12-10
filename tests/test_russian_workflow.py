@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 import json
-import subprocess
-import sys
 import tempfile
 import unittest
 from pathlib import Path
+
+from cli_support import run_cli
 
 from autoscout.russian_workflow import completion_message
 from autoscout.russian_workflow import intervention_message
@@ -190,21 +190,7 @@ class RussianWorkflowAcceptanceTests(unittest.TestCase):
             output_dir = tmp_path / "run"
             output_dir.mkdir()
 
-            proc = subprocess.run(
-                [
-                    sys.executable,
-                    "-m",
-                    "autoscout",
-                    "run-mvp",
-                    "--config",
-                    str(config_path),
-                    "--output-dir",
-                    str(output_dir),
-                ],
-                capture_output=True,
-                text=True,
-                check=False,
-            )
+            proc = run_cli("run-mvp", "--config", str(config_path), "--output-dir", str(output_dir))
 
             self.assertEqual(proc.returncode, 0, f"Failed: {proc.stderr}")
             self.assertTrue((output_dir / "editor-facing.csv").exists())

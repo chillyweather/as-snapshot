@@ -289,7 +289,6 @@ def _capture_is_current(output_dir: Path, config_path: Path, operation_date: dat
         if not isinstance(raw_items, list) or not isinstance(precollected, list):
             return False
         item_ids: set[tuple[str, str, str]] = set()
-        validator = ProductionCodexAdapter()
         for item in raw_items:
             if not isinstance(item, dict) or item.get("operation_id") != run_id:
                 return False
@@ -326,7 +325,7 @@ def _capture_is_current(output_dir: Path, config_path: Path, operation_date: dat
                     return False
                 if hashlib.sha256(extraction.read_bytes()).hexdigest() != artifact_digest:
                     return False
-                if not validator._validate_extraction_artifact(extraction, item, capture):
+                if not ProductionCodexAdapter.validate_extraction_artifact(extraction, item, capture):
                     return False
 
         pre_ids: set[tuple[str, str, str]] = set()
@@ -398,7 +397,6 @@ def validated_artifact_allowlist(output_dir: Path, config_path: Path, operation_
         from autoscout.codex_recovery import ProductionCodexAdapter
 
         run_id = marker["run_id"]
-        validator = ProductionCodexAdapter()
         for item in worklist["work_items"]:
             capture = safe_artifact_path(output_dir, item.get("capture_file"))
             if capture is not None and capture.is_file():
@@ -419,7 +417,7 @@ def validated_artifact_allowlist(output_dir: Path, config_path: Path, operation_
                 # An interrupted extractor may have published a valid result
                 # just before recording its marker. Use the same independent
                 # validation as fulfill(), bound to this operation's capture.
-                if validator._validate_extraction_artifact(extraction, item, capture):
+                if ProductionCodexAdapter.validate_extraction_artifact(extraction, item, capture):
                     allowlist.add(extraction)
                 continue
             if len(evidence) != 1:
@@ -428,7 +426,7 @@ def validated_artifact_allowlist(output_dir: Path, config_path: Path, operation_
             if (
                 isinstance(digest, str)
                 and hashlib.sha256(extraction.read_bytes()).hexdigest() == digest
-                and validator._validate_extraction_artifact(extraction, item, capture)
+                and ProductionCodexAdapter.validate_extraction_artifact(extraction, item, capture)
             ):
                 allowlist.add(extraction)
         for entry in worklist["precollected_sources"]:

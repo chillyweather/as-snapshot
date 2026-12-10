@@ -382,7 +382,7 @@ def test_describe_reports_the_database_and_whether_the_export_is_current(tmp_pat
     described = store.describe()
     assert {key: described[key] for key in ("backend", "schema_version", "export_current")} == {
         "backend": "sqlite",
-        "schema_version": "2",
+        "schema_version": "3",
         "export_current": "never",
     }
     assert described["database"] == state_database_path(state_dir, selection).as_posix()

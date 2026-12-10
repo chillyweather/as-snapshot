@@ -32,6 +32,9 @@ from autoscout.weekly_workflow import WeeklyWorkflow
 from autoscout.weekly_workflow import deterministic_adapters
 from autoscout.weekly_workflow import run_weekly_workflow
 
+# These tests run the Codex CLI path from the default pin (#1065).
+pytestmark = pytest.mark.usefixtures("pin_on_codex_cli")
+
 
 def _write_codex_fixture_config(tmp_path: Path) -> Path:
     config_path = tmp_path / "config.json"

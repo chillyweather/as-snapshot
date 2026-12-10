@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+from collections.abc import Collection
 from collections.abc import Iterable
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -13,12 +14,20 @@ from typing import Any
 
 from autoscout.author_admission import admitted_author_people
 from autoscout.candidate_schema import CandidateIsbn
+from autoscout.evidence_links import PerBookLinks
+from autoscout.evidence_links import authors_disagree
+from autoscout.identity import identity_isbn
 from autoscout.identity import mentions_are_identity_match
 from autoscout.identity import normalized_identity_key
+from autoscout.identity import normalized_title
 
 ALIAS_TABLE_VERSION = 1
 ALIAS_TABLE_VERSION_WITH_MERGES = 2
 SUPPORTED_ALIAS_TABLE_VERSIONS = (ALIAS_TABLE_VERSION, ALIAS_TABLE_VERSION_WITH_MERGES)
+
+# The permanent number of a book (#1246), kept in the metadata of the durable
+# ID it was given to; see ``autoscout.book_numbers``.
+BOOK_NUMBER_FIELD = "book_number"
 
 
 def empty_alias_table() -> dict[str, Any]:
@@ -78,6 +87,20 @@ def _clean_durable_merges(value: Any) -> list[dict[str, Any]]:
     return clean
 
 
+def _check_book_numbers(candidates: dict[str, dict[str, Any]]) -> None:
+    """A book number is a positive whole number, and no two durable IDs hold the same one."""
+    holders: dict[int, str] = {}
+    for candidate_id, metadata in candidates.items():
+        if BOOK_NUMBER_FIELD not in metadata:
+            continue
+        number = metadata[BOOK_NUMBER_FIELD]
+        if isinstance(number, bool) or not isinstance(number, int) or number < 1:
+            raise ValueError(f"candidate identity book number of {candidate_id} must be a positive integer")
+        if number in holders:
+            raise ValueError(f"candidate identity book number {number} is held by {holders[number]} and {candidate_id}")
+        holders[number] = candidate_id
+
+
 def validate_alias_table(value: Any) -> dict[str, Any]:
     """Validate and copy the persisted alias table.
 
@@ -108,6 +131,7 @@ def validate_alias_table(value: Any) -> dict[str, Any]:
         clean_candidates[candidate_id].setdefault("candidate_id", candidate_id)
         if str(clean_candidates[candidate_id]["candidate_id"]) != candidate_id:
             raise ValueError("candidate identity candidate metadata has a mismatched ID")
+    _check_book_numbers(clean_candidates)
     if version == ALIAS_TABLE_VERSION_WITH_MERGES:
         redirects = _clean_redirects(value.get("redirects", {}))
         merges = _clean_durable_merges(value.get("durable_merges", []))
@@ -239,19 +263,28 @@ class KeyedHistory:
     records: tuple[dict[str, Any], ...]
     _keys_by_record: dict[int, tuple[str, ...]]
     _admitted_by_record: dict[int, tuple[dict[str, Any], str] | None]
+    _records_by_title: dict[str, tuple[dict[str, Any], ...]]
 
     @classmethod
     def of(cls, history: Sequence[Any]) -> KeyedHistory:
         usable = tuple(
             record for record in history if isinstance(record, dict) and str(record.get("identity_key", "")).strip()
         )
+        by_title: dict[str, list[dict[str, Any]]] = {}
+        for record in usable:
+            by_title.setdefault(normalized_title(record), []).append(record)
         # Keyed by object identity: ``records`` holds every record, so no
         # identity is reused while this history exists.
         return cls(
             usable,
             {id(record): tuple(_record_keys(record)) for record in usable},
             {id(record): _admitted_entry(record) for record in usable},
+            {title: tuple(records) for title, records in by_title.items() if title},
         )
+
+    def same_title(self, record: dict[str, Any]) -> tuple[dict[str, Any], ...]:
+        """Return the records whose normalized work title is the record's (Issue #1207)."""
+        return self._records_by_title.get(normalized_title(record), ())
 
     def keys(self, record: dict[str, Any]) -> tuple[str, ...]:
         """Return the identity keys of one of ``records``."""
@@ -464,6 +497,16 @@ def effective_candidate_id(candidate_id: str, table: dict[str, Any]) -> str:
     return current
 
 
+def aliased_candidate_id(identity_key: str, table: dict[str, Any]) -> str | None:
+    """The durable ID the alias table stores for *identity_key*, redirects followed, else None.
+
+    Only an assignment the table holds for this very key counts: no ID is
+    derived from the key and no stored metadata is compared (#1352).
+    """
+    stored = stored_candidate_id_for_alias(table, identity_key)
+    return effective_candidate_id(stored, table) if stored else None
+
+
 def has_conflicting_aliases(record: dict[str, Any], table: dict[str, Any]) -> bool:
     """Return whether aliases or an explicit ID disagree for one record.
 
@@ -492,11 +535,18 @@ def resolve_candidate_id(record: dict[str, Any], table: dict[str, Any]) -> str |
 
 
 def _resolve_candidate_id(
-    record: dict[str, Any], record_keys: Sequence[str], table: dict[str, Any], *, metadata_fallback: bool = True
+    record: dict[str, Any],
+    record_keys: Sequence[str],
+    table: dict[str, Any],
+    *,
+    metadata_fallback: bool = True,
+    stored: _StoredCandidates | None = None,
 ) -> str | None:
     """Resolve *record* whose identity keys, ``_record_keys(record)``, are already derived.
 
     Without ``metadata_fallback`` only an alias or an explicit ID resolves it.
+    *stored* is the index of *table*'s candidates a caller resolving many
+    records shares; without it the fallback builds its own.
     """
     aliases = table.get("aliases", {})
     direct_ids = [str(aliases[key]) for key in record_keys if key in aliases]
@@ -512,21 +562,64 @@ def _resolve_candidate_id(
     if not metadata_fallback:
         return None
 
-    matched_ids: list[str] = []
-    mention = _mention(record)
-    redirects = table.get("redirects", {})
-    if not isinstance(redirects, dict):
-        redirects = {}
-    for candidate_id, metadata in sorted(table.get("candidates", {}).items()):
-        if not isinstance(metadata, dict):
-            continue
-        if str(candidate_id) in redirects:
-            continue
-        stored_mention = _metadata_mention(metadata)
-        if stored_mention is not None and mentions_are_identity_match(mention, stored_mention):
-            matched_ids.append(effective_candidate_id(str(candidate_id), table))
-    unique_ids = sorted(set(matched_ids))
+    unique_ids = sorted(set((stored or _StoredCandidates(table)).matching_ids(_mention(record))))
     return unique_ids[0] if len(unique_ids) == 1 else None
+
+
+class _StoredCandidates:
+    """The alias table's stored candidate metadata, indexed for the metadata fallback.
+
+    The fallback accepts a stored candidate only when it and the record share
+    an identity ISBN or a nonblank normalized work title (the two rules of
+    :func:`mentions_are_identity_match`), so only the candidates filed under
+    the record's ISBN or title are compared; every other one cannot match.
+    Resolving the records of one history compared each with every stored
+    candidate (#1341). The index is built on first use and describes the
+    table as it was then: a caller shares one only while it changes nothing
+    in the table.
+    """
+
+    def __init__(self, table: dict[str, Any]) -> None:
+        self._table = table
+        self._by_title: dict[str, list[tuple[str, dict[str, Any]]]] | None = None
+        self._by_isbn: dict[str, list[tuple[str, dict[str, Any]]]] = {}
+
+    def _index(self) -> dict[str, list[tuple[str, dict[str, Any]]]]:
+        if self._by_title is not None:
+            return self._by_title
+        by_title: dict[str, list[tuple[str, dict[str, Any]]]] = {}
+        redirects = self._table.get("redirects", {})
+        if not isinstance(redirects, dict):
+            redirects = {}
+        for candidate_id, metadata in sorted(self._table.get("candidates", {}).items()):
+            if not isinstance(metadata, dict):
+                continue
+            if str(candidate_id) in redirects:
+                continue
+            if "title" not in metadata or "primary_authors" not in metadata:
+                continue  # ``_metadata_mention`` gives no mention
+            title = normalized_title(metadata)
+            if title:
+                by_title.setdefault(title, []).append((str(candidate_id), metadata))
+            isbn = CandidateIsbn.from_record(metadata)
+            # ``identity_isbn`` of the stored mention: a discovery-only ISBN proves nothing.
+            if isbn and not isbn.discovery_only:
+                self._by_isbn.setdefault(isbn.normalized, []).append((str(candidate_id), metadata))
+        self._by_title = by_title
+        return by_title
+
+    def matching_ids(self, mention: dict[str, Any]) -> list[str]:
+        """Return the effective IDs of the stored candidates *mention* is an identity match for."""
+        by_title = self._index()
+        title = normalized_title(mention)
+        isbn = identity_isbn(mention)
+        filed = [*(by_title.get(title, ()) if title else ()), *(self._by_isbn.get(isbn, ()) if isbn else ())]
+        matched: list[str] = []
+        for candidate_id, metadata in filed:
+            stored_mention = _metadata_mention(metadata)
+            if stored_mention is not None and mentions_are_identity_match(mention, stored_mention):
+                matched.append(effective_candidate_id(candidate_id, self._table))
+        return matched
 
 
 def _preferred_record(records: list[dict[str, Any]], candidate_id: str, table: dict[str, Any]) -> dict[str, Any] | None:
@@ -566,9 +659,11 @@ def resolve_history_match(
     current_key_list = _record_keys(current)
     current_keys = set(current_key_list)
     usable = keyed.records
+    # Nothing below changes the table, so every resolution shares one index.
+    stored = _StoredCandidates(table)
 
     def resolved_id(record: dict[str, Any]) -> str | None:
-        return _resolve_candidate_id(record, keyed.keys(record), table)
+        return _resolve_candidate_id(record, keyed.keys(record), table, stored=stored)
 
     # A record stored under older admission rules is the same exact sighting
     # when today's admission of its stored title and authors gives the current
@@ -588,7 +683,7 @@ def resolve_history_match(
         # Several records admit to the current key: the compatible-record
         # rules below pick a preferred record or report the ambiguity.
 
-    current_id = resolve_candidate_id(current, table)
+    current_id = _resolve_candidate_id(current, current_key_list, table, stored=stored)
 
     if current_id:
         same_id = [record for record in usable if resolved_id(record) == current_id]
@@ -650,6 +745,38 @@ def resolve_history_match(
     if len(preferred_matches) == 1:
         return preferred_matches[0]
     raise ValueError("ambiguous candidate history: multiple compatible records lacked one preferred history key")
+
+
+def resolve_linked_history_match(
+    current: dict[str, Any],
+    history: KeyedHistory,
+    table: dict[str, Any],
+    links: PerBookLinks,
+    *,
+    unavailable: Collection[int] = (),
+) -> tuple[dict[str, Any] | None, str | None]:
+    """Find the one stored record a per-book link joins *current* to (Issue #1207).
+
+    The fallback of the reconciliation of new rows with Candidate History,
+    asked for only there, after :func:`resolve_history_match` found nothing
+    for *current*. A record qualifies when it has the same normalized title,
+    both name authors and share none, and the two share a per-book link of
+    *links* (which also refuses two different identity ISBNs). Exactly one
+    record must qualify, and it must not be in *unavailable* (the ``id`` of
+    each record another row of the run already matches); otherwise there is
+    no match.
+    """
+    linked = [
+        record
+        for record in history.same_title(current)
+        if authors_disagree(current, record) and links.shared(current, record)
+    ]
+    if len(linked) != 1 or id(linked[0]) in unavailable:
+        return None, None
+    record = linked[0]
+    return record, _resolve_candidate_id(record, history.keys(record), table) or candidate_id_for(
+        str(record["identity_key"])
+    )
 
 
 def seed_alias_table_from_migration(
@@ -743,18 +870,22 @@ def seed_alias_table_from_migration(
             conflicts.append(conflict)
             continue
         candidate_id = next(iter(existing_ids), candidate_id_for(canonical_key))
-        trial = copy.deepcopy(table)
+        # A group is seeded whole or not at all. Its new aliases are written
+        # only once no alias of the group conflicts; the checks read only
+        # aliases stored before the group and the redirects, which the group
+        # never changes. ``table`` is ``validate_alias_table``'s own copy, so
+        # it is changed in place: copying it per group was quadratic (#1341).
         group_additions: list[dict[str, str]] = []
         group_reused: list[dict[str, str]] = []
         for alias in sorted(aliases):
-            if alias in trial["aliases"]:
-                if effective_candidate_id(str(trial["aliases"][alias]), trial) != effective_candidate_id(
-                    candidate_id, trial
+            if alias in table["aliases"]:
+                if effective_candidate_id(str(table["aliases"][alias]), table) != effective_candidate_id(
+                    candidate_id, table
                 ):
                     conflicts.append(
                         {
                             "canonical_identity_key": canonical_key,
-                            "candidate_ids": sorted({candidate_id, str(trial["aliases"][alias])}),
+                            "candidate_ids": sorted({candidate_id, str(table["aliases"][alias])}),
                             "aliases": [alias],
                             "reason": "alias_already_points_to_different_candidate",
                         }
@@ -762,10 +893,11 @@ def seed_alias_table_from_migration(
                     break
                 group_reused.append({"alias": alias, "candidate_id": candidate_id})
             else:
-                trial["aliases"][alias] = candidate_id
                 group_additions.append({"alias": alias, "candidate_id": candidate_id})
         else:
-            metadata = trial["candidates"].setdefault(candidate_id, {"candidate_id": candidate_id})
+            for addition in group_additions:
+                table["aliases"][addition["alias"]] = candidate_id
+            metadata = table["candidates"].setdefault(candidate_id, {"candidate_id": candidate_id})
             metadata.setdefault("candidate_id", candidate_id)
             metadata.setdefault("canonical_identity_key", canonical_key)
             preferred = str(detail.get("canonical_stored_key", "")).strip()
@@ -806,7 +938,6 @@ def seed_alias_table_from_migration(
                         # A different stored ISBN is trusted: it is neither
                         # overwritten nor marked, and no unrelated marker
                         # state is cleared.
-            table = trial
             additions.extend(group_additions)
             reused.extend(group_reused)
             if isinstance(projected, dict):

@@ -21,6 +21,8 @@ from __future__ import annotations
 import math
 import random
 import time
+from bisect import bisect_left
+from bisect import bisect_right
 from collections import Counter
 from collections.abc import Callable
 from collections.abc import Mapping
@@ -708,10 +710,18 @@ def auc(positives: Sequence[float | None], negatives: Sequence[float | None]) ->
         return None
     wins = 0.0
     negative_keys = sorted(_sort_key(score) for score in negatives)
+    # ``bisect`` counts as the two searches below do, in C; ``bisect_right``
+    # tests ``key < item`` where they test ``item <= key``, which differ only
+    # for a NaN, so a NaN on either side takes the searches (#1341).
+    no_nan = all(item == item for item in negative_keys)
     for score in positives:
         key = _sort_key(score)
-        below = _count_below(negative_keys, key)
-        equal = _count_at_most(negative_keys, key) - below
+        if no_nan and key == key:
+            below = bisect_left(negative_keys, key)
+            equal = bisect_right(negative_keys, key) - below
+        else:
+            below = _count_below(negative_keys, key)
+            equal = _count_at_most(negative_keys, key) - below
         wins += below + equal / 2
     return wins / (len(positives) * len(negatives))
 

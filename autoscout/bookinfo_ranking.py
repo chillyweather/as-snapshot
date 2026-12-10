@@ -28,6 +28,8 @@ if TYPE_CHECKING:
 FAMILY = "bookinfo-weekly-json"
 SOURCE_URL = "https://www.bookinfo.com.br/maisvendidos"
 ORIGIN = "https://www.bookinfo.com.br"
+# One capture sends at most this many requests: two months of week options and the ranking (#1395).
+MAX_CAPTURE_REQUESTS = 3
 
 
 class BookInfoError(ValueError):

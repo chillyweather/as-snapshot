@@ -22,6 +22,7 @@ from autoscout.source_collectors import model_bounded_page_data
 from autoscout.source_collectors import normalized_agent_mention
 from autoscout.source_feasibility import evaluate_audible_chart_feasibility
 from autoscout.source_page_identity import audible_chart_mention_is_grounded
+from tests.door_fakes import DoorSeam
 
 ROOT = Path(__file__).resolve().parents[1]
 NAMES = (
@@ -461,7 +462,9 @@ def test_live_caps_are_sufficient_for_complete_chart_output() -> None:
         assert '"publisher"' not in prompt and '"publication_year"' not in prompt
 
 
-def test_live_fetch_is_one_get_to_exact_base_url(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+def test_live_fetch_is_one_get_to_exact_base_url(
+    door_seam: DoorSeam, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
     source = sources()[0]
     page = __import__("json").loads(Path(source["source_page_fixture_file"]).read_text())
     seen: list[tuple[str, str]] = []
@@ -486,7 +489,7 @@ def test_live_fetch_is_one_get_to_exact_base_url(monkeypatch: pytest.MonkeyPatch
         seen.append((request.get_method(), request.full_url))
         return Response()
 
-    monkeypatch.setattr("autoscout.source_collectors.urlopen", fake_urlopen)
+    door_seam.opener(fake_urlopen)
     fetched, _ = fetch_agent_source_page(tmp_path / "config.json", tmp_path, source)
     assert seen == [("GET", source["url"])]
     assert "?" not in seen[0][1] and '<span class="rank">20</span>' in fetched["html"]
@@ -514,7 +517,9 @@ def _healthy_sibling() -> dict[str, Any]:
     }
 
 
-def test_blocked_audible_access_is_named_and_isolated(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+def test_blocked_audible_access_is_named_and_isolated(
+    door_seam: DoorSeam, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
     source = dict(sources()[0])
     source.update(extraction_method="agent-extraction-live", enable_live=True, extraction_backend="real")
     source.pop("source_page_fixture_file", None)
@@ -523,7 +528,7 @@ def test_blocked_audible_access_is_named_and_isolated(monkeypatch: pytest.Monkey
     def blocked(*_args: Any, **_kwargs: Any) -> Any:
         raise HTTPError(source["url"], 429, "blocked", {}, None)
 
-    monkeypatch.setattr("autoscout.source_collectors.urlopen", blocked)
+    door_seam.opener(blocked)
     result = SourceCollection(tmp_path / "config.json", tmp_path, "2026-07-19").collect([source, _healthy_sibling()])
     assert result.source_runs[0]["source_name"] == source["name"]
     assert result.source_runs[0]["status"] == "skipped"

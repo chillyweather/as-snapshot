@@ -19,6 +19,7 @@ from autoscout.source_collection import codex_capture_filename
 from autoscout.source_collection import prepare_codex_extraction_worklist
 from autoscout.source_collectors import CollectorRunError
 from autoscout.source_collectors import codex_extraction_collector_result
+from tests.built_once import built_once
 from tests.fixtures import copy_fixture
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -46,6 +47,23 @@ def _run_mvp(config_path: Path, output_dir: Path) -> _IPCResult:
         return _IPCResult(1, captured.getvalue() + str(e))
     except Exception as e:
         return _IPCResult(1, captured.getvalue() + "\n" + str(e))
+
+
+_PILOT_WEEKLY_RESULT: list[_IPCResult] = []
+
+
+def _pilot_weekly_run() -> tuple[Path, _IPCResult]:
+    """The output directory and result of one run of the pilot weekly config, run once per process (#1341).
+
+    The tests that only read what this run wrote share it, and still assert
+    on its exit status.
+    """
+
+    def build(directory: Path) -> None:
+        _PILOT_WEEKLY_RESULT.append(_run_mvp(Path("configs/current-weekly-pilot.json"), directory / "weekly"))
+
+    root = built_once("source-collection-pilot-weekly-run", build)
+    return root / "weekly", _PILOT_WEEKLY_RESULT[0]
 
 
 def _run_health(output_dir: Path) -> _IPCResult:
@@ -1764,49 +1782,46 @@ class SourceCollectionTests(unittest.TestCase):
         self.assertIn("best-nonfiction-books-june-2026", page["html"])
 
     def test_people_books_flows_into_weekly_run_with_csv_columns(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            tmp_path = Path(tmp)
-            output_dir = tmp_path / "weekly"
-            result = _run_mvp(Path("configs/current-weekly-pilot.json"), output_dir)
-            self.assertEqual(result.returncode, 0, result.stderr)
+        output_dir, result = _pilot_weekly_run()
+        self.assertEqual(result.returncode, 0, result.stderr)
 
-            mentions = json.loads((output_dir / "source-mentions.json").read_text(encoding="utf-8"))
-            people_mentions = [mention for mention in mentions if mention.get("source_name") == "PEOPLE Books"]
-            self.assertGreater(len(people_mentions), 0)
-            for mention in people_mentions:
-                self.assertEqual(mention["source_family"], "media/curated list")
-                self.assertTrue(
-                    mention.get("candidate_category", "") == "adult nonfiction",
-                    f"PEOPLE mention should be adult nonfiction: {mention['title']}",
-                )
-                # Evidence note references the latest-list article discovered from landing page
-                self.assertIn("June 2026", mention["evidence_note"])
+        mentions = json.loads((output_dir / "source-mentions.json").read_text(encoding="utf-8"))
+        people_mentions = [mention for mention in mentions if mention.get("source_name") == "PEOPLE Books"]
+        self.assertGreater(len(people_mentions), 0)
+        for mention in people_mentions:
+            self.assertEqual(mention["source_family"], "media/curated list")
+            self.assertTrue(
+                mention.get("candidate_category", "") == "adult nonfiction",
+                f"PEOPLE mention should be adult nonfiction: {mention['title']}",
+            )
+            # Evidence note references the latest-list article discovered from landing page
+            self.assertIn("June 2026", mention["evidence_note"])
 
-            source_runs = json.loads((output_dir / "source-runs.json").read_text(encoding="utf-8"))
-            people_run = next(run for run in source_runs if run["source_name"] == "PEOPLE Books")
-            self.assertEqual(people_run["status"], "collected")
-            self.assertEqual(people_run["extracted_mention_count"], len(people_mentions))
-            self.assertEqual(people_run["dropped_mention_count"], 0)
+        source_runs = json.loads((output_dir / "source-runs.json").read_text(encoding="utf-8"))
+        people_run = next(run for run in source_runs if run["source_name"] == "PEOPLE Books")
+        self.assertEqual(people_run["status"], "collected")
+        self.assertEqual(people_run["extracted_mention_count"], len(people_mentions))
+        self.assertEqual(people_run["dropped_mention_count"], 0)
 
-            with (output_dir / "editor-facing.csv").open(encoding="utf-8", newline="") as handle:
-                rows = list(csv.DictReader(handle))
-            self.assertEqual(len(rows[0]), 30, "CSV column count must remain stable")
-            people_titles = {mention["title"] for mention in people_mentions}
-            matched_titles = {row["Title"] for row in rows if row["Title"] in people_titles}
-            self.assertGreater(len(matched_titles), 0)
-            for row in rows:
-                if row["Title"] in people_titles:
-                    self.assertIn("media/curated list", row.get("Signal summary", ""))
-            candidates = json.loads((output_dir / "scouting-candidates.json").read_text(encoding="utf-8"))
-            people_evidence = [
-                evidence
-                for candidate in candidates
-                if candidate["title"] in people_titles
-                for evidence in candidate["source_evidence"]
-                if evidence["source_name"] == "PEOPLE Books"
-            ]
-            self.assertGreater(len(people_evidence), 0)
-            self.assertTrue(all("June 2026" in evidence["evidence_note"] for evidence in people_evidence))
+        with (output_dir / "editor-facing.csv").open(encoding="utf-8", newline="") as handle:
+            rows = list(csv.DictReader(handle))
+        self.assertEqual(len(rows[0]), 30, "CSV column count must remain stable")
+        people_titles = {mention["title"] for mention in people_mentions}
+        matched_titles = {row["Title"] for row in rows if row["Title"] in people_titles}
+        self.assertGreater(len(matched_titles), 0)
+        for row in rows:
+            if row["Title"] in people_titles:
+                self.assertIn("media/curated list", row.get("Signal summary", ""))
+        candidates = json.loads((output_dir / "scouting-candidates.json").read_text(encoding="utf-8"))
+        people_evidence = [
+            evidence
+            for candidate in candidates
+            if candidate["title"] in people_titles
+            for evidence in candidate["source_evidence"]
+            if evidence["source_name"] == "PEOPLE Books"
+        ]
+        self.assertGreater(len(people_evidence), 0)
+        self.assertTrue(all("June 2026" in evidence["evidence_note"] for evidence in people_evidence))
 
     def test_bookpage_agent_extraction_produces_valid_source_mentions(self):
         config_path = REPO_ROOT / "configs" / "current-weekly-pilot.json"
@@ -1991,47 +2006,42 @@ class SourceCollectionTests(unittest.TestCase):
         self.assertEqual(result.failed_source_count, 0)
 
     def test_usatoday_bestseller_flows_into_weekly_run_with_csv_columns(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            tmp_path = Path(tmp)
-            output_dir = tmp_path / "weekly"
-            result = _run_mvp(Path("configs/current-weekly-pilot.json"), output_dir)
-            self.assertEqual(result.returncode, 0, result.stderr)
+        output_dir, result = _pilot_weekly_run()
+        self.assertEqual(result.returncode, 0, result.stderr)
 
-            mentions = json.loads((output_dir / "source-mentions.json").read_text(encoding="utf-8"))
-            usa_today_mentions = [
-                mention
-                for mention in mentions
-                if mention.get("source_name") == "USA TODAY Bestselling Books Nonfiction"
-            ]
-            self.assertGreater(len(usa_today_mentions), 0)
-            for mention in usa_today_mentions:
-                self.assertEqual(mention["source_family"], "bestseller/ranking")
-                self.assertEqual(mention["signal_type"], "bestseller/ranking")
+        mentions = json.loads((output_dir / "source-mentions.json").read_text(encoding="utf-8"))
+        usa_today_mentions = [
+            mention for mention in mentions if mention.get("source_name") == "USA TODAY Bestselling Books Nonfiction"
+        ]
+        self.assertGreater(len(usa_today_mentions), 0)
+        for mention in usa_today_mentions:
+            self.assertEqual(mention["source_family"], "bestseller/ranking")
+            self.assertEqual(mention["signal_type"], "bestseller/ranking")
 
-            source_runs = json.loads((output_dir / "source-runs.json").read_text(encoding="utf-8"))
-            usa_today_run = next(
-                run for run in source_runs if run["source_name"] == "USA TODAY Bestselling Books Nonfiction"
-            )
-            self.assertEqual(usa_today_run["status"], "collected")
-            self.assertEqual(usa_today_run["extracted_mention_count"], len(usa_today_mentions))
-            self.assertIn("bestseller/ranking", usa_today_run["family"])
+        source_runs = json.loads((output_dir / "source-runs.json").read_text(encoding="utf-8"))
+        usa_today_run = next(
+            run for run in source_runs if run["source_name"] == "USA TODAY Bestselling Books Nonfiction"
+        )
+        self.assertEqual(usa_today_run["status"], "collected")
+        self.assertEqual(usa_today_run["extracted_mention_count"], len(usa_today_mentions))
+        self.assertIn("bestseller/ranking", usa_today_run["family"])
 
-            with (output_dir / "editor-facing.csv").open(encoding="utf-8", newline="") as handle:
-                rows = list(csv.DictReader(handle))
-            self.assertEqual(len(rows[0]), 30, "CSV column count must remain stable")
-            usa_today_titles = {mention["title"] for mention in usa_today_mentions}
-            matched_titles = {row["Title"] for row in rows if row["Title"] in usa_today_titles}
-            self.assertGreater(len(matched_titles), 0)
-            candidates = json.loads((output_dir / "scouting-candidates.json").read_text(encoding="utf-8"))
-            usa_evidence = [
-                evidence
-                for candidate in candidates
-                if candidate["title"] in usa_today_titles
-                for evidence in candidate["source_evidence"]
-                if evidence["source_name"] == "USA TODAY Bestselling Books Nonfiction"
-            ]
-            self.assertGreater(len(usa_evidence), 0)
-            self.assertTrue(all(evidence["signal_type"] == "bestseller/ranking" for evidence in usa_evidence))
+        with (output_dir / "editor-facing.csv").open(encoding="utf-8", newline="") as handle:
+            rows = list(csv.DictReader(handle))
+        self.assertEqual(len(rows[0]), 30, "CSV column count must remain stable")
+        usa_today_titles = {mention["title"] for mention in usa_today_mentions}
+        matched_titles = {row["Title"] for row in rows if row["Title"] in usa_today_titles}
+        self.assertGreater(len(matched_titles), 0)
+        candidates = json.loads((output_dir / "scouting-candidates.json").read_text(encoding="utf-8"))
+        usa_evidence = [
+            evidence
+            for candidate in candidates
+            if candidate["title"] in usa_today_titles
+            for evidence in candidate["source_evidence"]
+            if evidence["source_name"] == "USA TODAY Bestselling Books Nonfiction"
+        ]
+        self.assertGreater(len(usa_evidence), 0)
+        self.assertTrue(all(evidence["signal_type"] == "bestseller/ranking" for evidence in usa_evidence))
 
     def test_spiegel_non_english_source_preserves_original_metadata(self):
         config_path = REPO_ROOT / "configs" / "current-weekly-pilot.json"
@@ -2074,77 +2084,74 @@ class SourceCollectionTests(unittest.TestCase):
             self.assertEqual(mention["source_family"], "bestseller/ranking")
 
     def test_spiegel_non_english_flows_into_weekly_run_preserving_metadata(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            tmp_path = Path(tmp)
-            output_dir = tmp_path / "weekly"
-            result = _run_mvp(Path("configs/current-weekly-pilot.json"), output_dir)
-            self.assertEqual(result.returncode, 0, result.stderr)
+        output_dir, result = _pilot_weekly_run()
+        self.assertEqual(result.returncode, 0, result.stderr)
 
-            mentions = json.loads((output_dir / "source-mentions.json").read_text(encoding="utf-8"))
-            spiegel_mentions = [
-                mention for mention in mentions if mention.get("source_name") == "Spiegel Bestseller Sachbuch"
-            ]
-            self.assertEqual(len(spiegel_mentions), 4)
+        mentions = json.loads((output_dir / "source-mentions.json").read_text(encoding="utf-8"))
+        spiegel_mentions = [
+            mention for mention in mentions if mention.get("source_name") == "Spiegel Bestseller Sachbuch"
+        ]
+        self.assertEqual(len(spiegel_mentions), 4)
 
-            for mention in spiegel_mentions:
-                # Original German title preserved in source mentions
-                self.assertIn(
-                    mention["title"],
-                    {
-                        "Das Schweigen der Frauen",
-                        "Warum wir denken, was wir denken",
-                        "Die Zerbrechlichkeit der Welt",
-                        "Der Weg zur Selbstbefreiung",
-                    },
-                )
-                # English helper fields are present but secondary
-                self.assertTrue(mention.get("english_title"))
-                # search_translation and author_transliteration_note are present
-                self.assertTrue(mention.get("search_translation"))
-                self.assertTrue(mention.get("author_transliteration_note"))
+        for mention in spiegel_mentions:
+            # Original German title preserved in source mentions
+            self.assertIn(
+                mention["title"],
+                {
+                    "Das Schweigen der Frauen",
+                    "Warum wir denken, was wir denken",
+                    "Die Zerbrechlichkeit der Welt",
+                    "Der Weg zur Selbstbefreiung",
+                },
+            )
+            # English helper fields are present but secondary
+            self.assertTrue(mention.get("english_title"))
+            # search_translation and author_transliteration_note are present
+            self.assertTrue(mention.get("search_translation"))
+            self.assertTrue(mention.get("author_transliteration_note"))
 
-            source_runs = json.loads((output_dir / "source-runs.json").read_text(encoding="utf-8"))
-            spiegel_run = next(run for run in source_runs if run["source_name"] == "Spiegel Bestseller Sachbuch")
-            self.assertEqual(spiegel_run["status"], "collected")
-            self.assertEqual(spiegel_run["extracted_mention_count"], 4)
-            self.assertEqual(spiegel_run["dropped_mention_count"], 0)
+        source_runs = json.loads((output_dir / "source-runs.json").read_text(encoding="utf-8"))
+        spiegel_run = next(run for run in source_runs if run["source_name"] == "Spiegel Bestseller Sachbuch")
+        self.assertEqual(spiegel_run["status"], "collected")
+        self.assertEqual(spiegel_run["extracted_mention_count"], 4)
+        self.assertEqual(spiegel_run["dropped_mention_count"], 0)
 
-            with (output_dir / "editor-facing.csv").open(encoding="utf-8", newline="") as handle:
-                rows = list(csv.DictReader(handle))
-            self.assertEqual(len(rows[0]), 30, "CSV column count must remain stable")
+        with (output_dir / "editor-facing.csv").open(encoding="utf-8", newline="") as handle:
+            rows = list(csv.DictReader(handle))
+        self.assertEqual(len(rows[0]), 30, "CSV column count must remain stable")
 
-            # Issue #379: assert the invariant, not a cap-derived count. A collected
-            # source with eligible mentions reaches the editor sheet, and every row it
-            # contributes preserves its German display metadata. Pinning an absolute
-            # count here tracked the row cap instead of behaviour and was rebased by
-            # both #366 and #374.
-            spiegel_titles = {mention["title"] for mention in spiegel_mentions}
-            spiegel_rows = [row for row in rows if row["Title"] in spiegel_titles]
-            self.assertEqual(len(spiegel_rows), spiegel_run["editor_facing_count"])
-            self.assertGreater(len(spiegel_rows), 0, "a collected source with eligible mentions must reach the editor")
-            self.assertLessEqual(len(spiegel_rows), spiegel_run["extracted_mention_count"])
+        # Issue #379: assert the invariant, not a cap-derived count. A collected
+        # source with eligible mentions reaches the editor sheet, and every row it
+        # contributes preserves its German display metadata. Pinning an absolute
+        # count here tracked the row cap instead of behaviour and was rebased by
+        # both #366 and #374.
+        spiegel_titles = {mention["title"] for mention in spiegel_mentions}
+        spiegel_rows = [row for row in rows if row["Title"] in spiegel_titles]
+        self.assertEqual(len(spiegel_rows), spiegel_run["editor_facing_count"])
+        self.assertGreater(len(spiegel_rows), 0, "a collected source with eligible mentions must reach the editor")
+        self.assertLessEqual(len(spiegel_rows), spiegel_run["extracted_mention_count"])
 
-            for row in spiegel_rows:
-                title = row["Title"]
-                # Original German title displayed as primary Title
-                self.assertIn(title, spiegel_titles)
-                # English helper fields are populated on every row, not just one.
-                # Issue #379: the pre-#374 block checked one known title only, which
-                # left the "helpers populated" invariant unasserted for the rest.
-                self.assertTrue(row["English title"].strip(), f"{title} has no English title helper")
-                self.assertTrue(row["English author display"].strip(), f"{title} has no English author display")
-                if title == "Das Schweigen der Frauen":
-                    self.assertEqual(row["English title"], "The Silence of Women (machine translation)")
-                    self.assertEqual(row["English author display"], "Bascha Mika (original)")
-                # Description is Russian prose
-                self.assertTrue(any("А" <= c <= "я" or c in {"ё", "Ё"} for c in row["Description"]))
-                # Russian-edition status determined from evidence, not generated
-                # translation. Issue #379: the empty string is no longer accepted,
-                # because it let a missing status pass as valid.
-                self.assertIn(
-                    row["Russian-edition status"],
-                    {"not found in Russian", "found in Russian", "unclear"},
-                )
+        for row in spiegel_rows:
+            title = row["Title"]
+            # Original German title displayed as primary Title
+            self.assertIn(title, spiegel_titles)
+            # English helper fields are populated on every row, not just one.
+            # Issue #379: the pre-#374 block checked one known title only, which
+            # left the "helpers populated" invariant unasserted for the rest.
+            self.assertTrue(row["English title"].strip(), f"{title} has no English title helper")
+            self.assertTrue(row["English author display"].strip(), f"{title} has no English author display")
+            if title == "Das Schweigen der Frauen":
+                self.assertEqual(row["English title"], "The Silence of Women (machine translation)")
+                self.assertEqual(row["English author display"], "Bascha Mika (original)")
+            # Description is Russian prose
+            self.assertTrue(any("А" <= c <= "я" or c in {"ё", "Ё"} for c in row["Description"]))
+            # Russian-edition status determined from evidence, not generated
+            # translation. Issue #379: the empty string is no longer accepted,
+            # because it let a missing status pass as valid.
+            self.assertIn(
+                row["Russian-edition status"],
+                {"not found in Russian", "found in Russian", "unclear"},
+            )
 
     def test_spiegel_non_english_search_notes_do_not_overwrite_display_metadata(self):
         """Prove that Search Translation and Author Transliteration Note are query notes only."""
@@ -2213,33 +2220,30 @@ class SourceCollectionTests(unittest.TestCase):
         self.assertEqual(result.failed_source_count, 0)
 
     def test_deutscher_sachbuchpreis_flows_into_weekly_run(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            tmp_path = Path(tmp)
-            output_dir = tmp_path / "weekly"
-            result = _run_mvp(Path("configs/current-weekly-pilot.json"), output_dir)
-            self.assertEqual(result.returncode, 0, result.stderr)
+        output_dir, result = _pilot_weekly_run()
+        self.assertEqual(result.returncode, 0, result.stderr)
 
-            mentions = json.loads((output_dir / "source-mentions.json").read_text(encoding="utf-8"))
-            dsp_mentions = [m for m in mentions if m.get("source_name") == "Deutscher Sachbuchpreis"]
-            # Issue #679: three 2026 representative entries (winner + two nominees).
-            self.assertEqual(len(dsp_mentions), 3)
-            self.assertTrue(all(m["source_family"] == "award" for m in dsp_mentions))
+        mentions = json.loads((output_dir / "source-mentions.json").read_text(encoding="utf-8"))
+        dsp_mentions = [m for m in mentions if m.get("source_name") == "Deutscher Sachbuchpreis"]
+        # Issue #679: three 2026 representative entries (winner + two nominees).
+        self.assertEqual(len(dsp_mentions), 3)
+        self.assertTrue(all(m["source_family"] == "award" for m in dsp_mentions))
 
-            source_runs = json.loads((output_dir / "source-runs.json").read_text(encoding="utf-8"))
-            dsp_run = next(r for r in source_runs if r["source_name"] == "Deutscher Sachbuchpreis")
-            self.assertEqual(dsp_run["status"], "collected")
-            self.assertEqual(dsp_run["extracted_mention_count"], 3)
+        source_runs = json.loads((output_dir / "source-runs.json").read_text(encoding="utf-8"))
+        dsp_run = next(r for r in source_runs if r["source_name"] == "Deutscher Sachbuchpreis")
+        self.assertEqual(dsp_run["status"], "collected")
+        self.assertEqual(dsp_run["extracted_mention_count"], 3)
 
-            with (output_dir / "editor-facing.csv").open(encoding="utf-8", newline="") as handle:
-                rows = list(csv.DictReader(handle))
-            self.assertEqual(len(rows[0]), 30)
-            dsp_titles = {m["title"] for m in dsp_mentions}
-            dsp_rows = [r for r in rows if r["Title"] in dsp_titles]
-            self.assertGreater(
-                len(dsp_rows), 0, f"At least one Deutscher Sachbuchpreis candidate should appear; got {len(dsp_rows)}"
-            )
-            for row in dsp_rows:
-                self.assertIn("award", row.get("Signal summary", ""))
+        with (output_dir / "editor-facing.csv").open(encoding="utf-8", newline="") as handle:
+            rows = list(csv.DictReader(handle))
+        self.assertEqual(len(rows[0]), 30)
+        dsp_titles = {m["title"] for m in dsp_mentions}
+        dsp_rows = [r for r in rows if r["Title"] in dsp_titles]
+        self.assertGreater(
+            len(dsp_rows), 0, f"At least one Deutscher Sachbuchpreis candidate should appear; got {len(dsp_rows)}"
+        )
+        for row in dsp_rows:
+            self.assertIn("award", row.get("Signal summary", ""))
 
     # --- #148 Die Zeit Sachbuch-Bestenliste ---
 
@@ -2297,20 +2301,17 @@ class SourceCollectionTests(unittest.TestCase):
     def test_retired_zeit_bestenliste_stays_out_of_the_weekly_run(self):
         """Issue #764: the source is retired, so the weekly run records it as
         inactive and takes nothing from its replay fixture."""
-        with tempfile.TemporaryDirectory() as tmp:
-            tmp_path = Path(tmp)
-            output_dir = tmp_path / "weekly"
-            result = _run_mvp(Path("configs/current-weekly-pilot.json"), output_dir)
-            self.assertEqual(result.returncode, 0, result.stderr)
+        output_dir, result = _pilot_weekly_run()
+        self.assertEqual(result.returncode, 0, result.stderr)
 
-            mentions = json.loads((output_dir / "source-mentions.json").read_text(encoding="utf-8"))
-            zeit_mentions = [m for m in mentions if m.get("source_name") == "Die Zeit Sachbuch-Bestenliste"]
-            self.assertEqual(zeit_mentions, [])
+        mentions = json.loads((output_dir / "source-mentions.json").read_text(encoding="utf-8"))
+        zeit_mentions = [m for m in mentions if m.get("source_name") == "Die Zeit Sachbuch-Bestenliste"]
+        self.assertEqual(zeit_mentions, [])
 
-            source_runs = json.loads((output_dir / "source-runs.json").read_text(encoding="utf-8"))
-            zeit_run = next(r for r in source_runs if r["source_name"] == "Die Zeit Sachbuch-Bestenliste")
-            self.assertEqual(zeit_run["status"], "inactive")
-            self.assertEqual(zeit_run["extracted_mention_count"], 0)
+        source_runs = json.loads((output_dir / "source-runs.json").read_text(encoding="utf-8"))
+        zeit_run = next(r for r in source_runs if r["source_name"] == "Die Zeit Sachbuch-Bestenliste")
+        self.assertEqual(zeit_run["status"], "inactive")
+        self.assertEqual(zeit_run["extracted_mention_count"], 0)
 
     # --- #149 Russian-edition query safety for German candidates ---
 
@@ -2728,62 +2729,59 @@ class SourceCollectionTests(unittest.TestCase):
             "Spiegel Bestseller Sachbuch",
             "Deutscher Sachbuchpreis",
         }
-        with tempfile.TemporaryDirectory() as tmp:
-            tmp_path = Path(tmp)
-            output_dir = tmp_path / "weekly"
-            result = _run_mvp(Path("configs/current-weekly-pilot.json"), output_dir)
-            self.assertEqual(result.returncode, 0, result.stderr)
+        output_dir, result = _pilot_weekly_run()
+        self.assertEqual(result.returncode, 0, result.stderr)
 
-            summary = json.loads((output_dir / "run-summary.json").read_text(encoding="utf-8"))
-            german_contributions = [
-                contribution
-                for contribution in summary["source_contributions"]
-                if contribution["source_name"] in german_source_names
-            ]
-            self.assertEqual(len(german_contributions), 2)
-            # Issue #379: assert the invariant, not a cap-derived mix. Every collected
-            # German source with eligible mentions reaches the editor sheet, and no
-            # source contributes more rows than it extracted. The previous absolute
-            # counts tracked the 100-row cap and were rebased by both #366 and #374.
-            extracted_by_source = {
-                run["source_name"]: run["extracted_mention_count"]
-                for run in json.loads((output_dir / "source-runs.json").read_text(encoding="utf-8"))
-            }
-            for contribution in german_contributions:
-                name = contribution["source_name"]
-                rows_contributed = contribution["editor_facing_contribution"]
-                self.assertGreater(rows_contributed, 0, f"{name} produced no editor-facing rows")
-                self.assertLessEqual(rows_contributed, extracted_by_source[name], f"{name} exceeded its extraction")
-            german_total = sum(c["editor_facing_contribution"] for c in german_contributions)
+        summary = json.loads((output_dir / "run-summary.json").read_text(encoding="utf-8"))
+        german_contributions = [
+            contribution
+            for contribution in summary["source_contributions"]
+            if contribution["source_name"] in german_source_names
+        ]
+        self.assertEqual(len(german_contributions), 2)
+        # Issue #379: assert the invariant, not a cap-derived mix. Every collected
+        # German source with eligible mentions reaches the editor sheet, and no
+        # source contributes more rows than it extracted. The previous absolute
+        # counts tracked the 100-row cap and were rebased by both #366 and #374.
+        extracted_by_source = {
+            run["source_name"]: run["extracted_mention_count"]
+            for run in json.loads((output_dir / "source-runs.json").read_text(encoding="utf-8"))
+        }
+        for contribution in german_contributions:
+            name = contribution["source_name"]
+            rows_contributed = contribution["editor_facing_contribution"]
+            self.assertGreater(rows_contributed, 0, f"{name} produced no editor-facing rows")
+            self.assertLessEqual(rows_contributed, extracted_by_source[name], f"{name} exceeded its extraction")
+        german_total = sum(c["editor_facing_contribution"] for c in german_contributions)
 
-            # German intake widens the pool but does not lower evidence standards.
-            # editor_row_target is a floor for the shortfall warning, not a ceiling on
-            # rows, so the row count may exceed it once the cap allows (#379). The row
-            # count must still sit inside the configured pilot band.
-            pilot_config = _load_config(REPO_ROOT / "configs" / "current-weekly-pilot.json")
-            self.assertGreaterEqual(summary["editor_facing_count"], pilot_config["pilot_row_min"])
-            self.assertLessEqual(summary["editor_facing_count"], pilot_config["pilot_row_max"])
-            self.assertGreaterEqual(summary["editor_facing_count"], german_total)
-            self.assertEqual(summary["failed_source_count"], 0)
-            if summary["editor_facing_count"] < summary["editor_row_target"]:
-                self.assertIn("configured source evidence", summary["shortfall_reason"])
+        # German intake widens the pool but does not lower evidence standards.
+        # editor_row_target is a floor for the shortfall warning, not a ceiling on
+        # rows, so the row count may exceed it once the cap allows (#379). The row
+        # count must still sit inside the configured pilot band.
+        pilot_config = _load_config(REPO_ROOT / "configs" / "current-weekly-pilot.json")
+        self.assertGreaterEqual(summary["editor_facing_count"], pilot_config["pilot_row_min"])
+        self.assertLessEqual(summary["editor_facing_count"], pilot_config["pilot_row_max"])
+        self.assertGreaterEqual(summary["editor_facing_count"], german_total)
+        self.assertEqual(summary["failed_source_count"], 0)
+        if summary["editor_facing_count"] < summary["editor_row_target"]:
+            self.assertIn("configured source evidence", summary["shortfall_reason"])
 
-            with (output_dir / "editor-facing.csv").open(encoding="utf-8", newline="") as handle:
-                rows = list(csv.DictReader(handle))
-            # Regression: CSV column count remains stable.
-            self.assertEqual(len(rows[0]), 30, "CSV column count must remain stable")
+        with (output_dir / "editor-facing.csv").open(encoding="utf-8", newline="") as handle:
+            rows = list(csv.DictReader(handle))
+        # Regression: CSV column count remains stable.
+        self.assertEqual(len(rows[0]), 30, "CSV column count must remain stable")
 
-            winner_row = next(row for row in rows if row["Title"] == "Dreihundert Männer")
-            # Regression: Candidate ID uses the same normalized title|author work-identity
-            # scheme as English candidates, not a German-specific format.
-            # Issue #679: the 2024 winner (Ein Steinpilz für die Ewigkeit) rolled
-            # to the 2026 winner; the identity scheme itself is unchanged.
-            self.assertEqual(winner_row["Candidate ID"], "dreihundert männer|konstantin richter")
-            # German candidates keep Russian content descriptions and English helper fields.
-            self.assertTrue(any("А" <= c <= "я" or c in {"ё", "Ё"} for c in winner_row["Description"]))
-            self.assertEqual(winner_row["English title"], "Three Hundred Men (machine translation)")
-            # Original German title is the primary Title, not the English helper.
-            self.assertNotEqual(winner_row["Title"], winner_row["English title"])
+        winner_row = next(row for row in rows if row["Title"] == "Dreihundert Männer")
+        # Regression: Candidate ID uses the same normalized title|author work-identity
+        # scheme as English candidates, not a German-specific format.
+        # Issue #679: the 2024 winner (Ein Steinpilz für die Ewigkeit) rolled
+        # to the 2026 winner; the identity scheme itself is unchanged.
+        self.assertEqual(winner_row["Candidate ID"], "dreihundert männer|konstantin richter")
+        # German candidates keep Russian content descriptions and English helper fields.
+        self.assertTrue(any("А" <= c <= "я" or c in {"ё", "Ё"} for c in winner_row["Description"]))
+        self.assertEqual(winner_row["English title"], "Three Hundred Men (machine translation)")
+        # Original German title is the primary Title, not the English helper.
+        self.assertNotEqual(winner_row["Title"], winner_row["English title"])
 
     # --- #199 config and collection tests ---
 
@@ -2957,47 +2955,44 @@ class SourceCollectionTests(unittest.TestCase):
 
     def test_issue199_sources_contribute_to_csv_and_flows(self):
         """Issue #199: new sources flow through to editor-facing CSV and contribute to target."""
-        with tempfile.TemporaryDirectory() as tmp:
-            tmp_path = Path(tmp)
-            output_dir = tmp_path / "weekly"
-            result = _run_mvp(Path("configs/current-weekly-pilot.json"), output_dir)
-            self.assertEqual(result.returncode, 0, result.stderr)
+        output_dir, result = _pilot_weekly_run()
+        self.assertEqual(result.returncode, 0, result.stderr)
 
-            mentions = json.loads((output_dir / "source-mentions.json").read_text(encoding="utf-8"))
-            # Issue #766 retired IndieBound; it is checked as inactive below.
-            issue199_names = [
-                "National Book Critics Circle Awards",
-                "BookMarks (LitHub) – New Nonfiction",
-                "PW Best Books 2026",
-            ]
-            for name in issue199_names:
-                source_mentions = [mention for mention in mentions if mention.get("source_name") == name]
-                self.assertGreater(
-                    len(source_mentions),
-                    0,
-                    f"{name} must produce at least one source mention",
-                )
+        mentions = json.loads((output_dir / "source-mentions.json").read_text(encoding="utf-8"))
+        # Issue #766 retired IndieBound; it is checked as inactive below.
+        issue199_names = [
+            "National Book Critics Circle Awards",
+            "BookMarks (LitHub) – New Nonfiction",
+            "PW Best Books 2026",
+        ]
+        for name in issue199_names:
+            source_mentions = [mention for mention in mentions if mention.get("source_name") == name]
+            self.assertGreater(
+                len(source_mentions),
+                0,
+                f"{name} must produce at least one source mention",
+            )
 
-            source_runs = json.loads((output_dir / "source-runs.json").read_text(encoding="utf-8"))
-            for name in issue199_names:
-                run = next(run for run in source_runs if run["source_name"] == name)
-                self.assertEqual(run["status"], "collected", f"{name} must be collected")
-                self.assertGreater(
-                    run.get("extracted_mention_count", 0),
-                    0,
-                    f"{name} must have extracted mentions",
-                )
+        source_runs = json.loads((output_dir / "source-runs.json").read_text(encoding="utf-8"))
+        for name in issue199_names:
+            run = next(run for run in source_runs if run["source_name"] == name)
+            self.assertEqual(run["status"], "collected", f"{name} must be collected")
+            self.assertGreater(
+                run.get("extracted_mention_count", 0),
+                0,
+                f"{name} must have extracted mentions",
+            )
 
-            summary = json.loads((output_dir / "run-summary.json").read_text(encoding="utf-8"))
-            self.assertEqual(summary["failed_source_count"], 0)
-            # Source expansion still yields a substantial weekly list after
-            # same-work title/subtitle variants are deduplicated.
-            self.assertGreaterEqual(summary["editor_facing_count"], 85)
+        summary = json.loads((output_dir / "run-summary.json").read_text(encoding="utf-8"))
+        self.assertEqual(summary["failed_source_count"], 0)
+        # Source expansion still yields a substantial weekly list after
+        # same-work title/subtitle variants are deduplicated.
+        self.assertGreaterEqual(summary["editor_facing_count"], 85)
 
-            with (output_dir / "editor-facing.csv").open(encoding="utf-8", newline="") as handle:
-                rows = list(csv.DictReader(handle))
-            self.assertEqual(len(rows[0]), 30, "CSV column count must remain stable")
-            self.assertGreaterEqual(len(rows), 85)
+        with (output_dir / "editor-facing.csv").open(encoding="utf-8", newline="") as handle:
+            rows = list(csv.DictReader(handle))
+        self.assertEqual(len(rows[0]), 30, "CSV column count must remain stable")
+        self.assertGreaterEqual(len(rows), 85)
 
     def test_issue201_high_volume_extractions_are_metadata_only_adult_nonfiction(self):
         """Issue #201: audited high-volume fixtures avoid obvious leakage and
@@ -3053,20 +3048,18 @@ class SourceCollectionTests(unittest.TestCase):
                 self.assertNotIn(identity, seen_identities, f"duplicate mention in {source_name}: {identity}")
                 seen_identities.add(identity)
 
-        with tempfile.TemporaryDirectory() as tmp:
-            tmp_path = Path(tmp)
-            result = _run_mvp(Path("configs/current-weekly-pilot.json"), tmp_path / "weekly")
-            self.assertEqual(result.returncode, 0, result.stderr)
-            source_runs = json.loads((tmp_path / "weekly" / "source-runs.json").read_text(encoding="utf-8"))
-            for source_name in audited:
-                run = next(run for run in source_runs if run["source_name"] == source_name)
-                # Issue #766 retired these two; their audited fixtures above still hold.
-                if source_name in {"IndieBound Indie Next List", "Publishers Marketplace Rights Offerings"}:
-                    self.assertEqual(run["status"], "inactive")
-                    continue
-                self.assertEqual(run["status"], "collected")
-                self.assertIn("dropped_mention_count", run)
-                self.assertGreaterEqual(run["extracted_mention_count"], run["valid_mention_count"])
+        output_dir, result = _pilot_weekly_run()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        source_runs = json.loads((output_dir / "source-runs.json").read_text(encoding="utf-8"))
+        for source_name in audited:
+            run = next(run for run in source_runs if run["source_name"] == source_name)
+            # Issue #766 retired these two; their audited fixtures above still hold.
+            if source_name in {"IndieBound Indie Next List", "Publishers Marketplace Rights Offerings"}:
+                self.assertEqual(run["status"], "inactive")
+                continue
+            self.assertEqual(run["status"], "collected")
+            self.assertIn("dropped_mention_count", run)
+            self.assertGreaterEqual(run["extracted_mention_count"], run["valid_mention_count"])
 
 
 class CodexExtractionWorklistTests(unittest.TestCase):

@@ -77,6 +77,7 @@ def stage_message(stage: str) -> str:
         "kirkus-precollection": "Собираю данные Kirkus, это занимает до получаса...",
         "pm-precollection": "Читаю письма Publishers Marketplace о сделках...",
         "pw-precollection": "Читаю новый выпуск Publishers Weekly...",
+        "housedb-precollection": "Загружаю из [внутренняя база] заявки [издательство] на права...",
         "capture": "Проверяю источники...",
         "codex": "Обрабатываю полученные данные...",
         "finalize": "Подготавливаю результаты поиска...",
@@ -88,6 +89,9 @@ def stage_message(stage: str) -> str:
         "original-edition-completion": "Ищу оригинальные издания переведённых книг...",
         "work-age-completion": "Узнаю год первой публикации книг...",
         "russian-edition-completion": "Ищу русские издания книг...",
+        "housedb-catalogue": "Сверяю книги с каталогом [издательство] в [внутренняя база]...",
+        "housedb-rights-requests": "Отмечаю книги, о которых в [издательство] уже есть заявки на права...",
+        "amazon-lists": "Отмечаю книги из списков бестселлеров Amazon...",
         "review": "Готовлю итоговый обзор...",
         "health": "Проверяю качество результатов...",
     }
@@ -165,6 +169,22 @@ def _stage_snapshot_progress_line(snapshot: _Mapping[str, Any] | None) -> str:
     if stage == "pw-precollection":
         # One row per issue the pass finished, collected or failed: never a title or an issue's contents.
         return f"Сбор PW: обработано выпусков {overview['finished']}."
+    if stage == "housedb-precollection":
+        # One row carries the count of requests read: a count, never a title or a request's text.
+        counts = [row.get("requests") for row in rows if isinstance(row, _Mapping)]
+        requests = sum(count for count in counts if type(count) is int)
+        if isinstance(snapshot, _Mapping) and snapshot.get("status") == "running":
+            return f"[внутренняя база]: загружаю заявки, прочитано {requests}."
+        return f"[внутренняя база]: загружено заявок {requests}."
+    if stage == "housedb-catalogue":
+        # One row carries the counts of books checked and marked: counts, never a title or a name.
+        row: _Mapping[str, Any] = next((item for item in rows if isinstance(item, _Mapping)), {})
+        checked, books, authors = (
+            row.get(name) if type(row.get(name)) is int else 0 for name in ("checked", "books", "authors")
+        )
+        if isinstance(snapshot, _Mapping) and snapshot.get("status") == "running":
+            return f"[внутренняя база]: проверяю книги в каталоге [издательство], проверено {checked}."
+        return f"[внутренняя база]: проверено книг {checked}, уже в [издательство] {books}, с автором из каталога [издательство] {authors}."
     if stage == "russian-edition-completion":
         # One row per book tried, marked when an edition was confirmed: never a title or a catalogue's text.
         found = sum(1 for row in rows if isinstance(row, _Mapping) and row.get("found") is True)
@@ -601,6 +621,13 @@ def intervention_message(failed_stage: str = "", reason: str = "") -> str:
             "Новая версия кода не прошла проверку на этом сервере, поэтому поиск не запускался и данные не изменены. "
             "Рекомендую связаться с Димой для исправления. Связаться с Димой?"
         )
+    if failed_stage == "state-import":
+        # A pulled commit changed state files, and bringing them into the database could lose data (#1331).
+        return (
+            "Файлы состояния в репозитории изменились вне этого сервера, и перенести их в базу без потерь нельзя, "
+            "поэтому поиск не запускался и данные не изменены. "
+            "Рекомендую связаться с Димой для диагностики. Связаться с Димой?"
+        )
     if failed_stage == "repository-finalize":
         return (
             "Не удалось завершить сохранение результатов. "
@@ -680,6 +707,14 @@ def source_problem_message(
             for problem in problems
             if problem.get("status") == "unusual_count" and problem.get("source_name")
         ]
+        # A pass whose result is there but old (#1241: the Housedb rights-request cache).
+        stale_names = [
+            f"{problem['source_name']} ({problem['editor_detail']})"
+            if str(problem.get("editor_detail", "")).strip()
+            else str(problem["source_name"])
+            for problem in problems
+            if problem.get("status") == "stale" and problem.get("source_name")
+        ]
         named_parts = []
         if failed_names:
             named_parts.append(f"не удалось проверить: {', '.join(failed_names)}")
@@ -689,6 +724,8 @@ def source_problem_message(
             named_parts.append(f"неполный охват: {', '.join(incomplete_names)}")
         if unusual_counts:
             named_parts.append(f"необычное число книг: {', '.join(unusual_counts)}")
+        if stale_names:
+            named_parts.append(f"устаревшие данные: {', '.join(stale_names)}")
         if named_parts:
             return "\u26a0 " + "; ".join(named_parts) + "."
 

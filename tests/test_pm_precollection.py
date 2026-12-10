@@ -130,6 +130,7 @@ def test_a_deals_email_becomes_rows_and_the_summary_has_counts_only(tmp_path: Pa
         "status": "collected",
         "collected_at": NOW.isoformat(),
         "messages_read": 1,
+        "messages_new": 1,
         "messages_skipped_by_rule": 0,
         "messages_unreadable": {},
         "deals_parsed": 5,
@@ -137,6 +138,11 @@ def test_a_deals_email_becomes_rows_and_the_summary_has_counts_only(tmp_path: Pa
         "deals_rejected": {"publisher_not_found": 1, "title_not_found": 1, "untitled_deal": 1},
         "deals_in_result": 5,
         "stop_reason": "",
+        # The unreadable emails awaiting a retry are counts too (#1227).
+        "messages_awaiting_retry": 0,
+        "messages_retried": 0,
+        "messages_recovered": 0,
+        "messages_given_up": {},
     }
     result = _read(tmp_path, "collection.json")
     assert result["schema_version"] == 2  # Version 2 adds the rights-lead fields (#948).

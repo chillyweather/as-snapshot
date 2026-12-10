@@ -10,7 +10,9 @@ Anything it cannot prove still blocks, untouched.
 from __future__ import annotations
 
 import json
+import os
 import subprocess
+from collections.abc import Callable
 from datetime import date
 from pathlib import Path
 from typing import Any
@@ -43,6 +45,8 @@ from autoscout.weekly_workflow import WeeklyWorkflowResult
 from autoscout.weekly_workflow import WorkflowOutcome
 from autoscout.weekly_workflow import deterministic_adapters
 from autoscout.weekly_workflow import run_weekly_workflow
+from tests.built_once import built_once
+from tests.built_once import copy_of_built
 from tests.test_issue_1057_nightly_run import _git
 from tests.test_issue_1057_nightly_run import _repo_with_remote
 from tests.test_weekly_workflow import _write_capture_fixture
@@ -110,11 +114,29 @@ class _Night:
         committed: str = "",
         published_first: bool = False,
         extracted: bool = False,
+        shared: bool = True,
     ) -> None:
-        self.repo, log = _repo_with_remote(tmp_path)
-        self.output_dir = log.parent
-        self.log = log
-        self.state_dir = self.output_dir if state_dir else None
+        if shared and not published_first and os.environ.get(STATE_BACKEND_ENV) != SQLITE_BACKEND:
+            # The failed first night is built once per process and copied (#1341).
+            # Not under SQLite, whose state lives outside the copied directory, and
+            # not after a published first night, whose commit holds the build's paths.
+            _copy_night(
+                (__name__, state_dir, committed, extracted),
+                lambda directory: _Night(
+                    directory,
+                    pytest.MonkeyPatch(),
+                    state_dir=state_dir,
+                    committed=committed,
+                    extracted=extracted,
+                    shared=False,
+                ),
+                tmp_path,
+            )
+            self._name_paths(tmp_path / "repo", state_dir)
+            self.leftovers = _status(self.repo)
+            return
+        self.repo, _ = _repo_with_remote(tmp_path)
+        self._name_paths(self.repo, state_dir)
         self.config = _write_codex_fixture_config(self.repo)
         _write_capture_fixture(self.repo, self.output_dir)
         if committed:
@@ -141,6 +163,13 @@ class _Night:
             self.failed = self.run(FIRST_NIGHT)
         assert self.failed.failed_stage == "artifact-secret-scan", self.failed.log
         self.leftovers = _status(self.repo)
+
+    def _name_paths(self, repo: Path, state_dir: bool) -> None:
+        self.repo = repo
+        self.log = repo / "runs" / "weekly" / "workflow-log.json"
+        self.output_dir = self.log.parent
+        self.state_dir = self.output_dir if state_dir else None
+        self.config = repo / "config.json"
 
     def run(self, day: date) -> Any:
         return run_weekly_workflow(
@@ -180,6 +209,21 @@ class _Night:
     def _bytes(self, status_line: str) -> bytes | None:
         path = self.repo / status_line[3:]
         return path.read_bytes() if path.is_file() and not path.is_symlink() else None
+
+
+def _copy_night(key: tuple[Any, ...], build: Callable[[Path], object], tmp_path: Path) -> None:
+    """Copy the failed night *build* made once to *tmp_path*, naming *tmp_path* where the build named its own directory.
+
+    The run log, the checkout's remote and its last fetch are the only files
+    that hold the directory a night was built in.
+    """
+    built = built_once(key, build)
+    copy_of_built(key, build, tmp_path)
+    repo = tmp_path / "repo"
+    for relative in ("runs/weekly/workflow-log.json", ".git/FETCH_HEAD"):
+        path = repo / relative
+        path.write_text(path.read_text(encoding="utf-8").replace(str(built), str(tmp_path)), encoding="utf-8")
+    _git(repo, "remote", "set-url", "origin", str(tmp_path / "remote.git"))
 
 
 @pytest.fixture

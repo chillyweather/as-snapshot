@@ -32,6 +32,11 @@ from autoscout.source_page_identity import amazon_charts_ranks
 from autoscout.source_page_identity import amazon_charts_week_url
 from autoscout.source_page_identity import page_title_text
 from autoscout.source_page_identity import validate_page_shape
+from tests.door_fakes import DoorSeam
+
+# Since #1393 an Amazon Charts source's two requests wait the Host Policy's Amazon delay apart, on a virtual clock here.
+pytestmark = pytest.mark.usefixtures("amazon_waits_on_a_virtual_clock")
+
 
 ROOT = Path(__file__).resolve().parents[1]
 NAME = "Amazon.de Charts Meistgelesene Sachbücher"
@@ -414,7 +419,9 @@ def test_prompt_declares_helper_fields_for_the_german_chart() -> None:
     assert '"publisher"' not in prompt and '"publication_year"' not in prompt
 
 
-def test_live_fetch_resolves_german_landing_to_dated_chart(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+def test_live_fetch_resolves_german_landing_to_dated_chart(
+    door_seam: DoorSeam, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
     seen: list[str] = []
     landing = _landing_data()
     page = _page_data()
@@ -446,7 +453,7 @@ def test_live_fetch_resolves_german_landing_to_dated_chart(monkeypatch: pytest.M
         assert request.full_url == DATED_URL
         return _FakeResponse(page["html"], DATED_URL)
 
-    monkeypatch.setattr("autoscout.source_collectors.urlopen", fake_urlopen)
+    door_seam.opener(fake_urlopen)
     fetched, debug = fetch_agent_source_page(
         tmp_path / "config.json", tmp_path, source(), reference_date=WEEK_REFERENCE
     )
@@ -461,7 +468,9 @@ def test_live_fetch_resolves_german_landing_to_dated_chart(monkeypatch: pytest.M
     assert debug["landing_resolved_url"] == LANDING_URL
 
 
-def test_live_fetch_rejects_wrong_marketplace_redirect(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+def test_live_fetch_rejects_wrong_marketplace_redirect(
+    door_seam: DoorSeam, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
     seen: list[str] = []
     landing = _landing_data()
     page = _page_data()
@@ -492,7 +501,7 @@ def test_live_fetch_rejects_wrong_marketplace_redirect(monkeypatch: pytest.Monke
             return _FakeResponse(landing["html"], "https://www.amazon.com/charts")
         return _FakeResponse(page["html"], DATED_URL)
 
-    monkeypatch.setattr("autoscout.source_collectors.urlopen", fake_urlopen)
+    door_seam.opener(fake_urlopen)
     with pytest.raises(CollectorRunError) as exc_info:
         fetch_agent_source_page(tmp_path / "config.json", tmp_path, source(), reference_date=WEEK_REFERENCE)
     assert seen == [LANDING_URL]

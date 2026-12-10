@@ -1,17 +1,16 @@
 import csv
 import json
-import subprocess
-import sys
 from pathlib import Path
 
 import pytest
+from cli_support import run_cli
 from state_store_support import read_state
 from state_store_support import seed_state
 from state_store_support import state_snapshot
 
 
 def run_autoscout(*args):
-    return subprocess.run([sys.executable, "-m", "autoscout", *args], check=False, capture_output=True, text=True)
+    return run_cli(*args)
 
 
 def write_config(path: Path, candidates, run_date="2026-05-21"):

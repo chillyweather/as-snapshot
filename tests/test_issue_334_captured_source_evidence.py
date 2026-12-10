@@ -15,7 +15,8 @@ Policy pinned here (conservative and fail-closed):
   the issue specifies no minimum entry count.
 * HEAD and GET status evidence are both mandatory: a body-only capture or
   any other missing status rejects before parsing; there is no implicit 200.
-  HEAD 405 and 501 permit exactly one plain GET fallback; HEAD 403, 429,
+  HEAD 403, 405 and 501 permit exactly one plain GET fallback (403 since
+  #1338: an edge that refuses HEAD says nothing about GET); HEAD 429,
   CAPTCHA/bot walls, and other 5xx never fall back.
 * The resolved URL must match the requested scheme, netloc, path after
   harmless trailing-slash normalization, and query; a same-site redirect to
@@ -190,8 +191,9 @@ def test_acceptance_fixture_json_grounds_realistic_list() -> None:
     _sample_grounded(evidence["html"], first)
 
 
-def test_head_405_and_501_permit_single_plain_get_fallback() -> None:
-    for status in (405, 501):
+def test_head_403_405_and_501_permit_single_plain_get_fallback() -> None:
+    # HEAD 403 joined the fallback in #1338 (Dima, issue comment 2026-12-06).
+    for status in (403, 405, 501):
         verdict = evaluate_captured_source_evidence(_verdict_kwargs(head_status=status))
         assert verdict.accepted
         assert verdict.outcome == OUTCOME_ACCEPT
@@ -214,8 +216,8 @@ def test_declared_post_http_errors_name_post_without_fabricating_head() -> None:
     assert fallback is False
 
 
-def test_head_403_429_and_other_statuses_never_fall_back() -> None:
-    for status in (403, 429, 404, 500, 502, 503):
+def test_head_429_and_other_statuses_never_fall_back() -> None:
+    for status in (429, 404, 500, 502, 503):
         verdict = evaluate_captured_source_evidence(_verdict_kwargs(head_status=status, get_status=None, html=""))
         assert not verdict.accepted
         assert verdict.outcome == OUTCOME_REJECT
@@ -1126,11 +1128,11 @@ def test_verdict_invariant_rejects_explicit_contradiction() -> None:
 def test_audible_evaluator_keeps_legacy_fields_and_fills_new_ones() -> None:
     source = {"url": SOURCE_URL, "audible_explicit_chart": True, "expected_page_heading": "The 2026 Prize Shortlist"}
     verdict = evaluate_audible_chart_feasibility(
-        source, head_status=403, get_status=None, resolved_url=SOURCE_URL, html=""
+        source, head_status=429, get_status=None, resolved_url=SOURCE_URL, html=""
     )
     assert not verdict.accepted
     assert verdict.use_get_fallback is False
-    assert verdict.reason == "HEAD 403 does not permit collection"
+    assert verdict.reason == "HEAD 429 does not permit collection"
     assert verdict.outcome == OUTCOME_REJECT
     assert verdict.reason_code == "head_denied"
 

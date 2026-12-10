@@ -21,6 +21,7 @@ from autoscout.config import resolve_weekly_portfolio
 from autoscout.source_feasibility import evaluate_source_feasibility
 from autoscout.source_probe import SourceCandidateLedgerError
 from autoscout.source_probe import run_source_candidate_probe
+from tests.door_fakes import DoorSeam
 
 ROOT = Path(__file__).resolve().parents[1]
 BASELINE = ROOT / "tests/fixtures/issue-566-configured-source-verdicts.json"
@@ -30,6 +31,14 @@ CUSPIDE_SOURCE_NAME = "Cúspide 100 más vendidos"
 BOKLISTA_SOURCE_NAME = "Bokhandlerforeningen Boklista - Generell litteratur voksne"
 
 EXPECTED_DISPATCH_CHANGES = {
+    # #1271: operator approved the Yes24 history list; 12 of 24 rows have a declared author role and a detail-page ISBN.
+    "Yes24 weekly history bestsellers": ("accept", "ok", 12),
+    # #1272: operator approved the Kinokuniya shinsho list; all 30 rows have an author and an ISBN on the list.
+    "Kinokuniya weekly shinsho ranking": ("accept", "ok", 30),
+    # #1272: operator approved the Shinsho Taisho 2026 list; all 20 rows have a title and an author inside the rows container.
+    "Shinsho Taisho": ("accept", "ok", 20),
+    # #1338: operator approved the Smithsonian ten best science books; all 10 heading rows state a title and an author.
+    "Smithsonian Ten Best Science Books 2026": ("accept", "ok", 10),
     "Verso — Forthcoming": ("accept", "ok", 3),
     "Beacon Press — Forthcoming": ("accept", "ok", 3),
     # #921: official Brazilian biography/reportage award rows.
@@ -76,6 +85,8 @@ EXPECTED_DISPATCH_CHANGES = {
     "Perlentaucher Bücherschau des Tages": ("accept", "ok", 31),
     # #816: editor approved 27 grounded nonfiction rows from the bounded pre-collection pass.
     "Kirkus Reviews Coming Soon Nonfiction": ("accept", "ok", 27),
+    # #1337: operator approved NPR Books We Love 2026; its tag filter keeps 94 of the 389 records.
+    "NPR Books We Love 2026": ("accept", "ok", 94),
 }
 
 
@@ -108,6 +119,8 @@ def test_dispatch_preserves_pinned_configured_source_baseline() -> None:
             evidence["perlentaucher_evidence"] = page["perlentaucher_evidence"]
         if "kirkus_evidence" in page:
             evidence["kirkus_evidence"] = page["kirkus_evidence"]
+        if "json_book_list_evidence" in page:
+            evidence["json_book_list_evidence"] = page["json_book_list_evidence"]
         if "detail_pages" in page:
             evidence["detail_pages"] = page["detail_pages"]
         if "identity_html" in page:
@@ -135,6 +148,7 @@ def test_dispatch_preserves_pinned_configured_source_baseline() -> None:
 
 
 def test_probe_dispatch_persists_contract_evidence_and_never_reuses_another_family(
+    door_seam: DoorSeam,
     tmp_path: Path,
 ) -> None:
     url = "https://example.test/ranking"
@@ -180,6 +194,7 @@ def test_probe_dispatch_persists_contract_evidence_and_never_reuses_another_fami
         calls.append(request.get_method())
         return Response()
 
+    door_seam.opener(opener)
     report, code = run_source_candidate_probe(
         [url],
         contract_families=["ranking-table"],
@@ -187,7 +202,6 @@ def test_probe_dispatch_persists_contract_evidence_and_never_reuses_another_fami
         keep_captures=tmp_path / "captures",
         ledger_path=tmp_path / "ledger.json",
         feasibility_dir=tmp_path / "drafts",
-        opener=opener,
     )
     assert code == 0
     assert report["candidates"][0]["outcome"] == "accept"
@@ -199,10 +213,10 @@ def test_probe_dispatch_persists_contract_evidence_and_never_reuses_another_fami
     assert list((tmp_path / "drafts").glob("*.md"))
 
     with pytest.raises(SourceCandidateLedgerError, match="ranking-table.*generic"):
+        door_seam.opener(lambda *_args, **_kwargs: pytest.fail("prior verdict must not trigger a request"))
         run_source_candidate_probe(
             [url],
             contract_families=["generic"],
             ledger_path=tmp_path / "ledger.json",
             feasibility_dir=tmp_path / "drafts",
-            opener=lambda *_args, **_kwargs: pytest.fail("prior verdict must not trigger a request"),
         )

@@ -27,10 +27,13 @@ STAGE_NAME = "russian-edition-completion"
 # The entry every attempt of a weekly run that gets past its repository steps writes.
 ATTEMPT_START_STAGE = "operation-start"
 # The stages an attempt logs only before its ``operation-start``: the repository
-# preflight, the update and the code gate. A retry that fails at one of them
-# logs that failure and its terminal entry but no ``operation-start``, and an
-# entry of any of them after the stage's entry belongs to a later attempt.
-ATTEMPT_BOUNDARY_STAGES = frozenset({ATTEMPT_START_STAGE, "repository-preflight", "repository-update", "code-gate"})
+# preflight, the update, the code gate and the import of pulled state (#1331).
+# A retry that fails at one of them logs that failure and its terminal entry
+# but no ``operation-start``, and an entry of any of them after the stage's
+# entry belongs to a later attempt.
+ATTEMPT_BOUNDARY_STAGES = frozenset(
+    {ATTEMPT_START_STAGE, "repository-preflight", "repository-update", "code-gate", "state-import"}
+)
 # The entries an attempt ends with. A retry that dies on an exception before any
 # of its stages (a repository preflight that raises) logs only its
 # ``unexpected-error`` entry, right after the earlier attempt's last one.
@@ -116,6 +119,15 @@ def outcome_of(entry: Mapping[str, Any]) -> StageOutcome:
 
 def last_outcome(output_dir: Path) -> StageOutcome | None:
     """The stage's outcome in the latest attempt's log; ``None`` when the stage did not run in it."""
+    entry = latest_attempt_entry(output_dir, STAGE_NAME)
+    return None if entry is None else outcome_of(entry)
+
+
+def latest_attempt_entry(output_dir: Path, stage_name: str) -> Mapping[str, Any] | None:
+    """The last ``workflow-log.json`` entry of *stage_name* in the latest attempt; ``None`` when it has none.
+
+    Never raises: a log that cannot be read has no entry.
+    """
     from autoscout.mvp_run_evidence import read_sanitized_log
 
     log, _legacy = read_sanitized_log(output_dir)
@@ -123,10 +135,10 @@ def last_outcome(output_dir: Path) -> StageOutcome | None:
         stage = _stage_of(log[index])
         if stage is None:
             continue
-        if stage == STAGE_NAME:
-            return outcome_of(log[index])
+        if stage == stage_name:
+            return log[index]
         if _starts_an_attempt(stage, log[:index]):
-            # A later attempt began after any earlier stage entry: that outcome is not this one's.
+            # A later attempt began after any earlier stage entry: that entry is not this attempt's.
             return None
     return None
 
@@ -207,5 +219,6 @@ __all__ = [
     "doctor_line",
     "health_lines",
     "last_outcome",
+    "latest_attempt_entry",
     "outcome_of",
 ]

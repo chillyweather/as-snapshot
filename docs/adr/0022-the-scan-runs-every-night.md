@@ -11,14 +11,24 @@ Since #1057 the timer starts it every night at 02:30.
 A second timer starts the Kirkus pass at 01:30, an hour earlier, so the run that follows reads a fresh result and does not spend up to 40 minutes of its own on the site's 20-second delays.
 The names stay as they are: the command is still `run-weekly`, the review is still the weekly review.
 
+### The schedule moved earlier on 2026-11-26 (#1065)
+
+From 2026-11-26 the Kirkus pass starts at 00:05, the run at 01:00 and the second attempt (#1160) at 03:00 Asia/Jerusalem.
+The schedule is moved ahead of the switch of the nightly run to DeepSeek V4.1 Flash on OpenCode Go (#1065), a separate change of `configs/codex-model-pin.json`. Extraction and the description stages switched on 2026-11-26; description adjudication has not and stays on the pinned Codex model, because it searches the web.
+OpenCode Go doubles that model's price on weekdays from 01:00 to 04:00 UTC and from 06:00 to 10:00 UTC (its model catalog; confirmed on the bills of 2026-11-25 and 2026-11-26).
+A run takes 20 to 77 minutes; at 01:00 Jerusalem it starts at 23:00 UTC in winter and 22:00 UTC in summer, so it ends before the window opens.
+The second attempt at 03:00 Jerusalem (01:00 UTC in winter, 00:00 UTC in summer) falls inside the window in winter, and in summer whenever it runs past 01:00 UTC; that is accepted knowingly, because it runs only when the first attempt did not complete.
+The pass stays after midnight, not before it, so that the pass and the run fall on the same Jerusalem date (see below); it stops itself at its 40-minute allowance, so 55 minutes before the run covers it.
+The second attempt keeps its two hours after the run.
+
 The server is the only machine that runs the scan and pushes state.
 A manual run is started on the server, the way the editor's agent always starts one.
 Nothing tells the operator to pause, stop or resume a timer.
 The run lock (`.auto-scout-workflow.lock`), which every run already takes, is the only coordination: a scheduled start that finds it held by a process that is verifiably alive skips itself, exits 0 and writes nothing, because the run in progress owns the log and the artifacts. A lock whose process is dead or unreadable is not a run in progress, so a night after a crash is reported, never skipped silently.
 A manual run that meets a live lock is refused as before.
 There is no "already ran today" rule for the scan: a manual run earlier that day does not cancel the night's run.
-The Kirkus pass keeps its own once-a-day rule, which already existed for the weekly run: its attempt record is written as a pass starts, so the run of 02:30 neither starts a second pass nor waits for one still running.
-Both services set `TZ=Asia/Jerusalem`. The server clock is UTC, 01:30 in Jerusalem is the previous UTC day in winter, and both the launcher's run date and the pass's date are the local date.
+The Kirkus pass keeps its own once-a-day rule, which already existed for the weekly run: its attempt record is written as a pass starts, so the run of 01:00 neither starts a second pass nor waits for one still running.
+Both services set `TZ=Asia/Jerusalem`. The server clock is UTC, 00:05 and 01:00 in Jerusalem are the previous UTC day all year, and both the launcher's run date and the pass's date are the local date.
 
 A scheduled run has no browser stage, because nobody sits at the server's screen; the editor reads the review through the review service on the tailnet.
 

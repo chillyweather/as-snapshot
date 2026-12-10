@@ -34,6 +34,7 @@ from autoscout.candidate_identity import effective_candidate_id
 from autoscout.candidate_identity import empty_alias_table
 from autoscout.candidate_identity import record_durable_id_merge
 from autoscout.editor_decisions import DECISION_LOG_FIELD
+from autoscout.editor_decisions import RETURN_DATE_FIELD
 from autoscout.editor_decisions import merge_decision_logs
 from autoscout.editor_decisions import record_resolved_decision
 from autoscout.editor_feedback import FEEDBACK_ID_COLUMNS
@@ -67,9 +68,13 @@ REFERENCE_FILES: tuple[Collection | str, ...] = (
     "proposed-corrections.json",
 )
 
+# Different nonempty values of one of these fields stop a merge until resolved.
+# Two maybe_watch decisions with different return dates (#1203) are as
+# different as two notes are; a dated and an undated record are not.
 CONFLICT_SENSITIVE_FIELDS = (
     "editor_status",
     "editor_note",
+    RETURN_DATE_FIELD,
     "content_description",
     "visibility",
 )
@@ -82,8 +87,9 @@ DESCRIPTION_ATTEMPTS_FIELD = "grounded_description_attempts"
 DISCARDED_ATTEMPTS_FIELD = "discarded_description_attempts"
 EDITOR_DECISION_RESOLUTION_FIELD = "editor_decision_resolution"
 EDITOR_DECISION_RESOLUTION_RECORD_FIELD = "editor_decision_merge_resolution"
-# The fields one editor decision consists of. A resolution moves them together.
-EDITOR_DECISION_FIELDS = ("editor_status", "editor_note", "feedback_dimensions")
+# The fields one editor decision consists of. A resolution moves them together;
+# the return date belongs to a maybe_watch decision (#1203).
+EDITOR_DECISION_FIELDS = ("editor_status", "editor_note", "feedback_dimensions", RETURN_DATE_FIELD)
 MEMO_QUEUE_STATUS = "needs_deeper_analysis"
 SUPPRESSED_CANDIDATES_FILE = "suppressed-candidates.json"
 # The decision fields the review reads from editor-facing.csv when a record lacks them.
@@ -426,7 +432,7 @@ def parse_editor_decision_resolution(
     The block names ``canonical_source_identity_key`` and repeats, under
     ``observed_editor_decisions``, the decision of every merged record that
     has one (``editor_status``, ``editor_note``, and ``feedback_dimensions``
-    when present), verbatim apart from surrounding whitespace. A missing,
+    and ``editor_return_date`` when present), verbatim apart from surrounding whitespace. A missing,
     extra, or stale entry fails the correction before any state is written.
     Returns ``None`` when the artifact resolves nothing, which keeps the
     refusal of conflicting decisions.

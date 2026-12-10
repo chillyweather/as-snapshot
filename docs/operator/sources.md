@@ -82,6 +82,24 @@ failed. Captures go to a throwaway directory unless `--output-dir` is
 passed; weekly state is never touched. `--replay` probes the configured
 fixture files instead of the live pages (deterministic, offline).
 
+A source refused with HTTP 401, 403 or 429, or by a bot-protection
+challenge, also names the client's Python and OpenSSL on its line, and says
+so when the refusal came on the first request: that points at the client's
+TLS fingerprint, not at request volume (#1247; see
+[The server's Python and its `.venv`](server-python.md)).
+
+Every request of the check goes through the Web Door (#1393). A source the
+door refused with nothing sent, for a reason about the machine or the moment
+rather than the source, is `skipped`, not `failed`, and leaves the exit code
+alone: `run_server_only` on a machine that is not the run server (the two
+Amazon Charts sources on the development machine; the nightly search on the
+server checks them), and `cap_used_up` when the host's request cap has no
+room now. Every other door refusal stays `failed`. On the run server the
+check fetches the Amazon Charts sources as the weekly capture does: four
+requests from the Amazon entry's cap of 4, 90 seconds apart, about four and a
+half minutes for the two. A check shortly before the 00:40 Amazon list pass or
+the night's capture can therefore make those report `cap_used_up`.
+
 The probe proves access, page identity, and page shape. Extraction-level
 health (malformed model output, empty extraction, content drift) still only
 shows in a full run; contribution health (sources that are alive but never
@@ -96,6 +114,8 @@ Use the blessed launcher to probe unconfigured Source Candidate URLs in one boun
 ```
 
 Repeat `--url` for additional candidates.
+A HEAD answered 403, 405 or 501 is followed by one plain GET, which judges the candidate (#1338); neither request follows a redirect. A HEAD answered 3xx rejects as `head_redirect` with its target named by scheme, host and path only, and no GET is sent: probe that target instead. Any GET answered 3xx rejects as `get_redirect`, its target named the same way. Every request of the probe goes through the Web Door (#1389, #1393): a declared page run's and the Kirkus pass's are admitted by it, the others sent through it with one owner per candidate, so a host in the Host Policy keeps its entry's minimum delay. Each call states whether it follows redirects; a followed hop into a refused entry is refused before it is sent. A request the door refuses rejects the candidate as `web_door_refused`, naming the door's reason code and entry (`kirkus_web_door_refused` for a Kirkus candidate, `list_page_web_door_refused` for a later page of a run).
+A candidate the site refused with HTTP 401, 403 or 429 gets `client_refusal` in the report: the client's Python and OpenSSL (`client_tls`) and `refused_on_first_request` (#1247); it is not written to the ledger.
 Pass `--re-probe` only when an explicit fresh evaluation of durable ledger entries is required.
 Use aligned repeatable `--name`, `--signal-family`, and `--proposing-context` values when operator metadata is available.
 For a discovery report, pass each candidate's concise reason as its aligned `--proposing-context` value.

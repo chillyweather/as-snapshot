@@ -40,6 +40,19 @@ class CaptureWriteError(Exception):
     """
 
 
+def source_capture_limit(source: Mapping[str, Any]) -> int:
+    """The response bound one source's capture is written under.
+
+    A JSON book list declares its own, from the files it reads (Issue #1337);
+    every other source keeps its page bound.
+    """
+    if str(source.get("contract_family", "")).strip().casefold() == "json-book-list":
+        from autoscout.json_book_list import capture_max_response_bytes
+
+        return capture_max_response_bytes(source)
+    return int(source.get("max_response_bytes", DEFAULT_CAPTURE_MAX_RESPONSE_BYTES))
+
+
 def capture_serialization_limit(max_response_bytes: int) -> int:
     """Return the UTF-8 byte limit for one serialized capture."""
     return math.ceil(max_response_bytes * CAPTURE_SERIALIZATION_HEADROOM_FACTOR)

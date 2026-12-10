@@ -15,6 +15,7 @@ the list cannot go stale.
 from __future__ import annotations
 
 import ast
+import functools
 import importlib
 from collections.abc import Iterator
 from pathlib import Path
@@ -23,6 +24,10 @@ from pathlib import PurePath
 from autoscout.state_store.json_backend import FILE_NAMES
 from autoscout.state_store.json_backend import LEGACY_PROFILE_FILE_NAME
 from autoscout.state_store.layout import CANDIDATE_HISTORY_DIR
+from tests.repo_sources import may_hold_string
+from tests.repo_sources import may_name
+from tests.repo_sources import source_text
+from tests.repo_sources import source_tree
 
 PACKAGE = Path(__file__).resolve().parents[1] / "autoscout"
 STORE = PACKAGE / "state_store"
@@ -90,16 +95,23 @@ def _holds_a_state_file(value: object) -> bool:
     return False
 
 
+@functools.cache
 def _state_file_constants() -> frozenset[str]:
     """Module-level constants anywhere in the package that hold a canonical file name.
 
     Constants of the run-artifact modules name the run's copies and are left out.
+    A constant a module assigns at top level is in its namespace, so only a
+    module whose namespace holds an upper-case name with such a value is parsed.
     """
     names: set[str] = set()
     for path in _modules():
         if _relative(path) in RUN_ARTIFACT_MODULES:
             continue
-        tree = ast.parse(path.read_text(encoding="utf-8"))
+        module = importlib.import_module(".".join(path.relative_to(PACKAGE.parent).with_suffix("").parts))
+        holding = {name for name, value in vars(module).items() if name.isupper() and _holds_a_state_file(value)}
+        if not holding:
+            continue
+        tree = source_tree(path)
         assigned = [
             target.id
             for node in tree.body
@@ -107,10 +119,7 @@ def _state_file_constants() -> frozenset[str]:
             for target in (node.targets if isinstance(node, ast.Assign) else [node.target])
             if isinstance(target, ast.Name) and target.id.isupper()
         ]
-        if not assigned:
-            continue
-        module = importlib.import_module(".".join(path.relative_to(PACKAGE.parent).with_suffix("").parts))
-        names.update(name for name in assigned if _holds_a_state_file(getattr(module, name, None)))
+        names.update(name for name in assigned if name in holding)
     return frozenset(names)
 
 
@@ -128,8 +137,17 @@ def _names_the_shard_directory(value: str) -> bool:
     )
 
 
+def _may_name_a_state_file(text: str, constants: frozenset[str]) -> bool:
+    """Whether ``text`` can hold a finding: a literal holding a file or directory name, or a constant's name."""
+    return any(may_hold_string(text, name) for name in (*sorted(CANONICAL_FILE_NAMES), CANDIDATE_HISTORY_DIR)) or any(
+        may_name(text, constant) for constant in constants
+    )
+
+
 def _names_a_state_file(path: Path, constants: frozenset[str]) -> list[str]:
-    tree = ast.parse(path.read_text(encoding="utf-8"))
+    if not _may_name_a_state_file(source_text(path), constants):
+        return []
+    tree = source_tree(path)
     docstrings = _docstrings(tree)
     found: list[str] = []
     for node in ast.walk(tree):

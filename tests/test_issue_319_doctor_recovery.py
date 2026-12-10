@@ -58,6 +58,7 @@ from tests.test_issue_315_retry_blocked import _make_capture_fixture
 from tests.test_issue_315_retry_blocked import _make_config
 from tests.test_issue_315_retry_blocked import _simulate_failed_operation
 from tests.test_issue_317_doctor_readonly import _assert_no_secrets_or_paths
+from tests.test_issue_317_doctor_readonly import _codex_cli_pins
 from tests.test_issue_317_doctor_readonly import _fake_codex_probe_missing
 from tests.test_issue_317_doctor_readonly import _fake_codex_probe_ok
 from tests.test_issue_317_doctor_readonly import _fake_repo_inspect
@@ -420,6 +421,7 @@ class BlockedEscalationTests(unittest.TestCase):
             doctor_seams = DoctorSeams(
                 today=lambda: date(2026, 7, 13),
                 repo_inspect=_fake_repo_inspect({"status": "ok", "branch": "main"}),
+                model_pins=_codex_cli_pins,
                 codex_probe=_fake_codex_probe_missing,
                 guard_status=lambda: {"guard_exists": False},
             )
@@ -537,6 +539,7 @@ class BlockedEscalationTests(unittest.TestCase):
             doctor_seams_blocked = DoctorSeams(
                 today=lambda: date(2026, 7, 13),
                 repo_inspect=_fake_repo_inspect({"status": "ok", "branch": "main"}),
+                model_pins=_codex_cli_pins,
                 codex_probe=_fake_codex_probe_missing,
                 guard_status=lambda: {"guard_exists": False},
             )
@@ -568,6 +571,7 @@ class BlockedEscalationTests(unittest.TestCase):
             doctor_seams_fixed = DoctorSeams(
                 today=lambda: date(2026, 7, 13),
                 repo_inspect=_fake_repo_inspect({"status": "ok", "branch": "main"}),
+                model_pins=_codex_cli_pins,
                 codex_probe=_fake_codex_probe_ok,
                 guard_status=lambda: {"guard_exists": False},
             )
@@ -1181,6 +1185,7 @@ class AnnouncementTests(unittest.TestCase):
             doctor_seams = DoctorSeams(
                 today=lambda: date(2026, 7, 13),
                 repo_inspect=_fake_repo_inspect({"status": "ok", "branch": "main"}),
+                model_pins=_codex_cli_pins,
                 codex_probe=_fake_codex_probe_missing,
                 guard_status=lambda: {"guard_exists": False},
             )

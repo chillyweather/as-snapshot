@@ -49,7 +49,10 @@ def _entry_key(data: dict[str, Any]) -> str:
     return "mentions" if "mentions" in data else "entries"
 
 
-def _feeds_while_collecting(monkeypatch: pytest.MonkeyPatch, source: dict[str, Any], output_dir: Path) -> Counter[str]:
+def _feeds_while_collecting(
+    monkeypatch: pytest.MonkeyPatch, source: dict[str, Any], output_dir: Path
+) -> tuple[str, Counter[str]]:
+    """The page this pass reads, and how often each page is fed while it collects."""
     feeds: Counter[str] = Counter()
     original_feed = HTMLParser.feed
 
@@ -57,10 +60,18 @@ def _feeds_while_collecting(monkeypatch: pytest.MonkeyPatch, source: dict[str, A
         feeds[data] += 1
         original_feed(parser, data)
 
+    # The process keeps the parses of recent pages (#1341), so each pass reads
+    # a page of its own: the same capture with a comment naming the pass.
+    page_path = resolve_config_path(CONFIG_PATH, str(source["source_page_fixture_file"]))
+    capture = json.loads(page_path.read_text(encoding="utf-8"))
+    capture["html"] += f"<!-- {output_dir} -->"
+    own_page_path = output_dir.with_suffix(".capture.json")
+    own_page_path.write_text(json.dumps(capture), encoding="utf-8")
+    source = {**source, "source_page_fixture_file": str(own_page_path)}
     with monkeypatch.context() as patch:
         patch.setattr(HTMLParser, "feed", counting_feed)
         SourceCollection(CONFIG_PATH, output_dir, RUN_DATE).collect([source])
-    return feeds
+    return capture["html"], feeds
 
 
 def _with_first_entry_only(source: dict[str, Any], tmp_path: Path) -> dict[str, Any]:
@@ -76,17 +87,17 @@ def _with_first_entry_only(source: dict[str, Any], tmp_path: Path) -> dict[str, 
 def test_page_parses_do_not_grow_with_the_mention_count(
     source: dict[str, Any], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    page_path = resolve_config_path(CONFIG_PATH, str(source["source_page_fixture_file"]))
-    page_html = json.loads(page_path.read_text(encoding="utf-8"))["html"]
     extraction_path = resolve_config_path(CONFIG_PATH, str(source["extraction_response_file"]))
     extraction = json.loads(extraction_path.read_text(encoding="utf-8"))
     assert len(extraction[_entry_key(extraction)]) > 1, "the fixture must extract more than one mention"
 
-    all_entries = _feeds_while_collecting(monkeypatch, source, tmp_path / "all")
-    one_entry = _feeds_while_collecting(monkeypatch, _with_first_entry_only(source, tmp_path), tmp_path / "one")
+    all_page, all_entries = _feeds_while_collecting(monkeypatch, source, tmp_path / "all")
+    one_page, one_entry = _feeds_while_collecting(
+        monkeypatch, _with_first_entry_only(source, tmp_path), tmp_path / "one"
+    )
 
     # The captured page costs the same with every mention as with one.
-    assert all_entries[page_html] == one_entry[page_html] > 0
+    assert all_entries[all_page] == one_entry[one_page] > 0
     # No other page, such as a declared detail page, is fed more often than
     # any page is for one mention.
     assert max(all_entries.values()) <= max(one_entry.values())

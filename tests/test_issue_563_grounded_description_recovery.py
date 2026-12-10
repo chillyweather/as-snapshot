@@ -16,13 +16,16 @@ from autoscout.grounded_description import REASON_PAGE_CHALLENGE_NO_EVIDENCE
 from autoscout.grounded_description import BoundedHTTPError
 from autoscout.grounded_description import BoundedHTTPFetcher
 from autoscout.grounded_description import DiscoveryResult
-from autoscout.grounded_description import HostRateLimiter
 from autoscout.grounded_description import HTTPResponse
+from autoscout.grounded_description import StandardLibraryHTTPTransport
 from autoscout.grounded_description import _strip_amazon_listing_chrome
 from autoscout.grounded_description import _title_and_headline_author
 from autoscout.grounded_description import _title_is_site_label
 from autoscout.grounded_description import committed_source_classifier
 from autoscout.grounded_description import grounding_titles_match
+from tests.door_fakes import DoorTransport
+from tests.door_fakes import install
+from tests.pacing_clock import PacingClock
 
 CHECKED_DATE = "2026-08-23"
 
@@ -170,32 +173,51 @@ class FakeClock:
         self.now += seconds
 
 
-def test_host_rate_limiter_spaces_repeat_requests_to_one_host() -> None:
-    clock = FakeClock()
-    limiter = HostRateLimiter(1.0, monotonic=clock.monotonic, sleeper=clock.sleep)
+# The host spacing that ``HostRateLimiter`` kept is the Web Door's since #1392: the
+# real transport declares its delay to the door, which the fake below stands behind.
+SPACED_URL = "https://www.christianbook.com/imagine-seeing-what-sees-living-loved/9780785294689/pd/294689"
+OTHER_HOST_URL = "https://www.audible.com/pd/The-25th-Hour-Audiobook/B0G2KX7XYS"
 
-    assert limiter.wait("www.amazon.com") == 0.0
-    assert limiter.wait("www.amazon.com") == 1.0
+
+def _spaced_transport(clock: FakeClock) -> StandardLibraryHTTPTransport:
+    return StandardLibraryHTTPTransport(delay_seconds=1.0, sleeper=clock.sleep)
+
+
+def _get(transport: StandardLibraryHTTPTransport, url: str) -> HTTPResponse:
+    return transport.request(url, timeout_seconds=5.0, max_response_bytes=10_000)
+
+
+def test_host_rate_limiter_spaces_repeat_requests_to_one_host(
+    monkeypatch: pytest.MonkeyPatch, pacing_clock: PacingClock
+) -> None:
+    install(monkeypatch, DoorTransport(default=REAL_PAGE))
+    clock = FakeClock()
+    transport = _spaced_transport(clock)
+
+    _get(transport, SPACED_URL)
+    assert clock.slept == []
+    _get(transport, SPACED_URL)
     assert clock.slept == [1.0]
 
 
-def test_host_rate_limiter_does_not_delay_a_different_host() -> None:
+def test_host_rate_limiter_does_not_delay_a_different_host(
+    monkeypatch: pytest.MonkeyPatch, pacing_clock: PacingClock
+) -> None:
+    install(monkeypatch, DoorTransport(default=REAL_PAGE))
     clock = FakeClock()
-    limiter = HostRateLimiter(1.0, monotonic=clock.monotonic, sleeper=clock.sleep)
+    transport = _spaced_transport(clock)
 
-    limiter.wait("www.amazon.com")
+    _get(transport, SPACED_URL)
+    _get(transport, OTHER_HOST_URL)
 
-    assert limiter.wait("www.christianbook.com") == 0.0
     assert clock.slept == []
 
 
-def test_fetcher_spaces_repeat_requests_to_one_host() -> None:
+def test_fetcher_spaces_repeat_requests_to_one_host(monkeypatch: pytest.MonkeyPatch, pacing_clock: PacingClock) -> None:
     clock = FakeClock()
-    transport = ScriptedTransport(REAL_PAGE)
+    install(monkeypatch, DoorTransport(default=REAL_PAGE))
     fetcher = BoundedHTTPFetcher(
-        transport=transport,
         min_host_interval_seconds=1.0,
-        monotonic=clock.monotonic,
         sleeper=clock.sleep,
     )
 

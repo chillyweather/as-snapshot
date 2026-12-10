@@ -321,13 +321,15 @@ class OrderTests:
 
         assert _html_titles_by_date(state) == _html_titles_by_date(plain)
 
-    def test_the_row_numbers_follow_the_order_inside_a_date(self, tmp_path: Path) -> None:
-        # The browser returns a tab to page order by the row number.
+    def test_the_row_positions_follow_the_order_inside_a_date(self, tmp_path: Path) -> None:
+        # The browser returns a tab to page order by the row's position; the # column is the
+        # book's permanent number since #1246, so the position is its own attribute.
         state = self._scored_state(tmp_path)
 
         _render(state, _config(tmp_path, editorial_fit_ordering=True))
 
-        numbers = {row["Название"]: int(row["#"]) for row in _markdown_rows(state)}
+        cards = re.findall(r'<details class="cand"[^>]*?data-pos="(\d+)" data-title="([^"]*)"', _html(state))
+        numbers = {title.title(): int(position) for position, title in cards}
         assert numbers["Book 2"] < numbers["Book 1"] < numbers["Book 3"]
         assert numbers["Book 5"] < numbers["Book 4"]
 

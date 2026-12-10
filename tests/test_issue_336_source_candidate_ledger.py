@@ -23,6 +23,7 @@ from autoscout.source_probe import DEFAULT_PROPOSING_CONTEXT
 from autoscout.source_probe import LEGACY_PROPOSING_CONTEXT
 from autoscout.source_probe import SourceCandidateLedgerError
 from autoscout.source_probe import run_source_candidate_probe
+from tests.door_fakes import DoorSeam
 
 SOURCE_URL = "https://example.test/list"
 SECOND_URL = "https://example.test/second"
@@ -244,15 +245,15 @@ def _hermetic_default_draft_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch)
 # ---------------------------------------------------------------------------
 
 
-def test_accept_records_metadata_and_proposing_context(tmp_path: Path) -> None:
+def test_accept_records_metadata_and_proposing_context(door_seam: DoorSeam, tmp_path: Path) -> None:
     transport = FakeTransport(_accepted_plan())
+    door_seam.opener(transport)
     report, code = run_source_candidate_probe(
         [SOURCE_URL],
         names=["Example list"],
         signal_families=["media/curated list"],
         proposing_contexts=[CONTEXT],
         ledger_path=_ledger_path(tmp_path),
-        opener=transport,
     )
 
     assert code == 0
@@ -263,23 +264,23 @@ def test_accept_records_metadata_and_proposing_context(tmp_path: Path) -> None:
     assert ledger["entries"][0]["url"] == SOURCE_URL
 
 
-def test_defer_and_reject_record_metadata_and_context(tmp_path: Path) -> None:
+def test_defer_and_reject_record_metadata_and_context(door_seam: DoorSeam, tmp_path: Path) -> None:
     ledger = _ledger_path(tmp_path)
+    door_seam.opener(FakeTransport(_deferred_plan()))
     report, code = run_source_candidate_probe(
         [DEFER_URL],
         proposing_contexts=["defer context"],
         ledger_path=ledger,
-        opener=FakeTransport(_deferred_plan()),
     )
     assert code == 3
     assert report["candidates"][0]["outcome"] == "defer"
     assert report["candidates"][0]["proposing_context"] == "defer context"
 
+    door_seam.opener(FakeTransport({REJECT_URL: [FakeResponse(403, url=REJECT_URL)]}))
     report, code = run_source_candidate_probe(
         [REJECT_URL],
         proposing_contexts=["reject context"],
         ledger_path=ledger,
-        opener=FakeTransport({REJECT_URL: [FakeResponse(403, url=REJECT_URL)]}),
     )
     assert code == 1
     assert report["candidates"][0]["outcome"] == "reject"
@@ -291,15 +292,15 @@ def test_defer_and_reject_record_metadata_and_context(tmp_path: Path) -> None:
     assert by_url[REJECT_URL]["proposing_context"] == "reject context"
 
 
-def test_aligned_contexts_apply_per_url(tmp_path: Path) -> None:
+def test_aligned_contexts_apply_per_url(door_seam: DoorSeam, tmp_path: Path) -> None:
     transport = FakeTransport(
         {**_accepted_plan(), SECOND_URL: [FakeResponse(200, url=SECOND_URL), FakeResponse(200, _page(), SECOND_URL)]}
     )
+    door_seam.opener(transport)
     report, code = run_source_candidate_probe(
         [SOURCE_URL, SECOND_URL],
         proposing_contexts=[CONTEXT, "market scan July"],
         ledger_path=_ledger_path(tmp_path),
-        opener=transport,
     )
 
     assert code == 0
@@ -307,18 +308,18 @@ def test_aligned_contexts_apply_per_url(tmp_path: Path) -> None:
     assert contexts == {SOURCE_URL: CONTEXT, SECOND_URL: "market scan July"}
 
 
-def test_visible_title_selector_reaches_feasibility_evaluation(tmp_path: Path) -> None:
+def test_visible_title_selector_reaches_feasibility_evaluation(door_seam: DoorSeam, tmp_path: Path) -> None:
     html = (
         b"<html><head><title>Stale wrong title</title></head><body>"
         b'<div class="pn-editoria-titulo">PublishNews visible title</div>'
         b'<div class="pn-row">1. Book One</div></body></html>'
     )
     transport = FakeTransport({SOURCE_URL: [FakeResponse(200, url=SOURCE_URL), FakeResponse(200, html, SOURCE_URL)]})
+    door_seam.opener(transport)
     report, code = run_source_candidate_probe(
         [SOURCE_URL],
         visible_title_selectors=[".pn-editoria-titulo"],
         ledger_path=_ledger_path(tmp_path),
-        opener=transport,
     )
 
     result = report["candidates"][0]
@@ -328,7 +329,7 @@ def test_visible_title_selector_reaches_feasibility_evaluation(tmp_path: Path) -
 
 
 def test_probe_cli_forwards_visible_title_selector(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any
+    door_seam: DoorSeam, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any
 ) -> None:
     html = (
         b"<html><head><title>Stale wrong title</title></head><body>"
@@ -336,7 +337,7 @@ def test_probe_cli_forwards_visible_title_selector(
         b'<div class="pn-row">1. Book One</div></body></html>'
     )
     transport = FakeTransport({SOURCE_URL: [FakeResponse(200, url=SOURCE_URL), FakeResponse(200, html, SOURCE_URL)]})
-    monkeypatch.setattr(source_probe, "urlopen", transport)
+    door_seam.opener(transport)
     code = main(
         [
             "probe-source-candidate",
@@ -355,7 +356,7 @@ def test_probe_cli_forwards_visible_title_selector(
     assert report["candidates"][0]["detected_heading"] == "PublishNews visible title"
 
 
-def test_visible_title_selectors_align_per_url_and_default_to_absent(tmp_path: Path) -> None:
+def test_visible_title_selectors_align_per_url_and_default_to_absent(door_seam: DoorSeam, tmp_path: Path) -> None:
     html = (
         b"<html><head><title>Stale wrong title</title></head><body>"
         b'<div class="pn-editoria-titulo">PublishNews visible title</div>'
@@ -368,11 +369,11 @@ def test_visible_title_selectors_align_per_url_and_default_to_absent(tmp_path: P
             second_url: [FakeResponse(200, url=second_url), FakeResponse(200, html, second_url)],
         }
     )
+    door_seam.opener(transport)
     report, code = run_source_candidate_probe(
         [SOURCE_URL, second_url],
         visible_title_selectors=[".pn-editoria-titulo"],
         ledger_path=_ledger_path(tmp_path),
-        opener=transport,
     )
 
     by_url = {candidate["url"]: candidate for candidate in report["candidates"]}
@@ -382,28 +383,28 @@ def test_visible_title_selectors_align_per_url_and_default_to_absent(tmp_path: P
 
 
 @pytest.mark.parametrize("selector", ["", "   ", "div.foo", ".a .b", ".a > span"])
-def test_visible_title_selector_is_validated_before_network(tmp_path: Path, selector: str) -> None:
+def test_visible_title_selector_is_validated_before_network(door_seam: DoorSeam, tmp_path: Path, selector: str) -> None:
     with pytest.raises(ValueError, match="visible title selector"):
+        door_seam.opener(NoNetwork())
         run_source_candidate_probe(
             [SOURCE_URL],
             visible_title_selectors=[selector],
             ledger_path=_ledger_path(tmp_path),
-            opener=NoNetwork(),
         )
     assert not _ledger_path(tmp_path).exists()
 
 
-def test_aligned_candidate_fields_apply_per_url(tmp_path: Path) -> None:
+def test_aligned_candidate_fields_apply_per_url(door_seam: DoorSeam, tmp_path: Path) -> None:
     transport = FakeTransport(
         {**_accepted_plan(), SECOND_URL: [FakeResponse(200, url=SECOND_URL), FakeResponse(200, _page(), SECOND_URL)]}
     )
+    door_seam.opener(transport)
     report, code = run_source_candidate_probe(
         [SOURCE_URL, SECOND_URL],
         names=["First list", "Second list"],
         signal_families=["media/curated list", "award"],
         proposing_contexts=[CONTEXT, "second context"],
         ledger_path=_ledger_path(tmp_path),
-        opener=transport,
     )
 
     assert code == 0
@@ -416,24 +417,25 @@ def test_aligned_candidate_fields_apply_per_url(tmp_path: Path) -> None:
     assert by_url[SECOND_URL]["proposing_context"] == "second context"
 
 
-def test_too_many_contexts_rejected_before_network(tmp_path: Path) -> None:
+def test_too_many_contexts_rejected_before_network(door_seam: DoorSeam, tmp_path: Path) -> None:
     ledger = _ledger_path(tmp_path)
 
     with pytest.raises(ValueError, match="proposing-context"):
+        door_seam.opener(NoNetwork())
         run_source_candidate_probe(
             [SOURCE_URL],
             proposing_contexts=[CONTEXT, "extra context"],
             ledger_path=ledger,
-            opener=NoNetwork(),
         )
 
     assert not ledger.exists()
     assert not ledger.with_suffix(".md").exists()
 
 
-def test_missing_context_gets_deterministic_default(tmp_path: Path) -> None:
+def test_missing_context_gets_deterministic_default(door_seam: DoorSeam, tmp_path: Path) -> None:
     transport = FakeTransport(_accepted_plan())
-    report, code = run_source_candidate_probe([SOURCE_URL], ledger_path=_ledger_path(tmp_path), opener=transport)
+    door_seam.opener(transport)
+    report, code = run_source_candidate_probe([SOURCE_URL], ledger_path=_ledger_path(tmp_path))
 
     assert code == 0
     assert report["candidates"][0]["proposing_context"] == DEFAULT_PROPOSING_CONTEXT
@@ -443,49 +445,52 @@ def test_missing_context_gets_deterministic_default(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize("blank", ["", "   ", "\t", "\n", "\r\n"])
-def test_supplied_blank_context_is_rejected_before_network(tmp_path: Path, blank: str) -> None:
+def test_supplied_blank_context_is_rejected_before_network(door_seam: DoorSeam, tmp_path: Path, blank: str) -> None:
     ledger = _ledger_path(tmp_path)
 
     with pytest.raises(ValueError, match="proposing context"):
-        run_source_candidate_probe([SOURCE_URL], proposing_contexts=[blank], ledger_path=ledger, opener=NoNetwork())
+        door_seam.opener(NoNetwork())
+        run_source_candidate_probe([SOURCE_URL], proposing_contexts=[blank], ledger_path=ledger)
 
     assert not ledger.exists()
     assert not ledger.with_suffix(".md").exists()
 
 
-def test_supplied_blank_context_is_rejected_in_batch_before_network(tmp_path: Path) -> None:
+def test_supplied_blank_context_is_rejected_in_batch_before_network(door_seam: DoorSeam, tmp_path: Path) -> None:
     ledger = _ledger_path(tmp_path)
 
     with pytest.raises(ValueError, match="proposing context"):
+        door_seam.opener(NoNetwork())
         run_source_candidate_probe(
             [SOURCE_URL, SECOND_URL],
             proposing_contexts=[CONTEXT, "   "],
             ledger_path=ledger,
-            opener=NoNetwork(),
         )
 
     assert not ledger.exists()
     assert not ledger.with_suffix(".md").exists()
 
 
-def test_supplied_blank_context_is_rejected_before_sidecar_repair_write(tmp_path: Path) -> None:
+def test_supplied_blank_context_is_rejected_before_sidecar_repair_write(door_seam: DoorSeam, tmp_path: Path) -> None:
     ledger = _ledger_path(tmp_path)
     original = _write_ledger_file(ledger, _v2_ledger([_entry(SECOND_URL)]))
     markdown_path = ledger.with_suffix(".md")
     markdown_path.write_text("STALE SIDECAR\n", encoding="utf-8")
 
     with pytest.raises(ValueError, match="proposing context"):
-        run_source_candidate_probe([SOURCE_URL], proposing_contexts=["   "], ledger_path=ledger, opener=NoNetwork())
+        door_seam.opener(NoNetwork())
+        run_source_candidate_probe([SOURCE_URL], proposing_contexts=["   "], ledger_path=ledger)
 
     assert ledger.read_bytes() == original
     assert markdown_path.read_text(encoding="utf-8") == "STALE SIDECAR\n"
 
 
-def test_supplied_context_is_preserved_exactly(tmp_path: Path) -> None:
+def test_supplied_context_is_preserved_exactly(door_seam: DoorSeam, tmp_path: Path) -> None:
     exact = "  editor   proposed  during live review  "
     transport = FakeTransport(_accepted_plan())
+    door_seam.opener(transport)
     report, code = run_source_candidate_probe(
-        [SOURCE_URL], proposing_contexts=[exact], ledger_path=_ledger_path(tmp_path), opener=transport
+        [SOURCE_URL], proposing_contexts=[exact], ledger_path=_ledger_path(tmp_path)
     )
 
     assert code == 0
@@ -494,13 +499,14 @@ def test_supplied_context_is_preserved_exactly(tmp_path: Path) -> None:
     assert ledger["entries"][0]["proposing_context"] == exact
 
 
-def test_proposing_context_stays_exact_in_draft_and_markdown(tmp_path: Path) -> None:
+def test_proposing_context_stays_exact_in_draft_and_markdown(door_seam: DoorSeam, tmp_path: Path) -> None:
     exact = "  editor   proposed during live review  "
     ledger = _ledger_path(tmp_path)
     drafts = _draft_dir(tmp_path)
     transport = FakeTransport(_accepted_plan())
+    door_seam.opener(transport)
     report, code = run_source_candidate_probe(
-        [SOURCE_URL], proposing_contexts=[exact], ledger_path=ledger, feasibility_dir=drafts, opener=transport
+        [SOURCE_URL], proposing_contexts=[exact], ledger_path=ledger, feasibility_dir=drafts
     )
 
     assert code == 0
@@ -513,26 +519,26 @@ def test_proposing_context_stays_exact_in_draft_and_markdown(tmp_path: Path) -> 
     assert f"- Proposing context: {exact}" in draft
 
 
-def test_new_entries_preserve_original_values_and_context(tmp_path: Path) -> None:
+def test_new_entries_preserve_original_values_and_context(door_seam: DoorSeam, tmp_path: Path) -> None:
     ledger = _ledger_path(tmp_path)
     transport = FakeTransport(
         {**_accepted_plan(), SECOND_URL: [FakeResponse(200, url=SECOND_URL), FakeResponse(200, _page(), SECOND_URL)]}
     )
+    door_seam.opener(transport)
     report, code = run_source_candidate_probe(
         [SOURCE_URL, SECOND_URL],
         proposing_contexts=[CONTEXT, "second context"],
         ledger_path=ledger,
-        opener=transport,
     )
     assert code == 0
     first = json.loads(ledger.read_text(encoding="utf-8"))
     first_by_identity = {entry["normalized_url"]: entry for entry in first["entries"]}
 
+    door_seam.opener(FakeTransport(_accepted_plan(THIRD_URL)))
     report, code = run_source_candidate_probe(
         [THIRD_URL],
         proposing_contexts=["third context"],
         ledger_path=ledger,
-        opener=FakeTransport(_accepted_plan(THIRD_URL)),
     )
     assert code == 0
     second = json.loads(ledger.read_text(encoding="utf-8"))
@@ -550,19 +556,18 @@ def test_new_entries_preserve_original_values_and_context(tmp_path: Path) -> Non
     assert second_by_identity[source_probe.normalized_url(SECOND_URL)]["proposing_context"] == "second context"
 
 
-def test_duplicate_uses_no_network_and_retains_original_context(tmp_path: Path) -> None:
+def test_duplicate_uses_no_network_and_retains_original_context(door_seam: DoorSeam, tmp_path: Path) -> None:
     ledger = _ledger_path(tmp_path)
     transport = FakeTransport(_accepted_plan())
-    report, code = run_source_candidate_probe(
-        [SOURCE_URL], proposing_contexts=[CONTEXT], ledger_path=ledger, opener=transport
-    )
+    door_seam.opener(transport)
+    report, code = run_source_candidate_probe([SOURCE_URL], proposing_contexts=[CONTEXT], ledger_path=ledger)
     assert code == 0
 
+    door_seam.opener(NoNetwork())
     report, code = run_source_candidate_probe(
         [SOURCE_URL],
         proposing_contexts=["different context"],
         ledger_path=ledger,
-        opener=NoNetwork(),
     )
     assert code == 0
     result = report["candidates"][0]
@@ -570,10 +575,11 @@ def test_duplicate_uses_no_network_and_retains_original_context(tmp_path: Path) 
     assert result["proposing_context"] == CONTEXT
 
 
-def test_api_default_feasibility_dir_writes_draft(tmp_path: Path) -> None:
+def test_api_default_feasibility_dir_writes_draft(door_seam: DoorSeam, tmp_path: Path) -> None:
     ledger = _ledger_path(tmp_path)
     transport = FakeTransport(_accepted_plan())
-    report, code = run_source_candidate_probe([SOURCE_URL], ledger_path=ledger, opener=transport)
+    door_seam.opener(transport)
+    report, code = run_source_candidate_probe([SOURCE_URL], ledger_path=ledger)
 
     assert code == 0
     assert report["candidates"][0]["draft_status"] == "created"
@@ -586,13 +592,14 @@ def test_api_default_feasibility_dir_writes_draft(tmp_path: Path) -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_version3_counts_are_derived_from_current_entries(tmp_path: Path) -> None:
+def test_version3_counts_are_derived_from_current_entries(door_seam: DoorSeam, tmp_path: Path) -> None:
     ledger = _ledger_path(tmp_path)
-    run_source_candidate_probe([DEFER_URL], ledger_path=ledger, opener=FakeTransport(_deferred_plan()))
-    run_source_candidate_probe(
-        [REJECT_URL], ledger_path=ledger, opener=FakeTransport({REJECT_URL: [FakeResponse(403, url=REJECT_URL)]})
-    )
-    run_source_candidate_probe([SOURCE_URL], ledger_path=ledger, opener=FakeTransport(_accepted_plan()))
+    door_seam.opener(FakeTransport(_deferred_plan()))
+    run_source_candidate_probe([DEFER_URL], ledger_path=ledger)
+    door_seam.opener(FakeTransport({REJECT_URL: [FakeResponse(403, url=REJECT_URL)]}))
+    run_source_candidate_probe([REJECT_URL], ledger_path=ledger)
+    door_seam.opener(FakeTransport(_accepted_plan()))
+    run_source_candidate_probe([SOURCE_URL], ledger_path=ledger)
 
     data = json.loads(ledger.read_text(encoding="utf-8"))
     assert data["version"] == 3
@@ -605,15 +612,14 @@ def test_version3_counts_are_derived_from_current_entries(tmp_path: Path) -> Non
     assert outcomes == ["accept", "defer", "reject"]
 
 
-def test_markdown_shows_counts_and_matches_json_entries(tmp_path: Path) -> None:
+def test_markdown_shows_counts_and_matches_json_entries(door_seam: DoorSeam, tmp_path: Path) -> None:
     ledger = _ledger_path(tmp_path)
-    run_source_candidate_probe([DEFER_URL], ledger_path=ledger, opener=FakeTransport(_deferred_plan()))
-    run_source_candidate_probe(
-        [REJECT_URL], ledger_path=ledger, opener=FakeTransport({REJECT_URL: [FakeResponse(403, url=REJECT_URL)]})
-    )
-    run_source_candidate_probe(
-        [SOURCE_URL], proposing_contexts=[CONTEXT], ledger_path=ledger, opener=FakeTransport(_accepted_plan())
-    )
+    door_seam.opener(FakeTransport(_deferred_plan()))
+    run_source_candidate_probe([DEFER_URL], ledger_path=ledger)
+    door_seam.opener(FakeTransport({REJECT_URL: [FakeResponse(403, url=REJECT_URL)]}))
+    run_source_candidate_probe([REJECT_URL], ledger_path=ledger)
+    door_seam.opener(FakeTransport(_accepted_plan()))
+    run_source_candidate_probe([SOURCE_URL], proposing_contexts=[CONTEXT], ledger_path=ledger)
 
     data = json.loads(ledger.read_text(encoding="utf-8"))
     markdown = ledger.with_suffix(".md").read_text(encoding="utf-8")
@@ -635,16 +641,18 @@ def test_markdown_shows_counts_and_matches_json_entries(tmp_path: Path) -> None:
         assert row["Proposing context"] == entry["proposing_context"]
 
 
-def test_markdown_rendering_is_byte_identical_for_unchanged_entries(tmp_path: Path) -> None:
+def test_markdown_rendering_is_byte_identical_for_unchanged_entries(door_seam: DoorSeam, tmp_path: Path) -> None:
     ledger = _ledger_path(tmp_path)
     transport = FakeTransport(
         {**_accepted_plan(), SECOND_URL: [FakeResponse(200, url=SECOND_URL), FakeResponse(200, _page(), SECOND_URL)]}
     )
-    run_source_candidate_probe([SOURCE_URL, SECOND_URL], ledger_path=ledger, opener=transport)
+    door_seam.opener(transport)
+    run_source_candidate_probe([SOURCE_URL, SECOND_URL], ledger_path=ledger)
     markdown_first = ledger.with_suffix(".md").read_text(encoding="utf-8")
     data_first = json.loads(ledger.read_text(encoding="utf-8"))
 
-    run_source_candidate_probe([THIRD_URL], ledger_path=ledger, opener=FakeTransport(_accepted_plan(THIRD_URL)))
+    door_seam.opener(FakeTransport(_accepted_plan(THIRD_URL)))
+    run_source_candidate_probe([THIRD_URL], ledger_path=ledger)
     markdown_second = ledger.with_suffix(".md").read_text(encoding="utf-8")
     data_second = json.loads(ledger.read_text(encoding="utf-8"))
 
@@ -657,7 +665,7 @@ def test_markdown_rendering_is_byte_identical_for_unchanged_entries(tmp_path: Pa
     ]
 
 
-def test_markdown_preserves_exact_values_with_escapes(tmp_path: Path) -> None:
+def test_markdown_preserves_exact_values_with_escapes(door_seam: DoorSeam, tmp_path: Path) -> None:
     ledger = _ledger_path(tmp_path)
     pipe_url = "https://example.test/odd|path"
     reason = "first line\nsecond | pipe line with \\ backslash"
@@ -668,7 +676,8 @@ def test_markdown_preserves_exact_values_with_escapes(tmp_path: Path) -> None:
     payload = _v2_ledger([entry])
     original = _write_ledger_file(ledger, payload)
 
-    report, code = run_source_candidate_probe([pipe_url], ledger_path=ledger, opener=NoNetwork())
+    door_seam.opener(NoNetwork())
+    report, code = run_source_candidate_probe([pipe_url], ledger_path=ledger)
 
     assert code == 3
     assert report["candidates"][0]["reason_code"] == "already_evaluated"
@@ -687,13 +696,12 @@ def test_markdown_preserves_exact_values_with_escapes(tmp_path: Path) -> None:
     assert row["Proposing context"] == json_entry["proposing_context"]
 
 
-def test_multiline_proposing_context_is_preserved_in_markdown(tmp_path: Path) -> None:
+def test_multiline_proposing_context_is_preserved_in_markdown(door_seam: DoorSeam, tmp_path: Path) -> None:
     ledger = _ledger_path(tmp_path)
     context = "proposed in\nweekly review\nwith | pipe and \\ backslash"
     transport = FakeTransport(_accepted_plan())
-    report, code = run_source_candidate_probe(
-        [SOURCE_URL], proposing_contexts=[context], ledger_path=ledger, opener=transport
-    )
+    door_seam.opener(transport)
+    report, code = run_source_candidate_probe([SOURCE_URL], proposing_contexts=[context], ledger_path=ledger)
 
     assert code == 0
     assert report["candidates"][0]["proposing_context"] == context
@@ -704,12 +712,11 @@ def test_multiline_proposing_context_is_preserved_in_markdown(tmp_path: Path) ->
 
 
 @pytest.mark.parametrize("context", ["before\rafter", "before\r\nafter"])
-def test_carriage_return_context_round_trips_losslessly(tmp_path: Path, context: str) -> None:
+def test_carriage_return_context_round_trips_losslessly(door_seam: DoorSeam, tmp_path: Path, context: str) -> None:
     ledger = _ledger_path(tmp_path)
     transport = FakeTransport(_accepted_plan())
-    report, code = run_source_candidate_probe(
-        [SOURCE_URL], proposing_contexts=[context], ledger_path=ledger, opener=transport
-    )
+    door_seam.opener(transport)
+    report, code = run_source_candidate_probe([SOURCE_URL], proposing_contexts=[context], ledger_path=ledger)
 
     assert code == 0
     assert report["candidates"][0]["proposing_context"] == context
@@ -723,19 +730,21 @@ def test_carriage_return_context_round_trips_losslessly(tmp_path: Path, context:
 
 
 @pytest.mark.parametrize("context", ["before\rafter", "before\r\nafter"])
-def test_carriage_return_context_duplicate_retry_keeps_sidecar_bytes(tmp_path: Path, context: str) -> None:
+def test_carriage_return_context_duplicate_retry_keeps_sidecar_bytes(
+    door_seam: DoorSeam, tmp_path: Path, context: str
+) -> None:
     ledger = _ledger_path(tmp_path)
     transport = FakeTransport(_accepted_plan())
-    report, code = run_source_candidate_probe(
-        [SOURCE_URL], proposing_contexts=[context], ledger_path=ledger, opener=transport
-    )
+    door_seam.opener(transport)
+    report, code = run_source_candidate_probe([SOURCE_URL], proposing_contexts=[context], ledger_path=ledger)
     assert code == 0
     json_before = ledger.read_bytes()
     markdown_path = ledger.with_suffix(".md")
     markdown_before = markdown_path.read_bytes()
     stat_before = markdown_path.stat()
 
-    report, code = run_source_candidate_probe([SOURCE_URL], ledger_path=ledger, opener=NoNetwork())
+    door_seam.opener(NoNetwork())
+    report, code = run_source_candidate_probe([SOURCE_URL], ledger_path=ledger)
 
     assert code == 0
     assert report["candidates"][0]["reason_code"] == "already_evaluated"
@@ -745,14 +754,15 @@ def test_carriage_return_context_duplicate_retry_keeps_sidecar_bytes(tmp_path: P
     assert (stat_after.st_mtime_ns, stat_after.st_size) == (stat_before.st_mtime_ns, stat_before.st_size)
 
 
-def test_carriage_return_reason_and_context_round_trip_from_seeded_ledger(tmp_path: Path) -> None:
+def test_carriage_return_reason_and_context_round_trip_from_seeded_ledger(door_seam: DoorSeam, tmp_path: Path) -> None:
     ledger = _ledger_path(tmp_path)
     entry = _entry(SECOND_URL)
     entry["reason"] = "first line\rsecond line"
     entry["proposing_context"] = "context\r\nwith both"
     original = _write_ledger_file(ledger, _v2_ledger([entry]))
 
-    report, code = run_source_candidate_probe([SECOND_URL], ledger_path=ledger, opener=NoNetwork())
+    door_seam.opener(NoNetwork())
+    report, code = run_source_candidate_probe([SECOND_URL], ledger_path=ledger)
 
     assert code == 3
     assert report["candidates"][0]["reason_code"] == "already_evaluated"
@@ -765,26 +775,28 @@ def test_carriage_return_reason_and_context_round_trip_from_seeded_ledger(tmp_pa
 
     markdown_before = markdown_path.read_bytes()
     stat_before = markdown_path.stat()
-    run_source_candidate_probe([SECOND_URL], ledger_path=ledger, opener=NoNetwork())
+    door_seam.opener(NoNetwork())
+    run_source_candidate_probe([SECOND_URL], ledger_path=ledger)
     assert markdown_path.read_bytes() == markdown_before
     assert markdown_path.stat().st_mtime_ns == stat_before.st_mtime_ns
     assert ledger.read_bytes() == original
 
 
-def test_malformed_ledger_encoding_is_a_controlled_error_before_network(tmp_path: Path) -> None:
+def test_malformed_ledger_encoding_is_a_controlled_error_before_network(door_seam: DoorSeam, tmp_path: Path) -> None:
     ledger = _ledger_path(tmp_path)
     original = b'{"version": 1, "entries": [], "broken": "\xff\xfe"}'
     ledger.parent.mkdir(parents=True, exist_ok=True)
     ledger.write_bytes(original)
 
     with pytest.raises(SourceCandidateLedgerError, match="cannot read ledger"):
-        run_source_candidate_probe([SOURCE_URL], ledger_path=ledger, opener=NoNetwork())
+        door_seam.opener(NoNetwork())
+        run_source_candidate_probe([SOURCE_URL], ledger_path=ledger)
 
     assert ledger.read_bytes() == original
     assert not ledger.with_suffix(".md").exists()
 
 
-def test_valid_version1_ledger_is_read_and_upgraded_on_write(tmp_path: Path) -> None:
+def test_valid_version1_ledger_is_read_and_upgraded_on_write(door_seam: DoorSeam, tmp_path: Path) -> None:
     ledger = _ledger_path(tmp_path)
     v1_entry = {
         "normalized_url": source_probe.normalized_url(SECOND_URL),
@@ -810,9 +822,8 @@ def test_valid_version1_ledger_is_read_and_upgraded_on_write(tmp_path: Path) -> 
     ledger.write_text(json.dumps({"version": 1, "entries": [v1_entry]}), encoding="utf-8")
 
     transport = FakeTransport(_accepted_plan())
-    report, code = run_source_candidate_probe(
-        [SOURCE_URL], proposing_contexts=[CONTEXT], ledger_path=ledger, opener=transport
-    )
+    door_seam.opener(transport)
+    report, code = run_source_candidate_probe([SOURCE_URL], proposing_contexts=[CONTEXT], ledger_path=ledger)
     assert code == 0
 
     data = json.loads(ledger.read_text(encoding="utf-8"))
@@ -827,12 +838,13 @@ def test_valid_version1_ledger_is_read_and_upgraded_on_write(tmp_path: Path) -> 
     assert entries_by_url[SOURCE_URL]["proposing_context"] == CONTEXT
 
 
-def test_version1_ledger_json_is_not_rewritten_by_duplicate_read(tmp_path: Path) -> None:
+def test_version1_ledger_json_is_not_rewritten_by_duplicate_read(door_seam: DoorSeam, tmp_path: Path) -> None:
     ledger = _ledger_path(tmp_path)
     v1_entry = _entry(SECOND_URL, proposing_context=None)
     original = _write_ledger_file(ledger, {"version": 1, "entries": [v1_entry]})
 
-    report, code = run_source_candidate_probe([SECOND_URL], ledger_path=ledger, opener=NoNetwork())
+    door_seam.opener(NoNetwork())
+    report, code = run_source_candidate_probe([SECOND_URL], ledger_path=ledger)
 
     assert code == 3
     assert report["candidates"][0]["reason_code"] == "already_evaluated"
@@ -876,23 +888,27 @@ def test_version1_ledger_json_is_not_rewritten_by_duplicate_read(tmp_path: Path)
         },
     ],
 )
-def test_malformed_and_future_schemas_rejected_before_network(tmp_path: Path, payload: Any) -> None:
+def test_malformed_and_future_schemas_rejected_before_network(
+    door_seam: DoorSeam, tmp_path: Path, payload: Any
+) -> None:
     ledger = _ledger_path(tmp_path)
     original = _write_ledger_file(ledger, payload)
 
     with pytest.raises(SourceCandidateLedgerError):
-        run_source_candidate_probe([SOURCE_URL], ledger_path=ledger, opener=NoNetwork())
+        door_seam.opener(NoNetwork())
+        run_source_candidate_probe([SOURCE_URL], ledger_path=ledger)
 
     assert ledger.read_bytes() == original
     assert not ledger.with_suffix(".md").exists()
 
 
-def test_valid_version2_ledger_is_read_without_json_rewrite(tmp_path: Path) -> None:
+def test_valid_version2_ledger_is_read_without_json_rewrite(door_seam: DoorSeam, tmp_path: Path) -> None:
     ledger = _ledger_path(tmp_path)
     payload = _v2_ledger([_entry(SECOND_URL)])
     original = _write_ledger_file(ledger, payload)
 
-    report, code = run_source_candidate_probe([SECOND_URL], ledger_path=ledger, opener=NoNetwork())
+    door_seam.opener(NoNetwork())
+    report, code = run_source_candidate_probe([SECOND_URL], ledger_path=ledger)
 
     assert code == 3
     assert report["candidates"][0]["reason_code"] == "already_evaluated"
@@ -904,18 +920,18 @@ def test_valid_version2_ledger_is_read_without_json_rewrite(tmp_path: Path) -> N
     assert CONTEXT in markdown
 
 
-def test_duplicate_run_repairs_tampered_markdown_without_network(tmp_path: Path) -> None:
+def test_duplicate_run_repairs_tampered_markdown_without_network(door_seam: DoorSeam, tmp_path: Path) -> None:
     ledger = _ledger_path(tmp_path)
     transport = FakeTransport(_accepted_plan())
-    report, code = run_source_candidate_probe(
-        [SOURCE_URL], proposing_contexts=[CONTEXT], ledger_path=ledger, opener=transport
-    )
+    door_seam.opener(transport)
+    report, code = run_source_candidate_probe([SOURCE_URL], proposing_contexts=[CONTEXT], ledger_path=ledger)
     assert code == 0
     json_before = ledger.read_bytes()
     markdown_path = ledger.with_suffix(".md")
     markdown_path.write_text("STALE MARKDOWN\n", encoding="utf-8")
 
-    report, code = run_source_candidate_probe([SOURCE_URL], ledger_path=ledger, opener=NoNetwork())
+    door_seam.opener(NoNetwork())
+    report, code = run_source_candidate_probe([SOURCE_URL], ledger_path=ledger)
 
     assert code == 0
     assert report["candidates"][0]["reason_code"] == "already_evaluated"
@@ -931,14 +947,15 @@ def test_duplicate_run_repairs_tampered_markdown_without_network(tmp_path: Path)
     assert rows[0]["Proposing context"] == data["entries"][0]["proposing_context"]
 
 
-def test_duplicate_run_repairs_sidecar_with_wrong_counts(tmp_path: Path) -> None:
+def test_duplicate_run_repairs_sidecar_with_wrong_counts(door_seam: DoorSeam, tmp_path: Path) -> None:
     ledger = _ledger_path(tmp_path)
     payload = _v2_ledger([_entry(SECOND_URL, outcome="accept")])
     _write_ledger_file(ledger, payload)
     markdown_path = ledger.with_suffix(".md")
     markdown_path.write_text("# Source Candidate Ledger\n\nTotal entry count: 99\n", encoding="utf-8")
 
-    run_source_candidate_probe([SECOND_URL], ledger_path=ledger, opener=NoNetwork())
+    door_seam.opener(NoNetwork())
+    run_source_candidate_probe([SECOND_URL], ledger_path=ledger)
 
     markdown = markdown_path.read_text(encoding="utf-8")
     assert "Total entry count: 1" in markdown
@@ -946,10 +963,13 @@ def test_duplicate_run_repairs_sidecar_with_wrong_counts(tmp_path: Path) -> None
     assert json.loads(ledger.read_text(encoding="utf-8")) == payload
 
 
-def test_failed_sidecar_repair_keeps_previous_sidecar_and_json(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_failed_sidecar_repair_keeps_previous_sidecar_and_json(
+    door_seam: DoorSeam, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     ledger = _ledger_path(tmp_path)
     transport = FakeTransport(_accepted_plan())
-    run_source_candidate_probe([SOURCE_URL], ledger_path=ledger, opener=transport)
+    door_seam.opener(transport)
+    run_source_candidate_probe([SOURCE_URL], ledger_path=ledger)
     json_before = ledger.read_bytes()
     markdown_path = ledger.with_suffix(".md")
     markdown_path.write_text("STALE MARKDOWN\n", encoding="utf-8")
@@ -964,43 +984,51 @@ def test_failed_sidecar_repair_keeps_previous_sidecar_and_json(tmp_path: Path, m
 
     monkeypatch.setattr(source_probe, "_staged_replace", failing_replace)
     with pytest.raises(SourceCandidateLedgerError, match="sidecar"):
-        run_source_candidate_probe([SOURCE_URL], ledger_path=ledger, opener=NoNetwork())
+        door_seam.opener(NoNetwork())
+        run_source_candidate_probe([SOURCE_URL], ledger_path=ledger)
 
     assert markdown_path.read_text(encoding="utf-8") == "STALE MARKDOWN\n"
     assert ledger.read_bytes() == json_before
     assert list(ledger.parent.glob("*.stage")) == []
 
 
-def test_version2_entry_without_context_is_rejected_before_network(tmp_path: Path) -> None:
+def test_version2_entry_without_context_is_rejected_before_network(door_seam: DoorSeam, tmp_path: Path) -> None:
     ledger = _ledger_path(tmp_path)
     original = _write_ledger_file(ledger, _v2_ledger([_entry(SECOND_URL, proposing_context=None)]))
 
     with pytest.raises(SourceCandidateLedgerError, match="proposing_context"):
-        run_source_candidate_probe([SOURCE_URL], ledger_path=ledger, opener=NoNetwork())
+        door_seam.opener(NoNetwork())
+        run_source_candidate_probe([SOURCE_URL], ledger_path=ledger)
 
     assert ledger.read_bytes() == original
 
 
 @pytest.mark.parametrize("bad_context", [123, True, None, [], {"nested": 1}])
-def test_version2_entry_with_non_string_context_is_rejected_before_network(tmp_path: Path, bad_context: Any) -> None:
+def test_version2_entry_with_non_string_context_is_rejected_before_network(
+    door_seam: DoorSeam, tmp_path: Path, bad_context: Any
+) -> None:
     ledger = _ledger_path(tmp_path)
     entry = _entry(SECOND_URL)
     entry["proposing_context"] = bad_context
     original = _write_ledger_file(ledger, _v2_ledger([entry]))
 
     with pytest.raises(SourceCandidateLedgerError, match="proposing_context"):
-        run_source_candidate_probe([SOURCE_URL], ledger_path=ledger, opener=NoNetwork())
+        door_seam.opener(NoNetwork())
+        run_source_candidate_probe([SOURCE_URL], ledger_path=ledger)
 
     assert ledger.read_bytes() == original
     assert not ledger.with_suffix(".md").exists()
 
 
-def test_version1_entry_with_context_is_rejected_as_ambiguous_before_network(tmp_path: Path) -> None:
+def test_version1_entry_with_context_is_rejected_as_ambiguous_before_network(
+    door_seam: DoorSeam, tmp_path: Path
+) -> None:
     ledger = _ledger_path(tmp_path)
     original = _write_ledger_file(ledger, {"version": 1, "entries": [_entry(SECOND_URL)]})
 
     with pytest.raises(SourceCandidateLedgerError, match="unknown fields"):
-        run_source_candidate_probe([SOURCE_URL], ledger_path=ledger, opener=NoNetwork())
+        door_seam.opener(NoNetwork())
+        run_source_candidate_probe([SOURCE_URL], ledger_path=ledger)
 
     assert ledger.read_bytes() == original
 
@@ -1011,11 +1039,12 @@ def test_version1_entry_with_context_is_rejected_as_ambiguous_before_network(tmp
 
 
 def test_injected_pair_publication_failure_rolls_back_both_files(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    door_seam: DoorSeam, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     ledger = _ledger_path(tmp_path)
     transport = FakeTransport(_accepted_plan())
-    report, code = run_source_candidate_probe([SOURCE_URL], ledger_path=ledger, opener=transport)
+    door_seam.opener(transport)
+    report, code = run_source_candidate_probe([SOURCE_URL], ledger_path=ledger)
     assert code == 0
     json_before = ledger.read_bytes()
     markdown_before = ledger.with_suffix(".md").read_bytes()
@@ -1030,12 +1059,12 @@ def test_injected_pair_publication_failure_rolls_back_both_files(
 
     monkeypatch.setattr(source_probe, "_staged_replace", failing_replace)
     with pytest.raises(SourceCandidateLedgerError, match="publish"):
+        door_seam.opener(
+            FakeTransport({SECOND_URL: [FakeResponse(200, url=SECOND_URL), FakeResponse(200, _page(), SECOND_URL)]})
+        )
         run_source_candidate_probe(
             [SECOND_URL],
             ledger_path=ledger,
-            opener=FakeTransport(
-                {SECOND_URL: [FakeResponse(200, url=SECOND_URL), FakeResponse(200, _page(), SECOND_URL)]}
-            ),
         )
 
     assert ledger.read_bytes() == json_before
@@ -1044,10 +1073,13 @@ def test_injected_pair_publication_failure_rolls_back_both_files(
     assert list(ledger.parent.glob("*.backup")) == []
 
 
-def test_replace_then_raise_failure_rolls_back_both_files(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_replace_then_raise_failure_rolls_back_both_files(
+    door_seam: DoorSeam, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     ledger = _ledger_path(tmp_path)
     transport = FakeTransport(_accepted_plan())
-    report, code = run_source_candidate_probe([SOURCE_URL], ledger_path=ledger, opener=transport)
+    door_seam.opener(transport)
+    report, code = run_source_candidate_probe([SOURCE_URL], ledger_path=ledger)
     assert code == 0
     json_before = ledger.read_bytes()
     markdown_before = ledger.with_suffix(".md").read_bytes()
@@ -1063,12 +1095,12 @@ def test_replace_then_raise_failure_rolls_back_both_files(tmp_path: Path, monkey
 
     monkeypatch.setattr(source_probe, "_staged_replace", replace_then_raise)
     with pytest.raises(SourceCandidateLedgerError, match="publish"):
+        door_seam.opener(
+            FakeTransport({SECOND_URL: [FakeResponse(200, url=SECOND_URL), FakeResponse(200, _page(), SECOND_URL)]})
+        )
         run_source_candidate_probe(
             [SECOND_URL],
             ledger_path=ledger,
-            opener=FakeTransport(
-                {SECOND_URL: [FakeResponse(200, url=SECOND_URL), FakeResponse(200, _page(), SECOND_URL)]}
-            ),
         )
 
     assert ledger.read_bytes() == json_before
@@ -1078,7 +1110,7 @@ def test_replace_then_raise_failure_rolls_back_both_files(tmp_path: Path, monkey
 
 
 def test_publication_failure_surfaces_as_contract_error_json(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any
+    door_seam: DoorSeam, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any
 ) -> None:
     ledger = _ledger_path(tmp_path)
     ledger.parent.mkdir(parents=True, exist_ok=True)
@@ -1090,7 +1122,7 @@ def test_publication_failure_surfaces_as_contract_error_json(
             raise OSError("injected markdown publish failure")
         return real_replace(source, destination)
 
-    monkeypatch.setattr("autoscout.source_probe.urlopen", FakeTransport(_accepted_plan()))
+    door_seam.opener(FakeTransport(_accepted_plan()))
     monkeypatch.setattr(source_probe, "_staged_replace", failing_replace)
     code = main(
         [
@@ -1116,9 +1148,10 @@ def test_publication_failure_surfaces_as_contract_error_json(
 # ---------------------------------------------------------------------------
 
 
-def test_accepted_candidate_gets_feasibility_draft_with_grounded_fields(tmp_path: Path) -> None:
+def test_accepted_candidate_gets_feasibility_draft_with_grounded_fields(door_seam: DoorSeam, tmp_path: Path) -> None:
     drafts = _draft_dir(tmp_path)
     transport = FakeTransport(_accepted_plan())
+    door_seam.opener(transport)
     report, code = run_source_candidate_probe(
         [SOURCE_URL],
         names=["Example list"],
@@ -1126,7 +1159,6 @@ def test_accepted_candidate_gets_feasibility_draft_with_grounded_fields(tmp_path
         proposing_contexts=[CONTEXT],
         ledger_path=_ledger_path(tmp_path),
         feasibility_dir=drafts,
-        opener=transport,
     )
 
     assert code == 0
@@ -1157,12 +1189,11 @@ def test_accepted_candidate_gets_feasibility_draft_with_grounded_fields(tmp_path
     assert "No editorial rationale is invented" in draft
 
 
-def test_draft_contains_no_raw_html_or_copied_prose(tmp_path: Path) -> None:
+def test_draft_contains_no_raw_html_or_copied_prose(door_seam: DoorSeam, tmp_path: Path) -> None:
     drafts = _draft_dir(tmp_path)
     transport = FakeTransport(_accepted_plan())
-    report, code = run_source_candidate_probe(
-        [SOURCE_URL], ledger_path=_ledger_path(tmp_path), feasibility_dir=drafts, opener=transport
-    )
+    door_seam.opener(transport)
+    report, code = run_source_candidate_probe([SOURCE_URL], ledger_path=_ledger_path(tmp_path), feasibility_dir=drafts)
 
     assert code == 0
     draft = next(drafts.glob("*.md")).read_text(encoding="utf-8")
@@ -1171,14 +1202,14 @@ def test_draft_contains_no_raw_html_or_copied_prose(tmp_path: Path) -> None:
     assert "<script" not in draft
 
 
-def test_defer_and_reject_never_create_draft_or_capture(tmp_path: Path) -> None:
+def test_defer_and_reject_never_create_draft_or_capture(door_seam: DoorSeam, tmp_path: Path) -> None:
     drafts = _draft_dir(tmp_path)
     transport = FakeTransport({**_deferred_plan(), REJECT_URL: [FakeResponse(403, url=REJECT_URL)]})
+    door_seam.opener(transport)
     report, code = run_source_candidate_probe(
         [DEFER_URL, REJECT_URL],
         ledger_path=_ledger_path(tmp_path),
         feasibility_dir=drafts,
-        opener=transport,
     )
 
     assert code == 1
@@ -1189,38 +1220,34 @@ def test_defer_and_reject_never_create_draft_or_capture(tmp_path: Path) -> None:
     assert not (tmp_path / "captures").exists()
 
 
-def test_existing_draft_is_preserved_byte_for_byte(tmp_path: Path) -> None:
+def test_existing_draft_is_preserved_byte_for_byte(door_seam: DoorSeam, tmp_path: Path) -> None:
     ledger = _ledger_path(tmp_path)
     drafts = _draft_dir(tmp_path)
     transport = FakeTransport(_accepted_plan())
-    report, code = run_source_candidate_probe(
-        [SOURCE_URL], ledger_path=ledger, feasibility_dir=drafts, opener=transport
-    )
+    door_seam.opener(transport)
+    report, code = run_source_candidate_probe([SOURCE_URL], ledger_path=ledger, feasibility_dir=drafts)
     assert report["candidates"][0]["draft_status"] == "created"
     draft_file = next(drafts.glob("*.md"))
     before = draft_file.read_bytes()
 
-    report, code = run_source_candidate_probe(
-        [SOURCE_URL], ledger_path=ledger, feasibility_dir=drafts, opener=NoNetwork()
-    )
+    door_seam.opener(NoNetwork())
+    report, code = run_source_candidate_probe([SOURCE_URL], ledger_path=ledger, feasibility_dir=drafts)
     assert code == 0
     assert report["candidates"][0]["draft_status"] == "already_present"
     assert draft_file.read_bytes() == before
     assert list(drafts.glob("*.md")) == [draft_file]
 
 
-def test_missing_accepted_draft_is_regenerated_without_network(tmp_path: Path) -> None:
+def test_missing_accepted_draft_is_regenerated_without_network(door_seam: DoorSeam, tmp_path: Path) -> None:
     ledger = _ledger_path(tmp_path)
     transport = FakeTransport(_accepted_plan())
-    report, code = run_source_candidate_probe(
-        [SOURCE_URL], proposing_contexts=[CONTEXT], ledger_path=ledger, opener=transport
-    )
+    door_seam.opener(transport)
+    report, code = run_source_candidate_probe([SOURCE_URL], proposing_contexts=[CONTEXT], ledger_path=ledger)
     assert code == 0
     assert not _draft_dir(tmp_path).exists()
 
-    report, code = run_source_candidate_probe(
-        [SOURCE_URL], ledger_path=ledger, feasibility_dir=_draft_dir(tmp_path), opener=NoNetwork()
-    )
+    door_seam.opener(NoNetwork())
+    report, code = run_source_candidate_probe([SOURCE_URL], ledger_path=ledger, feasibility_dir=_draft_dir(tmp_path))
     assert code == 0
     result = report["candidates"][0]
     assert result["reason_code"] == "already_evaluated"
@@ -1230,7 +1257,9 @@ def test_missing_accepted_draft_is_regenerated_without_network(tmp_path: Path) -
     assert "Verdict: accept" in draft
 
 
-def test_protected_and_symlinked_feasibility_destinations_rejected_before_network(tmp_path: Path) -> None:
+def test_protected_and_symlinked_feasibility_destinations_rejected_before_network(
+    door_seam: DoorSeam, tmp_path: Path
+) -> None:
     ledger = _ledger_path(tmp_path)
     protected = tmp_path / "runs" / "current-weekly-pilot-russian"
     protected.mkdir(parents=True)
@@ -1239,17 +1268,19 @@ def test_protected_and_symlinked_feasibility_destinations_rejected_before_networ
     before = protected_file.read_bytes()
 
     with pytest.raises(SourceCandidateLedgerError):
-        run_source_candidate_probe([SOURCE_URL], ledger_path=ledger, feasibility_dir=protected, opener=NoNetwork())
+        door_seam.opener(NoNetwork())
+        run_source_candidate_probe([SOURCE_URL], ledger_path=ledger, feasibility_dir=protected)
     assert protected_file.read_bytes() == before
 
     alias = tmp_path / "alias"
     alias.symlink_to(protected, target_is_directory=True)
     with pytest.raises(SourceCandidateLedgerError):
-        run_source_candidate_probe([SOURCE_URL], ledger_path=ledger, feasibility_dir=alias, opener=NoNetwork())
+        door_seam.opener(NoNetwork())
+        run_source_candidate_probe([SOURCE_URL], ledger_path=ledger, feasibility_dir=alias)
     assert protected_file.read_bytes() == before
 
 
-def test_symlinked_draft_target_is_rejected_before_network(tmp_path: Path) -> None:
+def test_symlinked_draft_target_is_rejected_before_network(door_seam: DoorSeam, tmp_path: Path) -> None:
     ledger = _ledger_path(tmp_path)
     drafts = _draft_dir(tmp_path)
     drafts.mkdir(parents=True)
@@ -1259,11 +1290,12 @@ def test_symlinked_draft_target_is_rejected_before_network(tmp_path: Path) -> No
     draft_path.symlink_to(target)
 
     with pytest.raises(SourceCandidateLedgerError, match="symlink"):
-        run_source_candidate_probe([SOURCE_URL], ledger_path=ledger, feasibility_dir=drafts, opener=NoNetwork())
+        door_seam.opener(NoNetwork())
+        run_source_candidate_probe([SOURCE_URL], ledger_path=ledger, feasibility_dir=drafts)
     assert target.read_bytes() == b"protected state\n"
 
 
-def test_hardlinked_draft_target_is_rejected_before_network(tmp_path: Path) -> None:
+def test_hardlinked_draft_target_is_rejected_before_network(door_seam: DoorSeam, tmp_path: Path) -> None:
     ledger = _ledger_path(tmp_path)
     drafts = _draft_dir(tmp_path)
     drafts.mkdir(parents=True)
@@ -1273,11 +1305,12 @@ def test_hardlinked_draft_target_is_rejected_before_network(tmp_path: Path) -> N
     draft_path.hardlink_to(original)
 
     with pytest.raises(SourceCandidateLedgerError, match="hard link"):
-        run_source_candidate_probe([SOURCE_URL], ledger_path=ledger, feasibility_dir=drafts, opener=NoNetwork())
+        door_seam.opener(NoNetwork())
+        run_source_candidate_probe([SOURCE_URL], ledger_path=ledger, feasibility_dir=drafts)
     assert original.read_text(encoding="utf-8") == "draft body\n"
 
 
-def test_stale_stage_symlink_is_never_followed(tmp_path: Path) -> None:
+def test_stale_stage_symlink_is_never_followed(door_seam: DoorSeam, tmp_path: Path) -> None:
     ledger = _ledger_path(tmp_path)
     ledger.parent.mkdir(parents=True, exist_ok=True)
     target = tmp_path / "victim.txt"
@@ -1286,9 +1319,8 @@ def test_stale_stage_symlink_is_never_followed(tmp_path: Path) -> None:
     (ledger.parent / f".{ledger.name}.backup").symlink_to(target)
 
     transport = FakeTransport(_accepted_plan())
-    report, code = run_source_candidate_probe(
-        [SOURCE_URL], ledger_path=ledger, feasibility_dir=_draft_dir(tmp_path), opener=transport
-    )
+    door_seam.opener(transport)
+    report, code = run_source_candidate_probe([SOURCE_URL], ledger_path=ledger, feasibility_dir=_draft_dir(tmp_path))
 
     assert code == 0
     assert target.read_text(encoding="utf-8") == "victim\n"
@@ -1297,7 +1329,9 @@ def test_stale_stage_symlink_is_never_followed(tmp_path: Path) -> None:
     assert data["total_entry_count"] == 1
 
 
-def test_draft_write_failure_leaves_no_partial_draft(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_draft_write_failure_leaves_no_partial_draft(
+    door_seam: DoorSeam, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     ledger = _ledger_path(tmp_path)
     drafts = _draft_dir(tmp_path)
     real_write_text = Path.write_text
@@ -1309,15 +1343,14 @@ def test_draft_write_failure_leaves_no_partial_draft(tmp_path: Path, monkeypatch
 
     monkeypatch.setattr(Path, "write_text", failing_write_text)
     with pytest.raises(OSError, match="injected draft write failure"):
-        run_source_candidate_probe(
-            [SOURCE_URL], ledger_path=ledger, feasibility_dir=drafts, opener=FakeTransport(_accepted_plan())
-        )
+        door_seam.opener(FakeTransport(_accepted_plan()))
+        run_source_candidate_probe([SOURCE_URL], ledger_path=ledger, feasibility_dir=drafts)
 
     assert not list(drafts.glob("*.md"))
     assert not list(drafts.glob("*.tmp"))
 
 
-def test_probe_with_drafts_does_not_touch_weekly_state(tmp_path: Path) -> None:
+def test_probe_with_drafts_does_not_touch_weekly_state(door_seam: DoorSeam, tmp_path: Path) -> None:
     state = tmp_path / "weekly-state"
     state.mkdir()
     state_files = {
@@ -1330,11 +1363,11 @@ def test_probe_with_drafts_does_not_touch_weekly_state(tmp_path: Path) -> None:
     before = {path: path.read_bytes() for path in state_files}
 
     transport = FakeTransport(_accepted_plan())
+    door_seam.opener(transport)
     report, code = run_source_candidate_probe(
         [SOURCE_URL],
         ledger_path=_ledger_path(tmp_path),
         feasibility_dir=_draft_dir(tmp_path),
-        opener=transport,
     )
     assert code == 0
     assert report["candidates"][0]["draft_status"] == "created"
@@ -1348,11 +1381,11 @@ def test_probe_with_drafts_does_not_touch_weekly_state(tmp_path: Path) -> None:
 
 
 def test_cli_accepts_proposing_context_and_feasibility_dir(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any
+    door_seam: DoorSeam, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any
 ) -> None:
     ledger = _ledger_path(tmp_path)
     drafts = _draft_dir(tmp_path)
-    monkeypatch.setattr("autoscout.source_probe.urlopen", FakeTransport(_accepted_plan()))
+    door_seam.opener(FakeTransport(_accepted_plan()))
     code = main(
         [
             "probe-source-candidate",
@@ -1377,11 +1410,11 @@ def test_cli_accepts_proposing_context_and_feasibility_dir(
 
 
 def test_cli_default_feasibility_dir_is_safe_and_documented(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any
+    door_seam: DoorSeam, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any
 ) -> None:
     ledger = _ledger_path(tmp_path)
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr("autoscout.source_probe.urlopen", FakeTransport(_accepted_plan()))
+    door_seam.opener(FakeTransport(_accepted_plan()))
     code = main(
         [
             "probe-source-candidate",
@@ -1401,7 +1434,7 @@ def test_cli_default_feasibility_dir_is_safe_and_documented(
 
 
 def test_cli_rejects_blank_proposing_context_with_contract_error(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any
+    door_seam: DoorSeam, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any
 ) -> None:
     ledger = _ledger_path(tmp_path)
     network_calls: list[Any] = []
@@ -1411,7 +1444,7 @@ def test_cli_rejects_blank_proposing_context_with_contract_error(
             network_calls.append((args, kwargs))
             raise AssertionError("blank proposing context reached the network")
 
-    monkeypatch.setattr("autoscout.source_probe.urlopen", NoNetwork())
+    door_seam.opener(NoNetwork())
     code = main(
         [
             "probe-source-candidate",
@@ -1434,7 +1467,7 @@ def test_cli_rejects_blank_proposing_context_with_contract_error(
 
 
 def test_cli_rejects_too_many_contexts_without_network(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any
+    door_seam: DoorSeam, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any
 ) -> None:
     ledger = _ledger_path(tmp_path)
     network_calls: list[Any] = []
@@ -1444,7 +1477,7 @@ def test_cli_rejects_too_many_contexts_without_network(
             network_calls.append((args, kwargs))
             raise AssertionError("too many contexts reached the network")
 
-    monkeypatch.setattr("autoscout.source_probe.urlopen", NoNetwork())
+    door_seam.opener(NoNetwork())
     code = main(
         [
             "probe-source-candidate",

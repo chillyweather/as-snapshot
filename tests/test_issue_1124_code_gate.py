@@ -6,6 +6,8 @@ import json
 import subprocess
 import time
 import types
+from collections.abc import Callable
+from collections.abc import Hashable
 from pathlib import Path
 from typing import Any
 
@@ -30,6 +32,8 @@ from autoscout.weekly_workflow import CODE_GATE_STAGE
 from autoscout.weekly_workflow import WeeklyWorkflowResult
 from autoscout.weekly_workflow import WorkflowOutcome
 from autoscout.weekly_workflow import run_weekly_workflow
+from tests.built_once import copy_of_built
+from tests.built_once import without_background_git_maintenance
 from tests.test_issue_1057_nightly_run import BOOK_TITLE
 from tests.test_issue_1057_nightly_run import RUN_DATE
 from tests.test_issue_1057_nightly_run import _fixture_run
@@ -58,11 +62,33 @@ def _commit(repo: Path, rel: str, text: str, message: str) -> None:
 
 
 def _checkout(tmp_path: Path) -> tuple[Path, Path]:
-    """A checkout on main tracking a bare remote, with code and a run log under runs/."""
+    """A checkout on main tracking a bare remote, with code and a run log under runs/.
+
+    Built once per process and copied (#1341).
+    """
+    return _copied_checkout(__name__ + "._checkout", _build_checkout, tmp_path)
+
+
+def _copied_checkout(key: Hashable, build: Callable[[Path], object], tmp_path: Path) -> tuple[Path, Path]:
+    """Copy the ``repo`` and ``remote.git`` *build* made once into *tmp_path*; return them.
+
+    The copy points its origin at its own remote, the one path the build
+    holds, and refreshes the index's file stat data, which the copy changed.
+    """
+    copy_of_built(key, build, tmp_path)
+    repo, remote = tmp_path / "repo", tmp_path / "remote.git"
+    _git(repo, "remote", "set-url", "origin", str(remote))
+    _git(repo, "update-index", "-q", "--refresh")
+    return repo, remote
+
+
+def _build_checkout(tmp_path: Path) -> None:
     repo, remote = tmp_path / "repo", tmp_path / "remote.git"
     repo.mkdir()
     _git(tmp_path, "init", "--bare", "-b", "main", str(remote))
     _git(repo, "init", "-b", "main")
+    without_background_git_maintenance(remote)
+    without_background_git_maintenance(repo)
     _git(repo, "config", "user.email", "test@test.test")
     _git(repo, "config", "user.name", "Test")
     (repo / ".gitignore").write_text(f"/{LOG_RESIDUE_DIR.as_posix()}/\n/{GATE_DIR.as_posix()}/\n", encoding="utf-8")
@@ -75,7 +101,6 @@ def _checkout(tmp_path: Path) -> tuple[Path, Path]:
     _git(repo, "commit", "-m", "initial")
     _git(repo, "remote", "add", "origin", str(remote))
     _git(repo, "push", "--set-upstream", "origin", "main")
-    return repo, remote
 
 
 def _push_from_elsewhere(tmp_path: Path, remote: Path, rel: str, text: str) -> None:
@@ -509,7 +534,7 @@ def test_a_run_without_the_git_repository_adapter_gets_no_gate():
     assert adapters.code_gate is None
 
 
-# ── The Kirkus pass at 01:30 ───────────────────────────────────────────────
+# ── The Kirkus pass at 00:05 ───────────────────────────────────────────────
 
 
 def test_a_scheduled_kirkus_pass_on_unchecked_code_makes_no_request(tmp_path, monkeypatch, capsys):

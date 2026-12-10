@@ -22,6 +22,7 @@ from autoscout.ranking_request import RankingRequest
 from autoscout.ranking_request import ranking_request_from_source
 from autoscout.ranking_request import validate_ranking_request_declaration
 from autoscout.source_probe import run_source_candidate_probe
+from tests.door_fakes import DoorSeam
 
 SOURCE_URL = "https://example.test/wp-admin/admin-ajax.php"
 
@@ -209,13 +210,13 @@ def test_describe_never_leaks_declared_field_values() -> None:
 # -- Probe behaviour --------------------------------------------------------
 
 
-def test_a_declared_post_route_is_probed_with_one_post_and_no_head(tmp_path: Path) -> None:
+def test_a_declared_post_route_is_probed_with_one_post_and_no_head(door_seam: DoorSeam, tmp_path: Path) -> None:
     transport = _RecordingTransport([_FakeResponse(200, _page())])
+    door_seam.opener(transport)
     report, code = run_source_candidate_probe(
         [SOURCE_URL],
         contract_metadata=[POST_DECLARATION],
         ledger_path=tmp_path / "ledger.json",
-        opener=transport,
     )
 
     result = report["candidates"][0]
@@ -230,12 +231,12 @@ def test_a_declared_post_route_is_probed_with_one_post_and_no_head(tmp_path: Pat
     assert dict(parse_qsl(transport.calls[0][2].decode()))["action"] == "load_book_archive_list"
 
 
-def test_the_post_method_is_recorded_in_the_probe_http_evidence(tmp_path: Path) -> None:
+def test_the_post_method_is_recorded_in_the_probe_http_evidence(door_seam: DoorSeam, tmp_path: Path) -> None:
+    door_seam.opener(_RecordingTransport([_FakeResponse(200, _page())]))
     report, _code = run_source_candidate_probe(
         [SOURCE_URL],
         contract_metadata=[POST_DECLARATION],
         ledger_path=tmp_path / "ledger.json",
-        opener=_RecordingTransport([_FakeResponse(200, _page())]),
     )
 
     assert report["candidates"][0]["http_evidence"]["get"]["method"] == "POST"
@@ -243,23 +244,25 @@ def test_the_post_method_is_recorded_in_the_probe_http_evidence(tmp_path: Path) 
     assert report["candidates"][0]["head_status"] is None
 
 
-def test_a_get_route_records_no_method_so_existing_evidence_is_unchanged(tmp_path: Path) -> None:
+def test_a_get_route_records_no_method_so_existing_evidence_is_unchanged(door_seam: DoorSeam, tmp_path: Path) -> None:
+    door_seam.opener(_RecordingTransport([_FakeResponse(200), _FakeResponse(200, _page())]))
     report, _code = run_source_candidate_probe(
         [SOURCE_URL],
         ledger_path=tmp_path / "ledger.json",
-        opener=_RecordingTransport([_FakeResponse(200), _FakeResponse(200, _page())]),
     )
 
     assert "method" not in report["candidates"][0]["http_evidence"]["get"]
 
 
-def test_a_declared_post_route_is_still_held_to_the_bounded_evidence_contract(tmp_path: Path) -> None:
+def test_a_declared_post_route_is_still_held_to_the_bounded_evidence_contract(
+    door_seam: DoorSeam, tmp_path: Path
+) -> None:
     rowless = b"<html><body><h1>Current list</h1><p>Published 19.08.2026</p></body></html>"
+    door_seam.opener(_RecordingTransport([_FakeResponse(200, rowless)]))
     report, code = run_source_candidate_probe(
         [SOURCE_URL],
         contract_metadata=[POST_DECLARATION],
         ledger_path=tmp_path / "ledger.json",
-        opener=_RecordingTransport([_FakeResponse(200, rowless)]),
     )
 
     result = report["candidates"][0]
@@ -268,25 +271,25 @@ def test_a_declared_post_route_is_still_held_to_the_bounded_evidence_contract(tm
     assert result["bounded_entry_count"] == 0
 
 
-def test_a_blocked_post_route_is_rejected_on_its_own_status(tmp_path: Path) -> None:
+def test_a_blocked_post_route_is_rejected_on_its_own_status(door_seam: DoorSeam, tmp_path: Path) -> None:
+    door_seam.opener(_RecordingTransport([_FakeResponse(403)]))
     report, code = run_source_candidate_probe(
         [SOURCE_URL],
         contract_metadata=[POST_DECLARATION],
         ledger_path=tmp_path / "ledger.json",
-        opener=_RecordingTransport([_FakeResponse(403)]),
     )
 
     assert code == 1
     assert report["candidates"][0]["outcome"] == "reject"
 
 
-def test_a_post_route_that_redirects_to_another_target_is_rejected(tmp_path: Path) -> None:
+def test_a_post_route_that_redirects_to_another_target_is_rejected(door_seam: DoorSeam, tmp_path: Path) -> None:
     elsewhere = _FakeResponse(200, _page(), url="https://elsewhere.test/other")
+    door_seam.opener(_RecordingTransport([elsewhere]))
     report, code = run_source_candidate_probe(
         [SOURCE_URL],
         contract_metadata=[POST_DECLARATION],
         ledger_path=tmp_path / "ledger.json",
-        opener=_RecordingTransport([elsewhere]),
     )
 
     result = report["candidates"][0]

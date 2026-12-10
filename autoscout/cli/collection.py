@@ -1,4 +1,4 @@
-"""Source collection and enrichment passes: check-sources, collect-kirkus, collect-pm-deals, collect-pw-issue, complete-isbns, complete-originals, complete-russian-editions, complete-work-age, portal-first-load, refresh-russian-editions."""
+"""Source collection and enrichment passes: check-sources, check-housedb, collect-housedb-requests, complete-ourhouse-catalogue, collect-kirkus, collect-amazon-lists, collect-pm-deals, collect-pw-issue, complete-isbns, complete-originals, complete-russian-editions, complete-work-age, portal-first-load, refresh-russian-editions."""
 
 from __future__ import annotations
 
@@ -46,6 +46,124 @@ def _handle_check_sources(args: argparse.Namespace) -> int:
     return check_sources(args.config, args.output_dir, live=not args.replay)
 
 
+def _register_check_housedb(subparsers: SubParsers) -> None:
+    check_housedb_parser = subparsers.add_parser(
+        "check-housedb",
+        help="Check read-only access to Ourhouse's Housedb database: configured, reachable, token accepted.",
+    )
+    check_housedb_parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Print the result as one JSON object.",
+    )
+    check_housedb_parser.add_argument(
+        "--deadline",
+        type=_positive_seconds,
+        default=None,
+        metavar="SECONDS",
+        help="Total time the check may take before it reports a timeout (default 30).",
+    )
+
+
+def _positive_seconds(value: str) -> float:
+    try:
+        seconds = float(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError("must be a number of seconds") from None
+    if not 0 < seconds <= 3600:
+        raise argparse.ArgumentTypeError("must be more than 0 and at most 3600 seconds")
+    return seconds
+
+
+def _handle_check_housedb(args: argparse.Namespace) -> int:
+    from autoscout.housedb_check import CHECK_DEADLINE_SECONDS
+    from autoscout.housedb_check import run_check_housedb
+
+    deadline = CHECK_DEADLINE_SECONDS if args.deadline is None else args.deadline
+    return run_check_housedb(json_output=args.json, deadline_seconds=deadline)
+
+
+def _register_collect_housedb_requests(subparsers: SubParsers) -> None:
+    parser = subparsers.add_parser(
+        "collect-housedb-requests",
+        help="Pull Ourhouse's rights requests from Housedb (read-only) into the machine-local cache.",
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Print the result as one JSON object.",
+    )
+    parser.add_argument(
+        "--state-dir",
+        type=Path,
+        default=None,
+        help="Count the Candidates of this state directory with a matching request "
+        "(default: runs/current-weekly-pilot-russian). Read only.",
+    )
+
+
+def _handle_collect_housedb_requests(args: argparse.Namespace) -> int:
+    from autoscout.housedb_rights_command import run_collect_housedb_requests
+    from autoscout.repository_root import repository_root
+
+    state_dir = args.state_dir or repository_root() / "runs" / "current-weekly-pilot-russian"
+    return run_collect_housedb_requests(json_output=args.json, state_dir=state_dir)
+
+
+def _register_complete_ourhouse_catalogue(subparsers: SubParsers) -> None:
+    from autoscout.housedb_catalogue_stage import MAX_BOOKS
+    from autoscout.housedb_catalogue_stage import MAX_LIMIT
+    from autoscout.repository_root import repository_root
+
+    parser = subparsers.add_parser(
+        "complete-ourhouse-catalogue",
+        help="Check books against Ourhouse's catalogue in Housedb (read-only towards Housedb) (#1240).",
+    )
+    parser.add_argument(
+        "--state-dir",
+        type=Path,
+        default=repository_root() / "runs" / "current-weekly-pilot-russian",
+        help="The state directory whose Candidate History is checked (default: runs/current-weekly-pilot-russian).",
+    )
+    parser.add_argument(
+        "--scope",
+        choices=("undecided", "all"),
+        default="undecided",
+        help="undecided: books without an editor decision; all: every book in history.",
+    )
+    parser.add_argument(
+        "--limit",
+        type=int,
+        default=None,
+        help=f"Check at most this many books (default {MAX_BOOKS}, at most {MAX_LIMIT}); not with --candidate-id.",
+    )
+    parser.add_argument(
+        "--candidate-id",
+        action="append",
+        default=[],
+        help="Check exactly this Candidate (full id), whatever its decision or earlier result; repeat, at most 500.",
+    )
+    parser.add_argument("--json", action="store_true", help="Print counts and codes as one JSON object.")
+    parser.add_argument(
+        "--apply", action="store_true", help="Open the tunnel, check and save; without it nothing is asked or written."
+    )
+
+
+def _handle_complete_ourhouse_catalogue(args: argparse.Namespace) -> int:
+    from autoscout.cli import common
+    from autoscout.housedb_catalogue_command import run_complete_ourhouse_catalogue
+
+    return run_complete_ourhouse_catalogue(
+        state_dir=args.state_dir,
+        apply=args.apply,
+        scope=args.scope,
+        limit=args.limit,
+        candidate_ids=list(args.candidate_id),
+        json_output=args.json,
+        weekly_run_check=lambda: common.weekly_run_in_progress(args.state_dir),
+    )
+
+
 def _register_collect_kirkus(subparsers: SubParsers) -> None:
     collect_kirkus_parser = subparsers.add_parser(
         "collect-kirkus",
@@ -69,6 +187,49 @@ def _handle_collect_kirkus(args: argparse.Namespace) -> int:
 
     repo_root = resolve_repo_root(args.config.resolve()) or Path.cwd()
     return collect_kirkus_command(args.config, scheduled=args.scheduled, code_passed=lambda: is_passed(repo_root))
+
+
+def _register_collect_amazon_lists(subparsers: SubParsers) -> None:
+    parser = subparsers.add_parser(
+        "collect-amazon-lists",
+        help="Read the missing Amazon Best Sellers lists into the Amazon list history.",
+    )
+    parser.add_argument("--config", required=True, type=Path)
+    form = parser.add_mutually_exclusive_group()
+    form.add_argument(
+        "--list",
+        dest="list_ids",
+        action="append",
+        default=[],
+        metavar="ID",
+        help="Read only this list, when it is missing; repeat for several.",
+    )
+    form.add_argument(
+        "--scheduled",
+        action="store_true",
+        help=(
+            "A start by the server's timer: read only the lists of today's weekday, and skip quietly on a weekday "
+            "without lists, when a pass already started today or while one runs. It sends nothing."
+        ),
+    )
+
+
+def _handle_collect_amazon_lists(args: argparse.Namespace) -> int:
+    from autoscout.amazon_list_pass import collect_amazon_lists_command
+
+    code_passed = None
+    if args.scheduled:
+        from autoscout.code_gate import is_passed
+        from autoscout.git_envelope import resolve_repo_root
+
+        repo_root = resolve_repo_root(args.config.resolve()) or Path.cwd()
+
+        def code_passed() -> bool:
+            return is_passed(repo_root)
+
+    return collect_amazon_lists_command(
+        args.config, list_ids=args.list_ids, scheduled=args.scheduled, code_passed=code_passed
+    )
 
 
 def _register_collect_pm_deals(subparsers: SubParsers) -> None:
@@ -473,6 +634,8 @@ def _complete_originals_command(args: argparse.Namespace) -> int:
         f"lookup_unavailable={result['lookup_unavailable']} "
         f"english_title_applied={result['english_title_applied']} "
         f"english_title_not_applied={result['english_title_not_applied']} "
+        f"english_title_rendered={result['english_title_rendered']} "
+        f"english_title_not_rendered={result['english_title_not_rendered']} "
         f"skipped_recent={result['skipped_recent']} budget_exhausted={result['budget_exhausted']}"
     )
     print(_portal_counts(result.get("portal")))
@@ -487,6 +650,7 @@ def _complete_russian_editions_command(args: argparse.Namespace) -> int:
     from autoscout.russian_edition_completion import CATALOGUE_SOURCES
     from autoscout.russian_edition_completion import SOURCES
     from autoscout.russian_edition_completion import WEEKLY_RUN_IN_PROGRESS
+    from autoscout.russian_edition_completion import CodexAuthorSpellingProposer
     from autoscout.russian_edition_completion import CodexSameWorkMatcher
     from autoscout.russian_edition_completion import LiveSourceFetcher
     from autoscout.russian_edition_completion import run_russian_edition_completion
@@ -519,6 +683,7 @@ def _complete_russian_editions_command(args: argparse.Namespace) -> int:
             scope=args.scope,
             fetcher=LiveSourceFetcher(),
             matcher=CodexSameWorkMatcher(),
+            proposer=CodexAuthorSpellingProposer(),
             dry_run=not args.apply,
             publish_lock=lambda: WeeklyReportStore(output_dir).transaction("russian-edition-completion"),
             # The lookups can take half an hour: a weekly run that started
@@ -546,6 +711,12 @@ def _complete_russian_editions_command(args: argparse.Namespace) -> int:
         f"confirmed={result['confirmed']} unconfirmed={result['unconfirmed']} no_find={result['no_find']} "
         f"not_completed={result['not_completed']} match_unavailable={result['match_unavailable']} "
         f"budget_exhausted={result['budget_exhausted']} author_name_learned={result['author_name_learned']}"
+    )
+    print(
+        f"author_spellings_proposed={result['author_spellings_proposed']} "
+        f"author_spellings_rejected={result['author_spellings_rejected']} "
+        f"author_spelling_unavailable={result['author_spelling_unavailable']} "
+        f"found_by_proposed_spelling={result['found_by_proposed_spelling']}"
     )
     for source, counts in result["sources"].items():
         enabled = source in result["enabled_sources"]
@@ -611,7 +782,11 @@ def _complete_work_age_command(args: argparse.Namespace) -> int:
 
 COMMANDS: dict[str, CliCommand] = {
     "check-sources": CliCommand(_register_check_sources, _handle_check_sources),
+    "check-housedb": CliCommand(_register_check_housedb, _handle_check_housedb),
+    "collect-housedb-requests": CliCommand(_register_collect_housedb_requests, _handle_collect_housedb_requests),
+    "complete-ourhouse-catalogue": CliCommand(_register_complete_ourhouse_catalogue, _handle_complete_ourhouse_catalogue),
     "collect-kirkus": CliCommand(_register_collect_kirkus, _handle_collect_kirkus),
+    "collect-amazon-lists": CliCommand(_register_collect_amazon_lists, _handle_collect_amazon_lists),
     "collect-pm-deals": CliCommand(_register_collect_pm_deals, _handle_collect_pm_deals),
     "collect-pw-issue": CliCommand(_register_collect_pw_issue, _handle_collect_pw_issue),
     "complete-isbns": CliCommand(_register_complete_isbns, _handle_complete_isbns),

@@ -18,6 +18,7 @@ from autoscout.source_collectors import agent_extraction_prompt
 from autoscout.source_collectors import fetch_agent_source_page
 from autoscout.source_page_identity import ranking_mention_is_grounded
 from autoscout.source_page_identity import validate_page_shape
+from tests.door_fakes import DoorSeam
 
 ROOT = Path(__file__).resolve().parents[1]
 NAME = "Publishers Weekly Hardcover Frontlist Nonfiction"
@@ -304,7 +305,9 @@ def test_pw_source_metrics_and_run_health(tmp_path: Path) -> None:
     assert run_health(output) == 0
 
 
-def test_fetch_agent_source_page_decodes_unsolicited_gzip(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+def test_fetch_agent_source_page_decodes_unsolicited_gzip(
+    door_seam: DoorSeam, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
     markup = b"<table><tr><th>Rank</th></tr></table>"
 
     class Response:
@@ -323,7 +326,7 @@ def test_fetch_agent_source_page_decodes_unsolicited_gzip(monkeypatch: pytest.Mo
         def getheader(self, _name: str, default: str = "") -> str:
             return "gzip"
 
-    monkeypatch.setattr("autoscout.source_collectors.urlopen", lambda *_args, **_kwargs: Response())
+    door_seam.opener(lambda *_args, **_kwargs: Response())
     page, debug = fetch_agent_source_page(tmp_path / "config.json", tmp_path, {"url": URL})
     assert page["html"] == markup.decode()
     assert debug["content_decoded"] is True

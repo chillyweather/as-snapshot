@@ -18,10 +18,22 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
+from autoscout.annual_edition import annual_cadence_error
+from autoscout.annual_edition import is_annual_source
+from autoscout.annual_edition import validate_annual_edition_declaration
 from autoscout.award_list import AWARD_LIST_FIELDS
+from autoscout.award_list import ROW_FIELDS_FIELD as AWARD_ROW_FIELDS_FIELD
+from autoscout.award_list import normalized_row_fields
 from autoscout.award_list import validate_declaration as validate_award_list_declaration
+from autoscout.config import source_alias_error
 from autoscout.config import validate_config
+from autoscout.list_page_run import LIST_PAGE_RUN_DECLARATION_FIELDS
+from autoscout.list_page_run import list_page_run_declared
+from autoscout.list_page_run import validate_onboarding_list_page_run
+from autoscout.ranking_contributors import foreign_ranking_contributor_error
+from autoscout.ranking_detail_route import RANKING_DETAIL_MAX_PAGE_ALLOWANCE_SECONDS
 from autoscout.ranking_detail_route import RANKING_DETAIL_MAX_PAGES
+from autoscout.ranking_detail_route import foreign_page_allowance_error
 from autoscout.ranking_detail_route import ranking_detail_requested_fields
 from autoscout.ranking_freshness import RANKING_DATED_FRESHNESS_FIELDS
 from autoscout.ranking_freshness import ranking_undated_declared
@@ -38,6 +50,7 @@ from autoscout.source_metadata import RANKING_FIELD_SPECS_BY_NAME
 from autoscout.source_metadata import RANKING_RANK_SOURCES
 from autoscout.source_metadata import RANKING_TABLE_FIELDS
 from autoscout.source_metadata import SOURCE_LAYOUT_FIELDS
+from autoscout.source_metadata import SOURCE_OBJECT_METADATA_FIELDS
 from autoscout.source_metadata import SOURCE_SCAFFOLD_OPTIONAL_METADATA_FIELDS
 from autoscout.source_metadata import SOURCE_SCAFFOLD_REQUIRED_METADATA_FIELDS
 from autoscout.source_page_identity import validate_ranking_contract_metadata
@@ -186,17 +199,41 @@ def normalize_operator_metadata(metadata: Mapping[str, Any]) -> dict[str, Any]:
                 if not isinstance(value, bool):
                     raise ScaffoldError(f"operator metadata field {field} must be a boolean")
                 result[field] = value
+            elif spec.value_kind == "object":
+                if not isinstance(value, dict) or any(
+                    not isinstance(key, str) or not isinstance(item, str) or not item.strip()
+                    for key, item in value.items()
+                ):
+                    raise ScaffoldError(f"operator metadata field {field} must be an object of nonblank strings")
+                result[field] = normalized_row_fields(value)
             elif spec.value_kind == "int":
                 if isinstance(value, bool) or not isinstance(value, int):
                     raise ScaffoldError(f"operator metadata field {field} must be an integer")
                 if field == "ranking_detail_max_pages" and value > RANKING_DETAIL_MAX_PAGES:
                     raise ScaffoldError(f"ranking_detail_max_pages must not exceed {RANKING_DETAIL_MAX_PAGES}")
+                if (
+                    field == "ranking_detail_page_allowance_seconds"
+                    and value > RANKING_DETAIL_MAX_PAGE_ALLOWANCE_SECONDS
+                ):
+                    raise ScaffoldError(f"{field} must not exceed {RANKING_DETAIL_MAX_PAGE_ALLOWANCE_SECONDS}")
                 result[field] = value
             elif not isinstance(value, str) or not value.strip():
                 raise ScaffoldError(f"operator metadata field {field} must be a nonblank string")
             else:
                 result[field] = value.strip()
             continue
+    for field in SOURCE_OBJECT_METADATA_FIELDS:
+        if field in metadata:
+            result[field] = metadata[field]
+    # The rules config load and the contract battery apply to an annual
+    # source, so the confirmed add-source run refuses them before any write.
+    annual_error = (
+        validate_annual_edition_declaration(result)
+        or (source_alias_error(result, "refresh_cadence") if is_annual_source(result) else "")
+        or annual_cadence_error(result)
+    )
+    if annual_error:
+        raise ScaffoldError(annual_error)
     if result.get("contract_family", "").casefold() == "ranking-table":
         # An undated recurring ranking declares row movement instead of the
         # dated reporting-period trio, so the scaffold and
@@ -237,6 +274,13 @@ def normalize_operator_metadata(metadata: Mapping[str, Any]) -> dict[str, Any]:
         ranking_error = validate_ranking_contract_metadata({**result, "metadata_ranking_table": True})
         if ranking_error:
             raise ScaffoldError(ranking_error)
+    declaration_error = (
+        foreign_ranking_contributor_error(result)
+        or foreign_page_allowance_error(result)
+        or validate_onboarding_list_page_run(result)
+    )
+    if declaration_error:
+        raise ScaffoldError(declaration_error)
     if result.get("contract_family", "").casefold() == "award-list":
         award_list_error = validate_award_list_declaration(result)
         if award_list_error:
@@ -264,6 +308,10 @@ def build_probation_replay_contract_metadata(metadata: Mapping[str, Any]) -> dic
     if not isinstance(metadata, Mapping):
         raise ScaffoldError("normalized operator metadata must be an object")
     replay_metadata = dict(metadata)
+    # A declaration of the portfolio entry alone, such as ``annual_edition``,
+    # stays out of the replay pair add-source generates (Issue #1293).
+    for field in SOURCE_OBJECT_METADATA_FIELDS:
+        replay_metadata.pop(field, None)
     if replay_metadata.get("expected_sort_label") == "":
         replay_metadata.pop("expected_sort_label")
     replay_metadata["lifecycle_status"] = PROBATION_LIFECYCLE_STATUS
@@ -333,6 +381,11 @@ def _validate_probe_evidence(evidence: Mapping[str, Any], metadata: Mapping[str,
     for field in ("visible_title_selector", "entry_scope_selector"):
         if evidence.get(field):
             retained_declarations[field] = evidence[field]
+    if AWARD_ROW_FIELDS_FIELD in retained_declarations:
+        # The probe and the operator spell one selector one way (Issue #1279).
+        retained_declarations[AWARD_ROW_FIELDS_FIELD] = normalized_row_fields(
+            retained_declarations[AWARD_ROW_FIELDS_FIELD]
+        )
     for field, value in retained_declarations.items():
         if field in metadata and metadata[field] != value:
             raise ScaffoldError(f"probe evidence contract metadata field {field} is stale")
@@ -453,6 +506,19 @@ def _source_entry(
             if field in metadata:
                 entry[field] = metadata[field]
         validate_kirkus_declaration(entry)
+    elif contract == "json-book-list":
+        from autoscout.json_book_list import DECLARATION_FIELDS as JSON_BOOK_LIST_DECLARATION_FIELDS
+        from autoscout.json_book_list import JsonBookListError
+        from autoscout.json_book_list import validate_declaration as validate_json_book_list_declaration
+
+        entry["contract_family"] = contract
+        for field in JSON_BOOK_LIST_DECLARATION_FIELDS:
+            if field in metadata:
+                entry[field] = metadata[field]
+        try:
+            validate_json_book_list_declaration(entry)
+        except JsonBookListError as exc:
+            raise ScaffoldError(str(exc)) from exc
     elif contract == "publisher-frontlist":
         # A dated publisher_card contract has its own strict page/mention battery;
         # generic exact-list rewrapping intentionally changes its identity.
@@ -485,6 +551,19 @@ def _source_entry(
         entry["metadata_exact_book_list"] = True
         if contract:
             entry["contract_family"] = contract
+        # Issue #1314: the declared entry rows the probe accepted the list with; grounding
+        # and a page run read only them, so a menu link or the next card's author never counts.
+        if metadata.get("entry_scope_selector"):
+            entry["entry_scope_selector"] = metadata["entry_scope_selector"]
+        # Issue #1306: the declared page run of an exact book list, and the
+        # visible title its pages were identified by when it is not a heading.
+        if list_page_run_declared(metadata):
+            for field in (*LIST_PAGE_RUN_DECLARATION_FIELDS, "visible_title_selector"):
+                if field in metadata and metadata[field] != "":
+                    entry[field] = metadata[field]
+    for field in SOURCE_OBJECT_METADATA_FIELDS:
+        if field in metadata:
+            entry[field] = metadata[field]
     if metadata.get("expected_sort_label"):
         entry["expected_sort_label"] = metadata["expected_sort_label"]
     if helper_metadata_file is not None:
@@ -521,7 +600,10 @@ KIRKUS_COLLECTION_DIRECTORY = "kirkus-precollection"
 
 
 def _live_model_output_tokens(metadata: Mapping[str, Any]) -> int:
-    """Use a full-rank budget only for bounded declarative ranking tables."""
+    """Use a full-rank budget only for bounded declarative ranking tables and the other multi-row contracts."""
+    if list_page_run_declared(metadata):
+        # One call reads one page of a declared run, about ten books (Issue #1306).
+        return 8000
     if str(metadata.get("contract_family", "")).strip().casefold() in {
         "bookinfo-weekly-json",
         "ipc-top40-csv",
@@ -530,6 +612,7 @@ def _live_model_output_tokens(metadata: Mapping[str, Any]) -> int:
         "publisher-frontlist",
         "perlentaucher-daily-digest",
         "kirkus-coming-soon",
+        "json-book-list",
     }:
         return 8000
     if str(metadata.get("contract_family", "")).strip().casefold() != "ranking-table":

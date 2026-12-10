@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+# The agent hook that stops curl, wget and the like to a Host Policy host (#1396).
+#
+# An agent harness's project hook runs it (Claude Code: .claude/settings.json,
+# Codex: .codex/hooks.json)
+# before every shell command, with the tool call as JSON on stdin. It exits 2
+# with the reason on stderr to stop the command, 0 to let it run. It reads
+# the Host Policy of the checkout it lives in. It must never break a session:
+# without a Python interpreter it lets the command run, with a warning.
+
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)" || exit 0
+
+VENV_PYTHON="${REPO_ROOT}/.venv/bin/python"
+if [[ -x "${VENV_PYTHON}" ]]; then
+    INTERPRETER="${VENV_PYTHON}"
+elif command -v python3 >/dev/null 2>&1; then
+    INTERPRETER="$(command -v python3)"
+else
+    echo "AutoScout web guard: no Python interpreter found, so nothing is checked" >&2
+    exit 0
+fi
+
+# The checkout's own package and Host Policy, whatever the environment was installed from.
+export PYTHONPATH="${REPO_ROOT}"
+export AUTOSCOUT_REPOSITORY_ROOT="${REPO_ROOT}"
+exec "${INTERPRETER}" -m autoscout.shell_fetch_guard

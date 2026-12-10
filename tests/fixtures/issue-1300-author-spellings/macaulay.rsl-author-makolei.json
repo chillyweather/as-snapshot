@@ -1,0 +1,7 @@
+{
+ "TotalHits": 0,
+ "QueryParser": {
+  "formattedQuery": "author:(Маколей Дэвид)"
+ },
+ "content": "<div class=\"row rsl-search-results\"></div>"
+}

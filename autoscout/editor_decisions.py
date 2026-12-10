@@ -1,20 +1,29 @@
 """The dated log of the editor's confirmed decisions on one book (issue #1053).
 
-Candidate History shows only the latest decision in ``editor_status`` and
-``editor_note``. Each history record also keeps every confirmed decision in
+Candidate History shows only the latest decision in ``editor_status``,
+``editor_note`` and, for a ``maybe_watch`` decision with a return date (#1203),
+``editor_return_date``. Each history record also keeps every confirmed decision in
 ``editor_decisions``, oldest first, so a changed decision never erases the
 earlier one. One entry is flat on purpose: a later State Store (#1011) keeps
 the log as its own table, and the Git-history backfill (#929) writes older
 decisions in the same shape.
 
-An entry holds exactly these fields:
+An entry holds these fields:
 
 - ``status``: the canonical editor status the record shows after the decision;
 - ``note``: the editor note it shows, verbatim;
 - ``decision_date``: the ISO date the editor confirmed it, or ``None`` when
   unknown;
 - ``description_digest``: a short digest of the Russian description she saw
-  (``""`` when the book had none, ``None`` when unknown).
+  (``""`` when the book had none, ``None`` when unknown);
+- ``return_date``: only on a ``maybe_watch`` decision that carries a return
+  date, the ISO day the editor means to come back to the book (#1203). An
+  entry without it has no date; the field is never ``None``.
+
+A return date belongs to one decision. A record keeps
+``editor_return_date`` only while its latest decision is a dated
+``maybe_watch``; any later decision without a date removes it, and the earlier
+date stays in its log entry.
 
 The date and the digest are stamped on the returned row when the decision is
 confirmed (``record-feedback --confirmed-by-editor`` and ``ingest-feedback``),
@@ -26,6 +35,7 @@ it is kept as an undated entry and nothing else.
 from __future__ import annotations
 
 import hashlib
+import re
 from datetime import date
 from typing import Any
 
@@ -42,6 +52,16 @@ EDITOR_STATUSES = {
 }
 
 DECISION_LOG_FIELD = "editor_decisions"
+# The one status that may carry a return date (#1203).
+WATCH_STATUS = "maybe_watch"
+# The record field and the log entry field of a return date.
+RETURN_DATE_FIELD = "editor_return_date"
+RETURN_DATE_ENTRY_FIELD = "return_date"
+# The returned-row column that carries a return date from the command to Candidate History.
+RETURN_DATE_COLUMN = "Return Date"
+# The reasons a return date is refused.
+INVALID_RETURN_DATE = "invalid_return_date"
+RETURN_DATE_NEEDS_WATCH = "return_date_requires_maybe_watch"
 # Returned-row columns stamped when the editor confirms a decision.
 DECISION_DATE_COLUMN = "Decision Date"
 DESCRIPTION_DIGEST_COLUMN = "Description Digest"
@@ -49,6 +69,71 @@ DECISION_ROW_COLUMNS = (DECISION_DATE_COLUMN, DESCRIPTION_DIGEST_COLUMN)
 
 # Sixteen hex characters tell two descriptions apart; the text itself stays on the record.
 _DIGEST_LENGTH = 16
+_ISO_DAY = re.compile(r"\d{4}-\d{2}-\d{2}")
+
+
+def parse_return_date(value: str) -> str | None:
+    """The ISO day ``YYYY-MM-DD`` that ``value`` names, or ``None`` when it names no valid day."""
+    text = value.strip()
+    if not _ISO_DAY.fullmatch(text):
+        return None
+    try:
+        return date.fromisoformat(text).isoformat()
+    except ValueError:
+        return None
+
+
+def return_date_problem(status: str, value: str) -> str | None:
+    """Why a decision of ``status`` cannot carry the return date ``value``, or ``None`` when it can.
+
+    A blank value is no date and always allowed. A past day is allowed: the
+    editor may record a decision late.
+    """
+    if not value.strip():
+        return None
+    if parse_return_date(value) is None:
+        return f"{INVALID_RETURN_DATE}: the return date must be one ISO day YYYY-MM-DD, got {value.strip()!r}"
+    if status != WATCH_STATUS:
+        return (
+            f"{RETURN_DATE_NEEDS_WATCH}: only a {WATCH_STATUS} decision may carry a return date, "
+            f"not {status or 'a row without a status'}"
+        )
+    return None
+
+
+def row_return_date(row: dict[str, Any]) -> str | None:
+    """The return date a returned row carries, or ``None`` when it carries no valid one."""
+    value = row.get(RETURN_DATE_COLUMN)
+    return parse_return_date(value) if isinstance(value, str) else None
+
+
+def _decided_return_date(row: dict[str, Any]) -> str | None:
+    """The return date a row's decision leaves: its own date on a ``maybe_watch``, else none."""
+    return row_return_date(row) if str(row.get("Editor Status", "")).strip() == WATCH_STATUS else None
+
+
+def apply_return_date(record: dict[str, Any], row: dict[str, Any]) -> None:
+    """Set or clear ``editor_return_date`` on a record a returned row's decision applies to.
+
+    A row without a canonical status decides nothing about the date. A row
+    with one replaces the decision: the record keeps the row's date only on a
+    ``maybe_watch``, and has none otherwise.
+    """
+    if str(row.get("Editor Status", "")).strip() not in EDITOR_STATUSES:
+        return
+    return_date = _decided_return_date(row)
+    if return_date is None:
+        record.pop(RETURN_DATE_FIELD, None)
+    else:
+        record[RETURN_DATE_FIELD] = return_date
+
+
+def record_return_date(record: dict[str, Any]) -> str | None:
+    """The return date a record shows, or ``None`` when it has none or a stored value is no valid day."""
+    if str(record.get("editor_status", "") or "").strip() != WATCH_STATUS:
+        return None
+    value = record.get(RETURN_DATE_FIELD)
+    return parse_return_date(value) if isinstance(value, str) else None
 
 
 def description_digest(record: dict[str, Any]) -> str:
@@ -103,13 +188,18 @@ def _row_description_digest(row: dict[str, Any]) -> str | None:
     return value.strip() if isinstance(value, str) else None
 
 
-def decision_entry(status: str, note: str, decision_date: str | None, digest: str | None) -> dict[str, str | None]:
-    return {
+def decision_entry(
+    status: str, note: str, decision_date: str | None, digest: str | None, return_date: str | None = None
+) -> dict[str, str | None]:
+    entry: dict[str, str | None] = {
         "status": status,
         "note": note,
         "decision_date": decision_date,
         "description_digest": digest,
     }
+    if return_date:
+        entry[RETURN_DATE_ENTRY_FIELD] = return_date
+    return entry
 
 
 def decision_log(record: dict[str, Any]) -> list[dict[str, Any]]:
@@ -125,11 +215,12 @@ def record_returned_decisions(
     previous_status: str,
     previous_note: str,
     rows: list[dict[str, Any]],
+    previous_return_date: str | None = None,
 ) -> None:
     """Log the decisions ``rows`` made on a record that now shows the last of them.
 
-    ``previous_status`` and ``previous_note`` are what the record showed before
-    the rows were applied. A record with no log yet keeps that earlier decision
+    ``previous_status``, ``previous_note`` and ``previous_return_date`` are
+    what the record showed before the rows were applied. A record with no log yet keeps that earlier decision
     as an undated entry. Every row but the last is logged as it would apply in
     turn; the last entry is what the record now shows, so the latest entry and
     ``editor_status``/``editor_note`` always agree.
@@ -148,16 +239,17 @@ def record_returned_decisions(
     if _already_logged(log, rows):
         return
     if not log and (previous_status or previous_note):
-        log.append(decision_entry(previous_status, previous_note, None, None))
+        log.append(decision_entry(previous_status, previous_note, None, None, previous_return_date))
     entries = []
-    status, note = previous_status, previous_note
+    status, note, return_date = previous_status, previous_note, previous_return_date
     for row in rows[:-1]:
         row_status = str(row.get("Editor Status", "")).strip()
         if row_status in EDITOR_STATUSES:
             status = row_status
+            return_date = _decided_return_date(row)
         if "Editor Note" in row:
             note = str(row.get("Editor Note", ""))
-        entries.append(decision_entry(status, note, _row_decision_date(row), _row_description_digest(row)))
+        entries.append(decision_entry(status, note, _row_decision_date(row), _row_description_digest(row), return_date))
     last = rows[-1]
     entries.append(
         decision_entry(
@@ -165,6 +257,7 @@ def record_returned_decisions(
             str(record.get("editor_note", "") or ""),
             _row_decision_date(last),
             _row_description_digest(last),
+            record_return_date(record),
         )
     )
     log.extend(entries)
@@ -181,6 +274,8 @@ def _already_logged(log: list[dict[str, Any]], rows: list[dict[str, Any]]) -> bo
             return False
         status = str(row.get("Editor Status", "")).strip()
         if status in EDITOR_STATUSES and entry.get("status") != status:
+            return False
+        if status in EDITOR_STATUSES and entry.get(RETURN_DATE_ENTRY_FIELD) != _decided_return_date(row):
             return False
         if "Editor Note" in row and entry.get("note") != str(row.get("Editor Note", "")):
             return False
@@ -202,7 +297,7 @@ def merge_decision_logs(records: list[dict[str, Any]], *, keep_unlogged: bool = 
         status = str(record.get("editor_status", "") or "")
         note = str(record.get("editor_note", "") or "")
         if not entries and keep_unlogged and (status or note):
-            entries = [decision_entry(status, note, None, None)]
+            entries = [decision_entry(status, note, None, None, record_return_date(record))]
         combined.extend(dict(entry) for entry in entries)
     # A stable sort keeps each record's own order among entries of one date.
     return sorted(
@@ -219,6 +314,7 @@ def record_resolved_decision(record: dict[str, Any], today: date | None = None) 
             str(record.get("editor_note", "") or ""),
             (today or date.today()).isoformat(),
             description_digest(record),
+            record_return_date(record),
         )
     )
     record[DECISION_LOG_FIELD] = log

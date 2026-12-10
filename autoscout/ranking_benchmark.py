@@ -74,6 +74,9 @@ def _split(run: Run, scorer: str) -> tuple[list[float | None], list[float | None
     return positives, negatives
 
 
+type Split = tuple[list[float | None], list[float | None]]
+
+
 def within_run_auc(runs: Sequence[Run], scorer: str) -> float | None:
     """The chance a positive book outranks a rejected book of the same run.
 
@@ -81,10 +84,14 @@ def within_run_auc(runs: Sequence[Run], scorer: str) -> float | None:
     run and not which run a book came from. Undefined when no run has both a
     positive and a rejected book.
     """
+    return _within_run_auc([_split(run, scorer) for run in runs])
+
+
+def _within_run_auc(splits: Sequence[Split]) -> float | None:
+    """``within_run_auc`` of runs already split into their positive and rejected scores."""
     wins = 0.0
     pairs = 0
-    for run in runs:
-        positives, negatives = _split(run, scorer)
+    for positives, negatives in splits:
         area = auc(positives, negatives)
         if area is not None:
             count = len(positives) * len(negatives)
@@ -96,6 +103,24 @@ def within_run_auc(runs: Sequence[Run], scorer: str) -> float | None:
 def pooled_auc(runs: Sequence[Run], scorer: str) -> float | None:
     rows = [row for run in runs for row in run]
     return auc(*_split(rows, scorer))
+
+
+def _pooled_auc(splits: Sequence[Split]) -> float | None:
+    """``pooled_auc`` of runs already split: each class keeps the runs' order."""
+    return auc(
+        [score for positives, _negatives in splits for score in positives],
+        [score for _positives, negatives in splits for score in negatives],
+    )
+
+
+def _scored(run: Run, scorer: str, baseline: str) -> list[tuple[bool, float | None, float | None]]:
+    return [(bool(row["positive"]), row["scores"][scorer], row["scores"][baseline]) for row in run]
+
+
+def _split_sample(sample: Sequence[Sequence[tuple[bool, float | None, float | None]]], column: int) -> list[Split]:
+    return [
+        ([book[column] for book in run if book[0]], [book[column] for book in run if not book[0]]) for run in sample
+    ]
 
 
 def _recall_at_40(runs: Sequence[Run], scorer: str) -> float | None:
@@ -125,10 +150,15 @@ def paired_differences(runs: Sequence[Run], scorer: str, baseline: str = BASELIN
     rng = random.Random(BOOTSTRAP_SEED)
     within: list[float] = []
     pooled: list[float] = []
+    # Each book is read once, as (positive, score, baseline score): the draw
+    # depends only on each run's length, so it picks the same books, and the
+    # sample is split once for both measures (#1341).
+    scored = [_scored(run, scorer, baseline) for run in runs if run]
     for _ in range(BOOTSTRAP_SAMPLES):
-        sample = [[rng.choice(run) for _ in run] for run in runs if run]
-        for values, measure in ((within, within_run_auc), (pooled, pooled_auc)):
-            ours, theirs = measure(sample, scorer), measure(sample, baseline)
+        sample = [[rng.choice(run) for _ in run] for run in scored]
+        ours_split, theirs_split = _split_sample(sample, 1), _split_sample(sample, 2)
+        for values, measure in ((within, _within_run_auc), (pooled, _pooled_auc)):
+            ours, theirs = measure(ours_split), measure(theirs_split)
             if ours is not None and theirs is not None:
                 values.append(ours - theirs)
 

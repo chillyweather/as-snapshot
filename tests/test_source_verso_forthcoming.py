@@ -23,7 +23,8 @@ def _source(config_name: str = "current-weekly-pilot.json") -> dict[str, Any]:
     )
 
 
-def test_source_has_four_config_parity_and_probation() -> None:
+def test_source_is_retired_in_all_four_configs() -> None:
+    # Issue #1290: the operator retired Verso at the end of probation #936 as low yield.
     for filename in (
         "current-weekly-portfolio.json",
         "current-weekly-pilot.json",
@@ -34,13 +35,16 @@ def test_source_has_four_config_parity_and_probation() -> None:
         assert source["url"] == URL
         assert source["language"] == "en"
         assert source["contract_family"] == "publisher-frontlist"
-        assert source["lifecycle_status"] == "probation"
+        assert source["active"] is False
+        assert source["lifecycle_status"] == "retired"
         assert source["expected_page_heading"] == "Forthcoming"
-        assert "#936" in source["lifecycle_note"]
+        assert "#1290" in source["retirement_reason"]
 
 
 def test_replay_retains_three_grounded_cards_and_collects_them(tmp_path: Path) -> None:
-    source = _source()
+    # Issue #1290 retired the source; Beacon shares its parser, so the kept fixtures
+    # are measured on a copy that is switched on.
+    source = {**_source(), "active": True}
     page = json.loads((ROOT / "configs" / source["source_page_fixture_file"]).read_text())
     extraction = json.loads((ROOT / "configs" / source["extraction_response_file"]).read_text())
     cards = frontlist_cards(page["html"], URL)

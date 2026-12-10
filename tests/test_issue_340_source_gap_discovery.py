@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from cli_support import run_cli
 
 from autoscout.__main__ import main
 from autoscout.search_optimization import SearchOptimizationReview
@@ -1109,19 +1110,15 @@ def test_cli_resolves_real_weekly_overlay_configs_to_the_canonical_portfolio(tmp
     config_names = ("current-weekly-pilot.json", "current-weekly-live.json")
 
     def run(config_name: str, ledger_path: Path) -> dict[str, Any]:
-        result = subprocess.run(
-            [
-                str(root / "scripts/add-source"),
-                "discover",
-                "--portfolio",
-                str(root / "configs" / config_name),
-                "--ledger",
-                str(ledger_path),
-            ],
+        # The command ``scripts/add-source discover`` executes, in this process (#1341): the subject is how it
+        # resolves the overlays; the launcher's own tests below keep a real process.
+        result = run_cli(
+            "discover-source-gaps",
+            "--portfolio",
+            str(root / "configs" / config_name),
+            "--ledger",
+            str(ledger_path),
             cwd=root,
-            capture_output=True,
-            text=True,
-            check=False,
         )
         assert result.returncode == 0, result.stderr
         return json.loads(result.stdout)

@@ -172,6 +172,49 @@ def test_the_exclusion_list_is_declared_and_editable(tmp_path: Path) -> None:
         _live(tmp_path, pw_excluded_subsections=["Cookery"])
 
 
+def test_the_shipped_config_drops_religion_reviews_and_keeps_the_other_subsections(tmp_path: Path) -> None:
+    # Issue #1210: the editor rejects religious books, and PW files them under Religion & Spirituality.
+    live = load_validated_config(ROOT / "configs/current-weekly-pilot-live.json")
+    shipped = next(source for source in live["sources"] if source["name"] == PW_NAME)
+    page = """Nonfiction Reviews
+History
+The Invented Harbour
+Ada Example. Imaginary Press, $28 (240p)
+ISBN 978-0-00-000011-8
+Invented prose about a harbour. (Jan.)
+Religion & Spirituality
+The Invented Psalter
+Bea Sample. Fictive Books, $25 (200p)
+ISBN 978-0-00-000012-5
+Invented prose about a psalter. (Feb.)
+Science
+The Invented Comet
+Cal Placeholder. Hypothetical House, $30 (288p)
+ISBN 978-0-00-000013-2
+Invented prose about a comet. (Feb.)"""
+    parsed = parse_pages([page], ISSUE_DATE)
+    assert [row["subsection"] for row in parsed.rows] == ["History", "Religion & Spirituality", "Science"]
+    path = tmp_path / "pw" / "collection.json"
+    path.parent.mkdir(parents=True)
+    path.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "rows": parsed.rows,
+                "issues": [{"issue_date": ISSUE_DATE, "issue_id": "1002"}],
+                "skipped_issues": [],
+                "retry_issues": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    result = _live(tmp_path, pw_excluded_subsections=shipped["pw_excluded_subsections"])
+
+    assert [m["title"] for m in result.mentions] == ["The Invented Harbour", "The Invented Comet"]
+    assert result.debug_metadata["pw_dropped_rows"] == {"excluded_subsection": 1}
+
+
 @pytest.mark.parametrize(
     ("collection", "reason"),
     [(None, "pw_collection_missing"), ("stale", "pw_stale_collection")],
@@ -458,7 +501,8 @@ def test_the_weekly_configs_declare_pw_as_an_established_source_reading_the_pass
         assert source["access_status"] == "paid"
         assert source["lifecycle_status"] == "established"
         assert source["contract_family"] == "pw-issue-pdf"
-        assert source["pw_excluded_subsections"] == ["Food & Cooking"]
+        # Issue #1210 (operator decision of 2026-11-25) added Religion & Spirituality.
+        assert source["pw_excluded_subsections"] == ["Food & Cooking", "Religion & Spirituality"]
     assert live_source["extraction_method"] == "pw-issue-pdf-live"
     assert replay_source["extraction_method"] == "pw-issue-pdf-replay"
     # The weekly run reads the result the blessed pass writes.

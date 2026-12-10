@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import sys
 from pathlib import Path
 from typing import Any
@@ -21,6 +22,7 @@ from autoscout.source_metadata import RANKING_TABLE_FIELD_SPECS
 from autoscout.source_metadata import RANKING_TABLE_FIELDS
 from autoscout.source_metadata import SOURCE_CONTRACT_FIELDS
 from autoscout.source_metadata import SOURCE_LAYOUT_FIELDS
+from autoscout.source_metadata import SOURCE_OBJECT_METADATA_FIELDS
 from autoscout.source_metadata import SOURCE_SCAFFOLD_METADATA_FIELDS
 from autoscout.source_metadata import SOURCE_SCAFFOLD_OPTIONAL_METADATA_FIELDS
 from autoscout.source_onboarding import add_source_command
@@ -106,7 +108,7 @@ def _register_probe_source_candidate(subparsers: SubParsers) -> None:
             action="append",
             default=[],
             dest=spec.probe_dest,
-            type=(_parse_cli_bool if spec.value_kind == "bool" else int if spec.value_kind == "int" else str),
+            type=_cli_type(spec.value_kind),
             choices=spec.probe_choices or None,
             help=spec.probe_help or None,
         )
@@ -236,6 +238,7 @@ def _register_add_source(subparsers: SubParsers) -> None:
     )
     add_source_parser.add_argument("--contract-family", choices=CONTRACT_FAMILIES, default=None)
     add_ranking_table_arguments(add_source_parser)
+    add_object_metadata_arguments(add_source_parser)
     for field in SOURCE_LAYOUT_FIELDS:
         add_source_parser.add_argument(f"--{field.replace('_', '-')}", default=None, dest=field)
     for field in SOURCE_SCAFFOLD_METADATA_FIELDS:
@@ -258,7 +261,7 @@ def _handle_add_source(args: argparse.Namespace) -> int:
         for field in (*SOURCE_SCAFFOLD_METADATA_FIELDS, *SOURCE_LAYOUT_FIELDS)
         if field not in {"source_name", "url"} and getattr(args, field, None) is not None
     }
-    for field in (*SOURCE_CONTRACT_FIELDS, *RANKING_TABLE_FIELDS):
+    for field in (*SOURCE_CONTRACT_FIELDS, *RANKING_TABLE_FIELDS, *SOURCE_OBJECT_METADATA_FIELDS):
         value = getattr(args, field, None)
         if value is not None:
             metadata[field] = value
@@ -515,6 +518,21 @@ def _validate_add_source_url_occurrences(arguments: list[str]) -> bool:
     return True
 
 
+def _parse_cli_json_object(value: str) -> dict[str, Any]:
+    try:
+        parsed = json.loads(value)
+    except json.JSONDecodeError as exc:
+        raise argparse.ArgumentTypeError(f"expected a JSON object: {exc}") from exc
+    if not isinstance(parsed, dict):
+        raise argparse.ArgumentTypeError("expected a JSON object")
+    return parsed
+
+
+def _cli_type(value_kind: str) -> Any:
+    """Return the argparse type of one declaration's value kind."""
+    return {"bool": _parse_cli_bool, "int": int, "object": _parse_cli_json_object}.get(value_kind, str)
+
+
 def _parse_cli_bool(value: str) -> bool:
     """Parse the only boolean spelling accepted by public CLI options."""
     normalized = value.casefold()
@@ -548,9 +566,15 @@ def add_ranking_table_arguments(parser: argparse.ArgumentParser) -> None:
                 f"--{field.replace('_', '-')}",
                 default=None,
                 dest=field,
-                type=int if spec.value_kind == "int" else str,
+                type=_cli_type(spec.value_kind),
                 choices=RANKING_RANK_SOURCES if field == "ranking_rank_source" else None,
             )
+
+
+def add_object_metadata_arguments(parser: argparse.ArgumentParser) -> None:
+    """Declare one JSON-object option per source declaration of any contract family."""
+    for field in SOURCE_OBJECT_METADATA_FIELDS:
+        parser.add_argument(f"--{field.replace('_', '-')}", default=None, dest=field, type=_cli_type("object"))
 
 
 COMMANDS: dict[str, CliCommand] = {

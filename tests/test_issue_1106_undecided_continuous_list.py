@@ -8,9 +8,15 @@ is checked in a headless browser when one is installed and can start.
 
 from __future__ import annotations
 
+import json
+import os
 import re
+import select
 import shutil
-import subprocess
+import signal
+import tempfile
+import time
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -133,7 +139,145 @@ _BROWSER = next(
 needs_browser = pytest.mark.skipif(_BROWSER is None, reason="no headless Chromium on this machine")
 
 
-def _dom(tmp_path: Path, html: str, tab: str, then_click: str = "") -> str:
+class _Browser:
+    """One headless Chromium for the module, driven over the DevTools pipe (#1341).
+
+    Every page opens in a browser context of its own, as fresh as the profile
+    each test's ``--dump-dom`` start used to get, and is read like ``--dump-dom``
+    reads it: after a virtual time budget of three seconds, which runs the
+    page's timers.
+    """
+
+    def __init__(self, path: str, profile: Path, temporary: Path) -> None:
+        commands, self._commands = os.pipe()
+        self._replies, replies = os.pipe()
+        devnull = os.open(os.devnull, os.O_RDWR)
+        argv = [path, "--headless", "--no-sandbox", "--disable-gpu", f"--user-data-dir={profile}"]
+        try:
+            self._pid = os.posix_spawn(
+                path,
+                [*argv, "--remote-debugging-pipe", "about:blank"],
+                {**os.environ, "TMPDIR": str(temporary)},
+                file_actions=[
+                    (os.POSIX_SPAWN_DUP2, commands, 3),
+                    (os.POSIX_SPAWN_DUP2, replies, 4),
+                    *((os.POSIX_SPAWN_DUP2, devnull, stream) for stream in (0, 1, 2)),
+                ],
+            )
+        finally:
+            for descriptor in (commands, replies, devnull):
+                os.close(descriptor)
+        self._sent = 0
+        self._buffer = b""
+        self._events: list[dict[str, Any]] = []
+
+    def dom(self, url: str) -> str:
+        """The DOM of *url* after the virtual time budget, in a fresh browser context."""
+        context = self._call("Target.createBrowserContext")["browserContextId"]
+        target = self._call("Target.createTarget", {"url": "about:blank", "browserContextId": context})["targetId"]
+        session = self._call("Target.attachToTarget", {"targetId": target, "flatten": True})["sessionId"]
+        self._call("Emulation.setVirtualTimePolicy", {"policy": "pause"}, session)
+        self._call("Page.navigate", {"url": url}, session)
+        budget = {"policy": "pauseIfNetworkFetchesPending", "budget": 3000}
+        self._call("Emulation.setVirtualTimePolicy", budget, session)
+        self._event("Emulation.virtualTimeBudgetExpired", session)
+        outer = {"expression": "document.documentElement.outerHTML", "returnByValue": True}
+        dom = self._call("Runtime.evaluate", outer, session)["result"]["value"]
+        self._call("Target.disposeBrowserContext", {"browserContextId": context})
+        self._events = [event for event in self._events if event.get("sessionId") != session]
+        return str(dom)
+
+    def close(self) -> None:
+        try:
+            self._call("Browser.close")
+        except OSError:
+            os.kill(self._pid, signal.SIGKILL)
+        finally:
+            os.close(self._commands)
+            os.close(self._replies)
+            os.waitpid(self._pid, 0)
+
+    def _call(self, method: str, params: dict[str, Any] | None = None, session: str = "") -> dict[str, Any]:
+        self._sent += 1
+        message: dict[str, Any] = {"id": self._sent, "method": method, "params": params or {}}
+        if session:
+            message["sessionId"] = session
+        os.write(self._commands, json.dumps(message).encode("utf-8") + b"\0")
+        while True:
+            reply = self._read()
+            if reply.get("id") == self._sent:
+                if "error" in reply:
+                    raise OSError(f"{method}: {reply['error']}")
+                return dict(reply["result"])
+            self._events.append(reply)
+
+    def _event(self, method: str, session: str) -> None:
+        while True:
+            for index, event in enumerate(self._events):
+                if event.get("method") == method and event.get("sessionId") == session:
+                    del self._events[index]
+                    return
+            self._events.append(self._read())
+
+    def _read(self) -> dict[str, Any]:
+        deadline = time.monotonic() + 120
+        while b"\0" not in self._buffer:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or not select.select([self._replies], [], [], remaining)[0]:
+                raise OSError("the browser did not answer within 120 seconds")
+            chunk = os.read(self._replies, 1 << 16)
+            if not chunk:
+                raise OSError("the browser closed its pipe")
+            self._buffer += chunk
+        raw, self._buffer = self._buffer.split(b"\0", 1)
+        return dict(json.loads(raw))
+
+
+# Chromium puts its singleton socket at $TMPDIR/.org.chromium.Chromium.XXXXXX/SingletonSocket,
+# and a Unix socket path has 107 bytes at most; longer, it stops at its start.
+_SOCKET_PATH_MAX = 107 - len("/.org.chromium.Chromium.XXXXXX/SingletonSocket")
+
+
+def _browser_temporary_directory() -> Path:
+    """A temporary directory for the browser, short enough for its socket, that the run removes (#1119).
+
+    An xdist worker's own temporary directory is made inside the controller's
+    (``tests/conftest.py``), so under the gate's own (``mktemp -d``) it is too
+    long for the socket; the controller's directory is shorter by one level,
+    and is removed when the run ends, with everything in it.
+    """
+    own = Path(tempfile.gettempdir())
+    run = own.parent if os.environ.get("PYTEST_XDIST_WORKER") else own
+    return Path(tempfile.mkdtemp(prefix="b", dir=run))
+
+
+@pytest.fixture(scope="module")
+def browser(tmp_path_factory: pytest.TempPathFactory) -> Iterator[_Browser]:
+    assert _BROWSER is not None
+    temporary = _browser_temporary_directory()
+    if len(os.fsencode(temporary)) > _SOCKET_PATH_MAX:
+        shutil.rmtree(temporary)
+        pytest.skip(f"the temporary directory {temporary} is too long for headless Chromium's socket")
+    try:
+        started = _Browser(_BROWSER, tmp_path_factory.mktemp("browser-profile"), temporary)
+    except OSError:
+        shutil.rmtree(temporary)
+        pytest.skip("headless Chromium did not start on this machine")
+    # A browser that cannot run here (a sandbox, no display server) spawns and
+    # then closes its pipe, so it must answer once before the tests use it.
+    # Only this start may skip: every later error fails the test that met it.
+    try:
+        started._call("Browser.getVersion")
+    except OSError:
+        started.close()
+        shutil.rmtree(temporary)
+        pytest.skip("headless Chromium did not start on this machine")
+    yield started
+    started.close()
+    shutil.rmtree(temporary)
+
+
+def _dom(browser: _Browser, tmp_path: Path, html: str, tab: str, then_click: str = "") -> str:
     """The page's DOM after it opened on *tab* and, optionally, the editor clicked the tab *then_click*."""
     if then_click:
         click = (
@@ -145,28 +289,7 @@ def _dom(tmp_path: Path, html: str, tab: str, then_click: str = "") -> str:
     tmp_path.mkdir(parents=True, exist_ok=True)
     page = tmp_path / "review.html"
     page.write_text(html, encoding="utf-8")
-    assert _BROWSER is not None
-    try:
-        result = subprocess.run(
-            [
-                _BROWSER,
-                "--headless",
-                "--no-sandbox",
-                "--disable-gpu",
-                f"--user-data-dir={tmp_path / 'profile'}",
-                "--virtual-time-budget=3000",
-                "--dump-dom",
-                f"{page.as_uri()}#tab-{tab}",
-            ],
-            capture_output=True,
-            text=True,
-            timeout=120,
-            check=True,
-        )
-    except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError):
-        # A browser that cannot start here (a sandbox, no display server) says nothing about the page.
-        pytest.skip("headless Chromium did not start on this machine")
-    return result.stdout
+    return browser.dom(f"{page.as_uri()}#tab-{tab}")
 
 
 def _titles(markup: str) -> list[str]:
@@ -180,8 +303,10 @@ def _date_sections(dom: str) -> list[tuple[str, list[str]]]:
 
 @needs_browser
 class BrowserTests:
-    def test_the_undecided_tab_is_one_list_by_score_then_the_unscored_newest_first(self, tmp_path: Path) -> None:
-        dom = _dom(tmp_path, build_html_review(_rows(), _summary()), "undecided")
+    def test_the_undecided_tab_is_one_list_by_score_then_the_unscored_newest_first(
+        self, browser: _Browser, tmp_path: Path
+    ) -> None:
+        dom = _dom(browser, tmp_path, build_html_review(_rows(), _summary()), "undecided")
 
         timeline = _panel(dom, "all")
         flat = _flat_section(timeline)
@@ -191,7 +316,9 @@ class BrowserTests:
         # The decided book stays under its date, where the filter hides it.
         assert _date_sections(timeline) == [(RUN_DATE, ["Newer Decided"]), (OLDER, []), (OLDEST, [])]
 
-    def test_priority_d_books_close_the_undecided_list_whatever_their_score(self, tmp_path: Path) -> None:
+    def test_priority_d_books_close_the_undecided_list_whatever_their_score(
+        self, browser: _Browser, tmp_path: Path
+    ) -> None:
         rows = [
             *_rows(),
             _row(7, "Newer Risky Top", RUN_DATE, 4.0, priority="D"),
@@ -199,7 +326,7 @@ class BrowserTests:
             _row(9, "Oldest Risky Low", OLDEST, 1.0, priority="D"),
         ]
 
-        flat = _flat_section(_panel(_dom(tmp_path, build_html_review(rows, _summary()), "undecided"), "all"))
+        flat = _flat_section(_panel(_dom(browser, tmp_path, build_html_review(rows, _summary()), "undecided"), "all"))
 
         assert flat is not None
         assert _titles(flat) == [
@@ -213,10 +340,12 @@ class BrowserTests:
             "Older Risky Unscored",
         ]
 
-    def test_opening_the_timeline_again_puts_every_book_back_under_its_date(self, tmp_path: Path) -> None:
+    def test_opening_the_timeline_again_puts_every_book_back_under_its_date(
+        self, browser: _Browser, tmp_path: Path
+    ) -> None:
         html = build_html_review(_rows(), _summary())
 
-        timeline = _panel(_dom(tmp_path, html, "undecided", then_click="all"), "all")
+        timeline = _panel(_dom(browser, tmp_path, html, "undecided", then_click="all"), "all")
 
         assert "data-flat" not in timeline[: timeline.index(">")]
         flat = _flat_section(timeline)
@@ -227,12 +356,14 @@ class BrowserTests:
             (OLDEST, ["Oldest Unscored", "Oldest Low"]),
         ]
 
-    def test_the_timeline_and_an_old_decided_tab_link_never_use_the_list(self, tmp_path: Path) -> None:
+    def test_the_timeline_and_an_old_decided_tab_link_never_use_the_list(
+        self, browser: _Browser, tmp_path: Path
+    ) -> None:
         html = build_html_review(_rows(), _summary())
 
         # The "decided" tab is gone (2026-11-19); a saved link to it opens the full timeline.
         for tab in ("all", "decided"):
-            timeline = _panel(_dom(tmp_path / tab, html, tab), "all")
+            timeline = _panel(_dom(browser, tmp_path / tab, html, tab), "all")
             flat = _flat_section(timeline)
             assert flat is not None and _titles(flat) == [], tab
             assert sum(len(titles) for _day, titles in _date_sections(timeline)) == 6, tab

@@ -31,6 +31,7 @@ from autoscout.doctor import DoctorReport
 from autoscout.doctor import DoctorSeams
 from autoscout.doctor import diagnose
 from autoscout.doctor import exit_code_for
+from autoscout.doctor import opencode_cli_line
 from autoscout.doctor_repairs import _render_russian_report as _repairs_russian
 from autoscout.doctor_repairs import _russian_repair_name
 from autoscout.doctor_repairs import run_repairs
@@ -212,16 +213,8 @@ def _default_workflow_runner(
     Anything it prints to the *current* stdout lands in the throwaway buffer
     below and never reaches the editor.
     """
-    from autoscout.weekly_workflow import bind_editorial_fit_shadow
-    from autoscout.weekly_workflow import bind_isbn_completion
-    from autoscout.weekly_workflow import bind_kirkus_precollection
-    from autoscout.weekly_workflow import bind_original_edition_completion
-    from autoscout.weekly_workflow import bind_pm_logline
-    from autoscout.weekly_workflow import bind_pm_precollection
-    from autoscout.weekly_workflow import bind_pw_precollection
-    from autoscout.weekly_workflow import bind_russian_edition_completion
     from autoscout.weekly_workflow import bind_snapshot_progress_printer
-    from autoscout.weekly_workflow import bind_work_age_completion
+    from autoscout.weekly_workflow import bind_weekly_stages
     from autoscout.weekly_workflow import run_weekly_workflow
     from autoscout.weekly_workflow import weekly_adapters
 
@@ -239,15 +232,7 @@ def _default_workflow_runner(
         extraction_progress=extraction_progress,
     )
     bind_snapshot_progress_printer(adapters, snapshot_progress)
-    bind_editorial_fit_shadow(adapters)
-    bind_isbn_completion(adapters)
-    bind_original_edition_completion(adapters)
-    bind_work_age_completion(adapters)
-    bind_russian_edition_completion(adapters)
-    bind_kirkus_precollection(adapters)
-    bind_pm_precollection(adapters)
-    bind_pm_logline(adapters)
-    bind_pw_precollection(adapters)
+    bind_weekly_stages(adapters)
 
     buf = io.StringIO()
     with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
@@ -490,7 +475,8 @@ def render_recovery_russian(
 ) -> str:
     """Produce concise Russian editor output from a RecoveryReport.
 
-    Preview: diagnosis verdict line, plan.summary, plan.confirmation_question.
+    Preview: diagnosis verdict line, plan.summary, the missing-OpenCode line when a resume
+    is offered without that CLI (#1245), plan.confirmation_question.
     Apply RESUME_WEEKLY: reuse ``render_workflow_result`` (→ includes results-saved evidence
     and intervention on failure).
     Apply COMPLETE_LOCALLY: reuse ``_repairs_russian``.
@@ -516,6 +502,9 @@ def render_recovery_russian(
         summary = plan.get("summary", "")
         if summary:
             lines.append(summary)
+        facts = diagnosis.get("facts") or {}
+        if action == RecoveryAction.RESUME_WEEKLY.value and isinstance(facts.get("opencode_cli"), dict):
+            lines.append(opencode_cli_line())
         question = plan.get("confirmation_question", "")
         if question:
             lines.append(question)

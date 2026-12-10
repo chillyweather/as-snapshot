@@ -15,8 +15,8 @@ whole file:
   one.
 
 A row that does not resolve to exactly one candidate fails the whole batch,
-and so does a row whose status, note or dimensions the single command would
-refuse; every failing row is named and nothing is staged. A refused call
+and so does a row whose status, note, dimensions or return date the single
+command would refuse; every failing row is named and nothing is staged. A refused call
 creates nothing: everything is checked outside any store transaction first.
 
 A confirmed batch whose rows already end the pending rows is refused, so a
@@ -36,10 +36,13 @@ from typing import Any
 
 from autoscout.editor_decisions import DECISION_DATE_COLUMN
 from autoscout.editor_decisions import EDITOR_STATUSES
+from autoscout.editor_decisions import parse_return_date
+from autoscout.editor_decisions import return_date_problem
 from autoscout.editor_feedback import KnownCandidates
 from autoscout.editor_feedback import canonical_editor_status
 from autoscout.editor_feedback import print_feedback_preview
 from autoscout.editor_feedback import review_statuses
+from autoscout.editor_feedback import saved_return_dates
 from autoscout.editor_feedback import staged_feedback_row
 from autoscout.feedback_dimensions import DIMENSION_ATTRS
 from autoscout.feedback_dimensions import FeedbackDimensionError
@@ -54,8 +57,9 @@ from autoscout.state_store import open_state_store
 
 IDENTIFIER_FIELDS = ("identity_key", "candidate_id")
 # The fields a decision may carry: an identifier, the status, the verbatim
-# note, and the structured dimensions under their record-feedback flag names.
-DECISION_FIELDS = frozenset({*IDENTIFIER_FIELDS, "status", "note", *DIMENSION_ATTRS.values()})
+# note, the structured dimensions under their record-feedback flag names, and
+# the return date of a maybe_watch decision (#1203).
+DECISION_FIELDS = frozenset({*IDENTIFIER_FIELDS, "status", "note", "return_date", *DIMENSION_ATTRS.values()})
 # The exit codes: an unreadable decisions file is an input error, as in
 # resolve-review-rows; a refused batch is 1 and its preview 3.
 REFUSED_EXIT = 1
@@ -77,6 +81,8 @@ class Decision:
     status: str
     note: str
     dimensions: dict[str, str]
+    # The ISO return day, or "" for none.
+    return_date: str = ""
 
 
 @dataclass(frozen=True)
@@ -129,6 +135,10 @@ def _validated(number: int, raw: dict[str, Any]) -> tuple[Decision | None, list[
     status = canonical_editor_status(texts["status"])
     if not status:
         problems.append(f"unsupported_status={texts['status']}")
+    else:
+        problem = return_date_problem(status, texts["return_date"])
+        if problem:
+            problems.append(problem)
     try:
         dimensions = canonical_dimensions_from_raw({name: texts[attr] for name, attr in DIMENSION_ATTRS.items()})
         validate_note_dimensions(texts["note"], dimensions)
@@ -145,6 +155,7 @@ def _validated(number: int, raw: dict[str, Any]) -> tuple[Decision | None, list[
             status=status,
             note=texts["note"],
             dimensions=dimensions,
+            return_date=parse_return_date(texts["return_date"]) or "",
         ),
         [],
     )
@@ -226,13 +237,19 @@ def _resolve(
 
 
 def payload_digest(resolved: list[ResolvedDecision]) -> str:
-    """The SHA-256 of what the batch stages: per row, in order, the resolved identity key, status, note and dimensions."""
+    """The SHA-256 of what the batch stages: per row, in order, the resolved identity key, status, note,
+    dimensions and return date.
+
+    A row without a return date leaves it out, so its digest is the one an
+    earlier version printed for the same row.
+    """
     payload = [
         {
             "identity_key": item.identity_key,
             "status": item.decision.status,
             "note": item.decision.note,
             "dimensions": item.decision.dimensions,
+            **({"return_date": item.decision.return_date} if item.decision.return_date else {}),
         }
         for item in resolved
     ]
@@ -272,7 +289,13 @@ def _already_staged(pending: list[Any], staged: list[dict[str, Any]]) -> bool:
 
 
 def _print_preview(resolved: list[ResolvedDecision], known: KnownCandidates, store: StateStore, digest: str) -> None:
+    """Print the preview; each row's date is compared with what the rows before it leave.
+
+    Two rows may name the same book, so the saved date advances row by row: a
+    ``maybe_watch`` with a date leaves that date, any other decision leaves none.
+    """
     statuses = review_statuses(store)
+    dates = saved_return_dates(store)
     print("confirmation_required=true")
     print(f"batch_rows={len(resolved)}")
     for status, count in sorted(Counter(item.decision.status for item in resolved).items()):
@@ -291,7 +314,10 @@ def _print_preview(resolved: list[ResolvedDecision], known: KnownCandidates, sto
             item.decision.note,
             item.decision.dimensions,
             statuses.get(item.identity_key, ""),
+            item.decision.return_date,
+            dates.get(item.identity_key, ""),
         )
+        dates[item.identity_key] = item.decision.return_date
     print("action=stage_pending_feedback")
     print(f"hint=re-run with --confirmed-by-editor --digest {digest} to apply")
 
@@ -344,7 +370,12 @@ def record_feedback_batch(
         pending = store.read(Collection.PENDING_EDITOR_ROWS)
         staged = [
             staged_feedback_row(
-                item.identity_key, item.decision.status, item.decision.note, item.decision.dimensions, known
+                item.identity_key,
+                item.decision.status,
+                item.decision.note,
+                item.decision.dimensions,
+                known,
+                item.decision.return_date,
             )
             for item in resolved
         ]

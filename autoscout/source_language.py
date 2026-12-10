@@ -16,6 +16,7 @@ from collections.abc import Mapping
 from typing import Any
 
 ENGLISH_LANGUAGE_NAMES = frozenset({"en", "english"})
+SPANISH_LANGUAGE_NAMES = frozenset({"es", "spanish"})
 
 #: Required English helper fields shared by every contract family.
 ENGLISH_HELPER_REQUIRED_FIELDS: tuple[str, ...] = (
@@ -64,6 +65,11 @@ def is_english_language(language: object) -> bool:
     :func:`requires_english_helper_fields` enforces that.
     """
     return str(language).strip().casefold() in ENGLISH_LANGUAGE_NAMES
+
+
+def is_spanish_language(language: object) -> bool:
+    """Return whether one raw language value names Spanish, read as :func:`is_english_language` reads English."""
+    return str(language).strip().casefold() in SPANISH_LANGUAGE_NAMES
 
 
 def requires_english_helper_fields(source: Mapping[str, Any]) -> bool:

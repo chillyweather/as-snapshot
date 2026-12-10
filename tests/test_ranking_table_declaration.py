@@ -10,12 +10,11 @@ absent language reads as English and would silently drop the translation rule.
 from __future__ import annotations
 
 import argparse
-import subprocess
-import sys
 from pathlib import Path
 from typing import Any
 
 import pytest
+from cli_support import run_cli
 
 from autoscout.cli.onboarding import add_ranking_table_arguments
 from autoscout.config import validate_config
@@ -53,6 +52,8 @@ def test_detail_route_fields_are_derived_from_the_canonical_schema() -> None:
         "ranking_detail_max_pages",
         # Issue #1163: the bounded number of detail pages a capture may lose.
         "ranking_detail_max_failed_pages",
+        # Issue #1281: the capture budget one detail page earns.
+        "ranking_detail_page_allowance_seconds",
     }
     expected_kinds = {
         "ranking_detail_link_selector": "string",
@@ -67,6 +68,7 @@ def test_detail_route_fields_are_derived_from_the_canonical_schema() -> None:
         "ranking_detail_category_allowlist": "list",
         "ranking_detail_max_pages": "int",
         "ranking_detail_max_failed_pages": "int",
+        "ranking_detail_page_allowance_seconds": "int",
     }
     specs = {spec.name: spec for spec in RANKING_TABLE_FIELD_SPECS if spec.detail_route}
     assert set(RANKING_DETAIL_CONFIG_FIELDS) == expected_fields
@@ -155,13 +157,7 @@ def test_every_operator_parser_declares_the_flag_as_a_boolean(subcommand: str) -
     copy, so the flag stayed string-typed on one path. A boolean option carries
     no metavar in the usage text; a string-typed one does.
     """
-    completed = subprocess.run(
-        [sys.executable, "-m", "autoscout", subcommand, "--help"],
-        capture_output=True,
-        text=True,
-        check=True,
-        cwd=Path(__file__).resolve().parent.parent,
-    )
+    completed = run_cli(subcommand, "--help", cwd=Path(__file__).resolve().parent.parent, check=True)
     assert "--metadata-ranking-table" in completed.stdout
     assert "--metadata-ranking-table METADATA_RANKING_TABLE" not in completed.stdout
 

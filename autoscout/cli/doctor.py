@@ -157,7 +157,10 @@ def _doctor_command(
         return exit_code
 
     # ── Read-only diagnostics (unchanged #317 behavior) ───────────────────
-    report = diagnose(config_path, output_dir, state_dir)
+    from autoscout.doctor import DoctorSeams
+    from autoscout.doctor import housedb_doctor_check
+
+    report = diagnose(config_path, output_dir, state_dir, seams=DoctorSeams(housedb_check=housedb_doctor_check))
     exit_code = exit_code_for(report)
 
     if json_only:

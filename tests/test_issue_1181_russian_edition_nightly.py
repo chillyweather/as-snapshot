@@ -7,6 +7,7 @@ built responses, the model a fake matcher, and the State Store is seeded.
 from __future__ import annotations
 
 import contextlib
+import functools
 import json
 import time
 from datetime import date
@@ -149,6 +150,7 @@ def _stage(fetcher: FakeFetcher, matcher: Any = None, clock: FakeClock | None = 
     return ProductionRussianEditionCompletionStage(
         fetcher_factory=lambda: fetcher,
         matcher_factory=lambda: matcher if matcher is not None else TitleMatcher(),
+        proposer_factory=lambda: None,
         monotonic=clock,
         sleeper=clock.sleep,
     )
@@ -642,14 +644,24 @@ class _SlowMatcher(TitleMatcher):
             if payload["status"] == "running" and payload["elapsed_seconds"] >= self.clock.now - started - 1:
                 self.refreshed_during_call = True
                 break
-            time.sleep(0.05)
-        # Many more keepalive slices pass at the same moment of the run's clock.
-        time.sleep(1.0)
+            time.sleep(0.005)
+        # Many more keepalive slices pass at the same moment of the run's clock: ten at the test's tick.
+        time.sleep(10 * SHORT_KEEPALIVE_TICK)
         self.presented_during_call = len(self.presented) - before
         return super().match(items, timeout=timeout)
 
 
-def test_the_snapshot_is_refreshed_during_a_long_model_call_without_more_heartbeat_lines(tmp_path):
+# The keepalive slice of the long-call test: the matcher's own tick_seconds, shorter than the production quarter
+# second, so its slices pass in a fraction of the time (#1341).
+SHORT_KEEPALIVE_TICK = 0.01
+
+
+def test_the_snapshot_is_refreshed_during_a_long_model_call_without_more_heartbeat_lines(tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        russian_edition_completion,
+        "_KeptAliveMatcher",
+        functools.partial(russian_edition_completion._KeptAliveMatcher, tick_seconds=SHORT_KEEPALIVE_TICK),
+    )
     state_dir, output_dir = _two_books(tmp_path)
     clock = FakeClock()
     presented: list[dict[str, Any]] = []
@@ -1216,7 +1228,15 @@ def test_the_command_says_when_the_report_file_was_not_written(tmp_path, capsys,
         "autoscout.russian_edition_completion.LiveSourceFetcher", lambda: FakeFetcher(recorded("why-we-sleep"))
     )
     monkeypatch.setattr("autoscout.russian_edition_completion.CodexSameWorkMatcher", TitleMatcher)
-    monkeypatch.setattr("autoscout.russian_edition_completion.time.sleep", lambda seconds: None)
+    monkeypatch.setattr("autoscout.russian_edition_completion.CodexAuthorSpellingProposer", lambda: None)
+    monkeypatch.setattr("time.sleep", lambda seconds: None)
+    # The pass's sleeper defaults to the real time.sleep, bound before the line above: the command's pause between
+    # two requests to one source is skipped through the pass's own sleeper parameter (#1341).
+    monkeypatch.setattr(
+        russian_edition_completion,
+        "run_russian_edition_completion",
+        functools.partial(russian_edition_completion.run_russian_edition_completion, sleeper=lambda seconds: None),
+    )
     original_write = learned_field_completion.write_json
 
     def failing_report_write(path: Path, data: Any) -> None:
@@ -1246,7 +1266,15 @@ def test_the_command_says_nothing_about_a_report_file_that_was_written(tmp_path,
         "autoscout.russian_edition_completion.LiveSourceFetcher", lambda: FakeFetcher(recorded("why-we-sleep"))
     )
     monkeypatch.setattr("autoscout.russian_edition_completion.CodexSameWorkMatcher", TitleMatcher)
-    monkeypatch.setattr("autoscout.russian_edition_completion.time.sleep", lambda seconds: None)
+    monkeypatch.setattr("autoscout.russian_edition_completion.CodexAuthorSpellingProposer", lambda: None)
+    monkeypatch.setattr("time.sleep", lambda seconds: None)
+    # The pass's sleeper defaults to the real time.sleep, bound before the line above: the command's pause between
+    # two requests to one source is skipped through the pass's own sleeper parameter (#1341).
+    monkeypatch.setattr(
+        russian_edition_completion,
+        "run_russian_edition_completion",
+        functools.partial(russian_edition_completion.run_russian_edition_completion, sleeper=lambda seconds: None),
+    )
     arguments = ["complete-russian-editions", "--state-dir", str(state_dir), "--output-dir", str(output_dir)]
 
     assert main([*arguments, "--run-date", TODAY, "--skip-source", "wikidata", "--apply"]) == 0

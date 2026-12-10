@@ -19,13 +19,15 @@ from autoscout import pw_issue_capture
 from autoscout.artifact_freshness import ArtifactFreshness
 from autoscout.artifact_freshness import is_stale_artifact_freshness
 from autoscout.artifact_freshness import normalized_artifact_freshness
-from autoscout.capture_bounds import DEFAULT_CAPTURE_MAX_RESPONSE_BYTES
 from autoscout.capture_bounds import CaptureKind
 from autoscout.capture_bounds import CaptureWriteError
 from autoscout.capture_bounds import retain_ranking_detail_pages
+from autoscout.capture_bounds import source_capture_limit
 from autoscout.capture_bounds import write_bounded_capture
 from autoscout.capture_deadline import CAPTURE_DEADLINE_KEY
 from autoscout.capture_deadline import CaptureDeadline
+from autoscout.client_stack import FIRST_REQUEST_FIELD
+from autoscout.client_stack import SOURCE_REACHED_FIELD
 from autoscout.collection_schedule import CARRIED_FROM_FIELD
 from autoscout.collection_schedule import CARRIED_FROM_NOTHING
 from autoscout.collection_schedule import CARRIED_FROM_PREVIOUS_OUTPUT
@@ -43,8 +45,15 @@ from autoscout.collection_schedule import not_due_source_entry
 from autoscout.collection_schedule import source_check_frequency
 from autoscout.config import resolve_weekly_portfolio
 from autoscout.helper_metadata import load_helper_metadata
+from autoscout.host_policy import capped_entry_for_url
 from autoscout.json_io import read_json
 from autoscout.json_io import write_json
+from autoscout.list_page_run import LIST_PAGES_CAPTURE_FIELD
+from autoscout.list_page_run import ListPageRunError
+from autoscout.list_page_run import retained_run_fields
+from autoscout.page_category_allowlist import REASON_UNUSABLE_DECLARATION
+from autoscout.page_category_allowlist import carried_mentions_in_declared_categories
+from autoscout.page_category_allowlist import validate_declaration as validate_page_category_declaration
 from autoscout.progress_snapshot import PROGRESS_HEARTBEAT_INTERVAL_SECONDS
 from autoscout.progress_snapshot import ProgressSnapshotFailureRecorder
 from autoscout.progress_snapshot import ProgressSnapshotPresentation
@@ -70,8 +79,14 @@ from autoscout.source_collectors import configured_source_page
 from autoscout.source_collectors import extraction_contract
 from autoscout.source_collectors import fetch_agent_source_page
 from autoscout.source_collectors import registered_extraction_methods
+from autoscout.source_collectors.agent_fetch import HOST_WAIT_EXCEEDS_ALLOWANCE_STATUS
+from autoscout.source_collectors.agent_fetch import admitted_responses_released
+from autoscout.source_collectors.agent_fetch import forget_host_refusals
+from autoscout.source_collectors.agent_model_input import clean_ranking_capture
+from autoscout.source_collectors.agent_model_input import cleans_ranking_rows
 from autoscout.source_collectors.base import SEEN_ITEM_INDEX_FAMILIES
 from autoscout.source_collectors.base import contract_family
+from autoscout.source_collectors.base import retained_award_page
 from autoscout.source_contribution import zero_contribution_outcome
 from autoscout.source_mentions import SourceMention
 from autoscout.source_metadata import declared_source_metadata
@@ -83,6 +98,7 @@ from autoscout.source_page_identity import amazon_charts_dated_url_matches
 from autoscout.source_page_identity import attach_ranking_row_diagnostics
 from autoscout.source_page_identity import between_editions_reason
 from autoscout.source_page_identity import incomplete_ranking_debug_for_page
+from autoscout.source_page_identity import page_shape_failure_status
 from autoscout.source_page_identity import ranking_freshness_declared
 from autoscout.source_page_identity import validate_page_shape
 from autoscout.source_page_identity import validate_ranking_detail_pages
@@ -464,7 +480,9 @@ class SourceCollection:
                 ]
                 carried_from = CARRIED_FROM_PREVIOUS_OUTPUT if original else CARRIED_FROM_NOTHING
                 list_date = str(original[0].get("source_check_date", "")) if original else ""
-            carried = carried_forward_mentions(original, name, self.run_date)
+            carried = carried_mentions_in_declared_categories(
+                carried_forward_mentions(original, name, self.run_date), source
+            )
             result.source_mentions.extend(carried)
             run = source_run_record(
                 source,
@@ -520,6 +538,11 @@ def _with_extraction_retry_evidence(
 
 
 def source_candidates(config_path: Path, output_dir: Path, source: dict[str, Any], run_date: str) -> CollectorResult:
+    declaration_error = validate_page_category_declaration(source)
+    if declaration_error:
+        raise CollectorRunError(
+            declaration_error, status="failed", debug_metadata={"safe_failure_status": REASON_UNUSABLE_DECLARATION}
+        )
     candidates = list(source.get("fixture_candidates", []))
     raw_mention_count = len(candidates)
     valid_mention_count = len(candidates)
@@ -946,6 +969,7 @@ def _validate_page_shape(
         "ipc-top40-csv",
         "perlentaucher-daily-digest",
         "kirkus-coming-soon",
+        "json-book-list",
     }:
         from autoscout.source_collectors.base import validate_extraction_page_identity
 
@@ -996,6 +1020,16 @@ def codex_capture_filename(source: dict[str, Any]) -> str:
     slug = _source_name_slug(str(source.get("name", "unnamed-source")))
     url_hash = _source_url_hash(str(source.get("url", "")))
     return f"codex-capture-{slug}{'-' + url_hash if url_hash else ''}.json"
+
+
+def extractor_input_filename(source: dict[str, Any]) -> str:
+    """Name the file an extractor reads: the capture, or its derived copy with clean rows (Issue #1277).
+
+    The copy is ignored by git and its name matches no ``codex-capture-*``
+    glob, so nothing else reads it as evidence.
+    """
+    capture = codex_capture_filename(source)
+    return f"extractor-input-{capture.removeprefix('codex-capture-')}" if cleans_ranking_rows(source) else capture
 
 
 def codex_helper_metadata_filename(source: dict[str, Any]) -> str:
@@ -1080,9 +1114,12 @@ def codex_source_page(
 # Capture-attempt failures that one retry may follow (issue #1005).  A socket or
 # per-source deadline timeout is retried with the larger retry ceiling; a 429
 # that names a Retry-After inside the stage budget is retried after that wait.
+# A Web Door pause the source's allowance can no longer pay is the same source
+# running out of its allowance, one pause earlier, and is retried the same way
+# (#1395).
 RETRY_CLASS_TIMEOUT = "timeout"
 RETRY_CLASS_RATE_LIMITED = "rate_limited"
-_RETRYABLE_TIMEOUT_STATUSES = frozenset({"capture_deadline", "request_timeout"})
+_RETRYABLE_TIMEOUT_STATUSES = frozenset({"capture_deadline", "request_timeout", HOST_WAIT_EXCEEDS_ALLOWANCE_STATUS})
 
 
 @dataclass
@@ -1137,7 +1174,26 @@ def _attempt_evidence(
     }
     if waited_seconds is not None:
         evidence["waited_seconds"] = round(waited_seconds, 3)
+    if FIRST_REQUEST_FIELD in debug:
+        evidence[FIRST_REQUEST_FIELD] = debug[FIRST_REQUEST_FIELD] is True
     return evidence
+
+
+def _keep_first_request_marker(first: _SourceCaptureResult, retry: _SourceCaptureResult) -> None:
+    """Make a failed retry's run say whether it was refused before anything got through (#1247).
+
+    The run's marker is True only when the retry's own marker is True and the
+    first attempt's debug says explicitly that no request to the source got
+    through before it failed. Otherwise a retry that carries the marker has
+    it set False, and a retry that carries none leaves the run without it. A
+    succeeded retry is untouched. Each attempt's evidence keeps its own raw
+    marker.
+    """
+    debug = retry.run.get("debug_metadata")
+    if not isinstance(debug, dict) or not debug.get("safe_failure_status") or FIRST_REQUEST_FIELD not in debug:
+        return
+    first_debug = first.run.get("debug_metadata") or {}
+    debug[FIRST_REQUEST_FIELD] = debug[FIRST_REQUEST_FIELD] is True and first_debug.get(SOURCE_REACHED_FIELD) is False
 
 
 def _capture_source_attempt(
@@ -1213,7 +1269,9 @@ def _capture_source_attempt(
         # still left.
         allowance_seconds = min(capture_source_allowance_for(source, socket_timeout_seconds), remaining)
         bounded_source["timeout_seconds"] = socket_timeout_seconds
-        bounded_source[CAPTURE_DEADLINE_KEY] = CaptureDeadline.starting_at(started, allowance_seconds, monotonic)
+        bounded_source[CAPTURE_DEADLINE_KEY] = CaptureDeadline.starting_at(
+            started, allowance_seconds, monotonic, stage_expires_at=deadline
+        )
         bounded_source["_active_run_date"] = run_date
         helper_metadata = load_helper_metadata(config_path, bounded_source)
         if helper_metadata is not None:
@@ -1304,7 +1362,10 @@ def _capture_source_attempt(
             source_check_date=run_date,
         )
         result = settle(run, counter)
-        if fetch_attempted and live:
+        if fetch_attempted and live and capped_entry_for_url(str(source.get("url", ""))) is None:
+            # A source on a capped Host Policy entry (Amazon) is never retried:
+            # a retry would spend the cap the other sources on it need, or be
+            # refused and hide the real failure (#1393).
             result.retry_class, result.retry_after_seconds = _retry_eligibility(run)
         return result
     except Exception as exc:
@@ -1376,7 +1437,7 @@ def _capture_source_attempt(
     )
     if page_shape_error:
         page_shape_debug = attach_ranking_row_diagnostics(
-            {**page_debug, "safe_failure_status": "page_shape"},
+            {**page_debug, "safe_failure_status": page_shape_failure_status(page_shape_error)},
             str(page_data.get("html", "")),
             source,
             page_shape_error,
@@ -1417,9 +1478,25 @@ def _capture_source_attempt(
             source_check_date=run_date,
         )
         return settle(run, "failed")
+    try:
+        # Issue #1338: an award page is kept only as its heading, year and rows.
+        page_data = retained_award_page(source, page_data, collector_kind="codex-extraction")
+    except CollectorRunError as exc:
+        run = source_run_record(
+            source,
+            "failed",
+            str(exc),
+            0,
+            0,
+            0,
+            debug_metadata={**page_debug, "safe_failure_status": "page_shape"},
+            collection_mode="codex-capture",
+            source_check_date=run_date,
+        )
+        return settle(run, "failed")
 
     capture_filename = codex_capture_filename(source)
-    capture_limit = int(source.get("max_response_bytes", DEFAULT_CAPTURE_MAX_RESPONSE_BYTES))
+    capture_limit = source_capture_limit(source)
     try:
         retained_evidence = RankingPageEvidence.from_mapping(page_data).sanitized(
             rows_max_bytes=capture_limit,
@@ -1466,14 +1543,47 @@ def _capture_source_attempt(
             from autoscout.kirkus_listing import retained_capture_fields as kirkus_capture_fields
 
             capture_data.update(kirkus_capture_fields(page_data, source))
+        if contract_family(source) == "json-book-list":
+            from autoscout.json_book_list import retained_capture_fields as json_book_list_capture_fields
+
+            capture_data.update(json_book_list_capture_fields(page_data, source))
         if "reference_date" in page_data:
             capture_data["reference_date"] = page_data["reference_date"]
+        # Issue #1306: pages 2..n of a declared run travel with page 1, each
+        # sanitized and bounded like page 1, and the file bound grows with them.
+        run_fields = retained_run_fields(page_data, source, capture_limit)
+        capture_data.update(run_fields)
         write_bounded_capture(
             capture_data,
-            max_response_bytes=capture_limit,
+            max_response_bytes=capture_limit * (1 + len(run_fields.get(LIST_PAGES_CAPTURE_FIELD, []))),
             kind=CaptureKind.RANKING,
             destination=output_dir / capture_filename,
         )
+        extractor_input = extractor_input_filename(source)
+        if extractor_input != capture_filename:
+            try:
+                clean_capture = clean_ranking_capture(capture_data, source)
+            except ValueError as exc:
+                raise CaptureWriteError(f"ranking rows could not be cleaned: {exc}") from exc
+            write_bounded_capture(
+                clean_capture,
+                max_response_bytes=capture_limit,
+                kind=CaptureKind.RANKING,
+                destination=output_dir / extractor_input,
+            )
+    except ListPageRunError as exc:
+        run = source_run_record(
+            source,
+            "failed",
+            str(exc),
+            0,
+            0,
+            0,
+            debug_metadata={**page_debug, "safe_failure_status": exc.reason_code},
+            collection_mode="codex-capture",
+            source_check_date=run_date,
+        )
+        return settle(run, "failed")
     except (RankingCaptureError, CaptureWriteError) as exc:
         run = source_run_record(
             source,
@@ -1515,7 +1625,7 @@ def _capture_source_attempt(
         # missing the eligibility fields and entries whose evidence URLs
         # never occurred in the capture, and every mention was dropped
         # by the collector's contract check (Issue #375).
-        "extraction_contract": extraction_contract(source, capture_file=capture_filename),
+        "extraction_contract": extraction_contract(source, capture_file=extractor_input),
         "source_metadata": {
             "access_status": source.get("access_status", ""),
             "notes": source.get("notes", ""),
@@ -1527,6 +1637,9 @@ def _capture_source_attempt(
             **_portable_seen_items_file(config_path, output_dir, source),
         },
     }
+    if extractor_input != capture_filename:
+        # A manual extraction reads this copy; every check keeps reading capture_file (Issue #1277).
+        work_item["extractor_input_file"] = extractor_input
     return settle(run, "captured", "codex-captured", work_item=work_item)
 
 
@@ -1593,6 +1706,8 @@ def prepare_codex_extraction_worklist(
         or (runtime_budget_seconds == 0 and kirkus_mode != "only")
     ):
         raise ValueError("capture runtime budget and per-source timeout must be positive")
+    # A site's refusal of one source stops the others on its capped entry for this capture only (#1393).
+    forget_host_refusals()
     raw_config = read_json(config_path, default={})
     config = resolve_weekly_portfolio(raw_config, config_path) if isinstance(raw_config, dict) else {}
     sources = config.get("sources", [])
@@ -1623,19 +1738,21 @@ def prepare_codex_extraction_worklist(
     capture_snapshot.initial()
 
     def attempt(source: dict[str, Any], index: int, started_at: float, socket_cap: float) -> _SourceCaptureResult:
-        return _capture_source_attempt(
-            source,
-            snapshot_index=index,
-            capture_snapshot=capture_snapshot,
-            config_path=config_path,
-            output_dir=output_dir,
-            run_date=run_date,
-            live=live,
-            monotonic=monotonic,
-            started=started_at,
-            deadline=deadline,
-            socket_cap_seconds=socket_cap,
-        )
+        # A response a collector left open ends its Web Door admission with the attempt (#1395).
+        with admitted_responses_released():
+            return _capture_source_attempt(
+                source,
+                snapshot_index=index,
+                capture_snapshot=capture_snapshot,
+                config_path=config_path,
+                output_dir=output_dir,
+                run_date=run_date,
+                live=live,
+                monotonic=monotonic,
+                started=started_at,
+                deadline=deadline,
+                socket_cap_seconds=socket_cap,
+            )
 
     for source_index, source in enumerate(sources):
         source_started = monotonic()
@@ -1698,6 +1815,7 @@ def prepare_codex_extraction_worklist(
         capture_snapshot.finish(source_index, retry.snapshot_outcome, monotonic())
         retry.retryable = True
         retry.attempts = [*first.attempts, _attempt_evidence(2, retry, waited_seconds=waited)]
+        _keep_first_request_marker(first, retry)
         results[source_index] = retry
 
     source_runs: list[dict[str, Any]] = []

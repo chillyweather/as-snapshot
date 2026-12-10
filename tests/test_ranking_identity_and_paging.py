@@ -31,6 +31,7 @@ from autoscout.source_collectors import model_bounded_page_data
 from autoscout.source_collectors.base import capture_live_response
 from autoscout.source_page_identity import validate_page_shape
 from autoscout.source_probe import run_source_candidate_probe
+from tests.door_fakes import DoorSeam
 
 ROWS_URL = "https://example.test/admin-ajax.php"
 IDENTITY_URL = "https://example.test/book-list/2026-33-adult-nonfiction/"
@@ -152,13 +153,14 @@ WEEKLY_SOURCE = {**BASE, "url": ROWS_URL, "contract_family": "ranking-table"}
 
 
 def _probe(tmp_path: Path, transport: _Transport, metadata: dict[str, Any] | None = None):
-    return run_source_candidate_probe(
-        [ROWS_URL],
-        contract_families=["ranking-table"],
-        contract_metadata=[dict(metadata if metadata is not None else BASE)],
-        ledger_path=tmp_path / "ledger.json",
-        opener=transport,
-    )
+    with pytest.MonkeyPatch.context() as patch:
+        DoorSeam(patch).opener(transport)
+        return run_source_candidate_probe(
+            [ROWS_URL],
+            contract_families=["ranking-table"],
+            contract_metadata=[dict(metadata if metadata is not None else BASE)],
+            ledger_path=tmp_path / "ledger.json",
+        )
 
 
 # -- Identity declaration ---------------------------------------------------
@@ -515,14 +517,14 @@ def test_probe_refuses_wrong_raw_row_count_without_a_detail_route(tmp_path: Path
 
 
 def test_weekly_fetch_rejects_a_non_resolving_declared_identity_selector_at_the_identity_route(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    door_seam: DoorSeam, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     source = {**WEEKLY_SOURCE, "visible_title_selector": ".page-title"}
     transport = _Transport(
         pages=[_Response(200, _envelope(1, 15, True))],
         identity=[_Response(200, _identity_page(), url=IDENTITY_URL)],
     )
-    monkeypatch.setattr("autoscout.source_collectors.urlopen", transport)
+    door_seam.opener(transport)
 
     with pytest.raises(CollectorRunError) as exc_info:
         fetch_agent_source_page(tmp_path / "config.json", tmp_path, source, reference_date=date(2026, 8, 24))
@@ -532,7 +534,7 @@ def test_weekly_fetch_rejects_a_non_resolving_declared_identity_selector_at_the_
 
 
 def test_weekly_fetch_accepts_a_declared_identity_selector_that_resolves_on_the_identity_page(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    door_seam: DoorSeam, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # The declared selector skips the search-overlay heading on its own, so the
     # accepted identity does not depend on the category-matching tolerance.
@@ -544,26 +546,28 @@ def test_weekly_fetch_accepts_a_declared_identity_selector_that_resolves_on_the_
         pages=[_Response(200, _envelope(1, 15, True))],
         identity=[_Response(200, identity_html, url=IDENTITY_URL)],
     )
-    monkeypatch.setattr("autoscout.source_collectors.urlopen", transport)
+    door_seam.opener(transport)
 
     fetch_agent_source_page(tmp_path / "config.json", tmp_path, source, reference_date=date(2026, 8, 24))
 
     assert [method for method, _url in transport.calls] == ["POST", "GET"]
 
 
-def test_weekly_fetch_rejects_wrong_identity_period(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_weekly_fetch_rejects_wrong_identity_period(
+    door_seam: DoorSeam, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     transport = _Transport(
         pages=[_Response(200, _envelope(1, 15, True))],
         identity=[_Response(200, _identity_page(f"2026-34-{CATEGORY}"), url=IDENTITY_URL)],
     )
-    monkeypatch.setattr("autoscout.source_collectors.urlopen", transport)
+    door_seam.opener(transport)
 
     with pytest.raises(CollectorRunError, match="category and period"):
         fetch_agent_source_page(tmp_path / "config.json", tmp_path, WEEKLY_SOURCE, reference_date=date(2026, 8, 24))
 
 
 def test_weekly_fetch_rejects_wrong_raw_row_count_without_detail_route(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    door_seam: DoorSeam, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     source = {
         key: value
@@ -575,14 +579,14 @@ def test_weekly_fetch_rejects_wrong_raw_row_count_without_detail_route(
         pages=[_Response(200, _envelope(1, 15, True))],
         identity=[_Response(200, _identity_page(), url=IDENTITY_URL)],
     )
-    monkeypatch.setattr("autoscout.source_collectors.urlopen", transport)
+    door_seam.opener(transport)
 
     with pytest.raises(CollectorRunError, match="expected exactly 26"):
         fetch_agent_source_page(tmp_path / "config.json", tmp_path, source, reference_date=date(2026, 8, 24))
 
 
 def test_weekly_fetch_rejects_semantically_repeated_pages_before_identity_get(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    door_seam: DoorSeam, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     first_html = '<div class="row" data-cache="first"><a href="/book-1">Book 1</a></div>'
     second_html = '<div data-cache="second" class="row"><a href="/book-1"> Book 1 </a></div>'
@@ -592,7 +596,7 @@ def test_weekly_fetch_rejects_semantically_repeated_pages_before_identity_get(
             _Response(200, json.dumps({"html": second_html, "last": True}).encode()),
         ]
     )
-    monkeypatch.setattr("autoscout.source_collectors.urlopen", transport)
+    door_seam.opener(transport)
 
     with pytest.raises(CollectorRunError, match="repeated"):
         fetch_agent_source_page(tmp_path / "config.json", tmp_path, WEEKLY_SOURCE)
@@ -600,13 +604,13 @@ def test_weekly_fetch_rejects_semantically_repeated_pages_before_identity_get(
 
 
 def test_weekly_fetch_joins_rows_and_keeps_identity_html_separate(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    door_seam: DoorSeam, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     transport = _Transport(
         pages=[_Response(200, _envelope(1, 15, False)), _Response(200, _envelope(16, 11, True))],
         identity=[_Response(200, _identity_page(), url=IDENTITY_URL)],
     )
-    monkeypatch.setattr("autoscout.source_collectors.urlopen", transport)
+    door_seam.opener(transport)
 
     page, _debug = fetch_agent_source_page(
         tmp_path / "config.json", tmp_path, WEEKLY_SOURCE, reference_date=date(2026, 8, 24)
@@ -664,12 +668,12 @@ def test_capture_writer_refuses_an_oversized_identity_before_writing(tmp_path: P
 
 
 def test_weekly_fetch_keeps_an_undeclared_source_as_one_plain_get(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    door_seam: DoorSeam, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     url = "https://example.test/old-list"
     raw_html = "<html><body><h1>Old list</h1><p>Raw unchanged</p></body></html>"
     transport = _PlainGetTransport(_Response(200, raw_html.encode(), url=url))
-    monkeypatch.setattr("autoscout.source_collectors.urlopen", transport)
+    door_seam.opener(transport)
 
     page, _debug = fetch_agent_source_page(tmp_path / "config.json", tmp_path, {"url": url})
 
@@ -679,12 +683,12 @@ def test_weekly_fetch_keeps_an_undeclared_source_as_one_plain_get(
 
 
 def test_weekly_fetch_preserves_undeclared_get_body_for_a_non_http_error_status(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    door_seam: DoorSeam, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     url = "https://example.test/old-list"
     raw_html = "<html><body><h1>Old list</h1><p>503 body</p></body></html>"
     transport = _PlainGetTransport(_Response(503, raw_html.encode(), url=url))
-    monkeypatch.setattr("autoscout.source_collectors.urlopen", transport)
+    door_seam.opener(transport)
 
     page, _debug = fetch_agent_source_page(tmp_path / "config.json", tmp_path, {"url": url})
 
@@ -692,10 +696,10 @@ def test_weekly_fetch_preserves_undeclared_get_body_for_a_non_http_error_status(
 
 
 def test_weekly_fetch_refuses_a_declared_ranking_response_status_503(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    door_seam: DoorSeam, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     transport = _Transport(pages=[_Response(503)], identity=[])
-    monkeypatch.setattr("autoscout.source_collectors.urlopen", transport)
+    door_seam.opener(transport)
 
     with pytest.raises(CollectorRunError, match="HTTP 503"):
         fetch_agent_source_page(tmp_path / "config.json", tmp_path, WEEKLY_SOURCE)
@@ -719,10 +723,10 @@ def test_model_bounded_ranking_data_keeps_identity_html_separate() -> None:
 
 
 def test_weekly_fetch_refuses_incomplete_paging_before_identity_get(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    door_seam: DoorSeam, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     transport = _Transport(pages=[_Response(200, _envelope(index * 2 + 1, 2, False)) for index in range(4)])
-    monkeypatch.setattr("autoscout.source_collectors.urlopen", transport)
+    door_seam.opener(transport)
 
     with pytest.raises(CollectorRunError, match="max_pages=4"):
         fetch_agent_source_page(tmp_path / "config.json", tmp_path, WEEKLY_SOURCE, reference_date=date(2026, 8, 24))
@@ -755,19 +759,20 @@ def test_an_identity_redirect_to_another_target_is_rejected(tmp_path: Path) -> N
 
 
 def test_probe_rejects_a_non_resolving_declared_identity_selector_at_the_identity_route(
+    door_seam: DoorSeam,
     tmp_path: Path,
 ) -> None:
     transport = _Transport(
         pages=[_Response(200, _envelope(1, 15, True))],
         identity=[_Response(200, _identity_page(), url=IDENTITY_URL)],
     )
+    door_seam.opener(transport)
     report, code = run_source_candidate_probe(
         [ROWS_URL],
         visible_title_selectors=[".page-title"],
         contract_families=["ranking-table"],
         contract_metadata=[{**BASE, "visible_title_selector": ".metadata-title"}],
         ledger_path=tmp_path / "ledger.json",
-        opener=transport,
     )
 
     result = report["candidates"][0]
@@ -779,6 +784,7 @@ def test_probe_rejects_a_non_resolving_declared_identity_selector_at_the_identit
 
 
 def test_probe_accepts_a_declared_identity_selector_that_resolves_on_the_identity_page(
+    door_seam: DoorSeam,
     tmp_path: Path,
 ) -> None:
     identity_html = f'<html><body><h1 class="page-title">2026-33-{CATEGORY}</h1></body></html>'.encode()
@@ -786,13 +792,13 @@ def test_probe_accepts_a_declared_identity_selector_that_resolves_on_the_identit
         pages=[_Response(200, _envelope(1, 15, True))],
         identity=[_Response(200, identity_html, url=IDENTITY_URL)],
     )
+    door_seam.opener(transport)
     report, code = run_source_candidate_probe(
         [ROWS_URL],
         visible_title_selectors=[".page-title"],
         contract_families=["ranking-table"],
         contract_metadata=[{**BASE, "visible_title_selector": ".metadata-title"}],
         ledger_path=tmp_path / "ledger.json",
-        opener=transport,
     )
 
     result = report["candidates"][0]

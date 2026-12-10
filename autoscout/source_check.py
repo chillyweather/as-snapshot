@@ -15,14 +15,47 @@ from collections.abc import Mapping
 from datetime import date
 from pathlib import Path
 
+from autoscout.client_stack import SOURCE_REACHED_FIELD
+from autoscout.client_stack import refusal_note
 from autoscout.json_io import read_json
 from autoscout.json_io import write_json
+from autoscout.list_page_run import FAILURE_WEB_DOOR_REFUSED
 from autoscout.source_collection import prepare_codex_extraction_worklist
+from autoscout.source_collectors.agent_fetch import HOST_REFUSED_EARLIER_STATUS
 
 # Statuses that mean "the source needs attention", as opposed to healthy
 # ("codex-captured", "precollected") or deliberately not collected
 # ("inactive", "skipped", "ignored").
 _FAILURE_STATUSES = {"failed"}
+
+# Web Door refusals about this machine or this moment, not about the source
+# (#1393): reported as skipped with these reasons when nothing was sent. Every
+# other door refusal, and the same refusals in the weekly run, stay failures.
+_MOMENT_REFUSAL_REASONS = {
+    "run_server_only": "not checked here: this source is checked only on the run server",
+    "cap_used_up": "not checked now: the host's request cap is used up",
+}
+
+
+# The door's refusal of a source's own request, and of a page run's lease (#1389).
+_DOOR_REFUSAL_STATUSES = frozenset({"web_door_refused", FAILURE_WEB_DOOR_REFUSED})
+
+# A source not requested because its host refused another source of this
+# check (``host_refused_earlier``): raised before any request, so nothing was sent.
+_REFUSED_EARLIER_REASON = "not checked: the host refused another source in this check, so this one was not requested"
+
+
+def _moment_refusal_reason(run: Mapping[str, object]) -> str | None:
+    """The skip reason of a source refused for this machine or moment with nothing sent, or None."""
+    debug = run.get("debug_metadata")
+    if run.get("status") != "failed" or not isinstance(debug, Mapping):
+        return None
+    if debug.get("safe_failure_status") == HOST_REFUSED_EARLIER_STATUS:
+        return _REFUSED_EARLIER_REASON
+    if debug.get("safe_failure_status") not in _DOOR_REFUSAL_STATUSES or debug.get(SOURCE_REACHED_FIELD) is not False:
+        return None
+    return _MOMENT_REFUSAL_REASONS.get(str(debug.get("web_door_reason_code", "")))
+
 
 # Maximum rank tokens rendered inline in the per-source verdict line, so a
 # short ranking page stays diagnosable after its capture is discarded
@@ -97,7 +130,12 @@ def check_sources(
 
     Returns 1 when any source failed the capture pass, 0 otherwise. Skipped,
     inactive, and ignored sources are reported but are not failures — they
-    are deliberate configuration states.
+    are deliberate configuration states. A source the Web Door refused with
+    nothing sent because this machine is not the run server
+    (``run_server_only``) or the host's cap has no room now (``cap_used_up``)
+    is reported as skipped with its reason, not as failed, and so is a
+    source not requested because its host refused another source of the
+    check (``host_refused_earlier``) (#1393).
     """
     config = read_json(config_path, default={})
     run_date = _probe_reference_date(config, live=live, effective_date=effective_date)
@@ -117,12 +155,21 @@ def check_sources(
     status_counts: dict[str, int] = {}
     for run in worklist.source_runs:
         status = str(run.get("status", "unknown"))
+        moment_reason = _moment_refusal_reason(run)
+        if moment_reason is not None:
+            status = "skipped"
         status_counts[status] = status_counts.get(status, 0) + 1
         name = str(run.get("source_name", "?"))
         debug = run.get("debug_metadata") or {}
-        if isinstance(debug, Mapping):
+        if moment_reason is not None:
+            note = moment_reason
+        elif isinstance(debug, Mapping):
             note = str(run.get("reason") or debug.get("safe_failure_status") or "")
             note = f"{note}{_ranking_diagnostics_note(debug)}".rstrip()
+            refusal = refusal_note(debug)
+            if refusal:
+                # A refused source names the client stack, so a fingerprint block reads apart from a volume limit (#1247).
+                note = f"{note} [{refusal}]"
         else:
             note = str(run.get("reason") or "")
         duration = run.get("duration_seconds")

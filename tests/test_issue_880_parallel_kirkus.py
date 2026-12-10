@@ -33,6 +33,11 @@ from tests.test_weekly_workflow import _write_codex_fixture_config
 
 @pytest.fixture(autouse=True)
 def _offline_other_capture(monkeypatch):
+    offline_other_capture(monkeypatch)
+
+
+def offline_other_capture(monkeypatch):
+    """Capture the other configured source, ``Test Source``, from its fixture page, never from its live URL."""
     original = source_collection.codex_source_page
 
     def capture(config, output_dir, source, *, live=False):

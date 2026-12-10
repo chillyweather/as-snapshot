@@ -31,6 +31,14 @@ SourceProblemKind = Literal["stale", "failed", "skipped"]
 # Checked in order; the first rule whose any substring occurs in the
 # lower-cased reason (or the safe failure status) names the reason.
 _REASON_RULES: tuple[tuple[tuple[str, ...], str], ...] = (
+    # The Web Door's own outcomes come first: its reason quotes a Host Policy basis, whose words must
+    # not be read as the site's answer (#1393).
+    (("web_door_refused", "refused by the web door"), "AutoScout не обращается к сайту по своим правилам доступа"),
+    (("host_refused_earlier",), "сайт отказал другому источнику на нём, этот источник не запрашивали"),
+    (
+        ("host_wait_exceeds_allowance", "host_busy", "list_page_host_busy"),
+        "очередь запросов к сайту не уложилась в отведённое время",
+    ),
     (("between editions", "between_editions"), "между сезонами: новый список ещё не опубликован"),
     (("unchanged since",), "список не обновился с прошлого запуска"),
     (("ranking_list_not_yet_refreshed",), "новый выпуск списка ещё не вышел"),

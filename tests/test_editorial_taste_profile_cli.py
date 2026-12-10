@@ -12,12 +12,11 @@ Covers:
 from __future__ import annotations
 
 import json
-import subprocess
-import sys
 from pathlib import Path
 from typing import Any
 
 import pytest
+from cli_support import run_cli
 from state_store_support import seed_state
 
 from autoscout.editorial_taste_profile import TasteProfileError
@@ -198,12 +197,7 @@ def test_invalid_json_cli_returns_nonzero(tmp_path: Path) -> None:
     state_dir = tmp_path / "state"
     state_dir.mkdir(parents=True)
     (state_dir / STATE_EDITORIAL_PROFILE).write_text("garbage", encoding="utf-8")
-    result = subprocess.run(
-        [sys.executable, "-m", "autoscout", "editorial-profile", "list", "--state-dir", str(state_dir)],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    result = run_cli("editorial-profile", "list", "--state-dir", str(state_dir))
     assert result.returncode != 0
     assert "invalid JSON" in result.stdout or "invalid JSON" in result.stderr
     assert "Traceback" not in result.stderr
@@ -953,38 +947,30 @@ def test_active_soft_preferences_excludes_revoked() -> None:
 def test_cli_add_soft_preference_with_new_flags(tmp_path: Path) -> None:
     """CLI add with --direction, --description, --example-books for soft preference."""
     state_dir = tmp_path / "state"
-    result = subprocess.run(
-        [
-            sys.executable,
-            "-m",
-            "autoscout",
-            "editorial-profile",
-            "add",
-            "--kind",
-            "soft-preference",
-            "--scope",
-            "author",
-            "--subject",
-            "Ada Lovelace",
-            "--quote",
-            "One of our best authors.",
-            "--provenance",
-            "editorial review 2026-Q3",
-            "--created-by",
-            "editor",
-            "--direction",
-            "positive",
-            "--description",
-            "Writes accessible technology history.",
-            "--example-books",
-            "Book Alpha, Book Beta",
-            "--state-dir",
-            str(state_dir),
-            "--confirmed-by-editor",
-        ],
-        capture_output=True,
-        text=True,
-        check=False,
+    result = run_cli(
+        "editorial-profile",
+        "add",
+        "--kind",
+        "soft-preference",
+        "--scope",
+        "author",
+        "--subject",
+        "Ada Lovelace",
+        "--quote",
+        "One of our best authors.",
+        "--provenance",
+        "editorial review 2026-Q3",
+        "--created-by",
+        "editor",
+        "--direction",
+        "positive",
+        "--description",
+        "Writes accessible technology history.",
+        "--example-books",
+        "Book Alpha, Book Beta",
+        "--state-dir",
+        str(state_dir),
+        "--confirmed-by-editor",
     )
     assert result.returncode == 0, result.stdout + result.stderr
     assert "profile_entry_created=true" in result.stdout
@@ -1001,32 +987,24 @@ def test_cli_add_soft_preference_with_new_flags(tmp_path: Path) -> None:
 def test_cli_add_hard_rule_with_topic_scope(tmp_path: Path) -> None:
     """CLI add with --scope topic for hard rules."""
     state_dir = tmp_path / "state"
-    result = subprocess.run(
-        [
-            sys.executable,
-            "-m",
-            "autoscout",
-            "editorial-profile",
-            "add",
-            "--kind",
-            "hard-rule",
-            "--scope",
-            "topic",
-            "--subject",
-            "fiction",
-            "--match-term",
-            "fiction",
-            "--quote",
-            "Discontinue all fiction coverage.",
-            "--provenance",
-            "strategic decision Q2",
-            "--state-dir",
-            str(state_dir),
-            "--confirmed-by-editor",
-        ],
-        capture_output=True,
-        text=True,
-        check=False,
+    result = run_cli(
+        "editorial-profile",
+        "add",
+        "--kind",
+        "hard-rule",
+        "--scope",
+        "topic",
+        "--subject",
+        "fiction",
+        "--match-term",
+        "fiction",
+        "--quote",
+        "Discontinue all fiction coverage.",
+        "--provenance",
+        "strategic decision Q2",
+        "--state-dir",
+        str(state_dir),
+        "--confirmed-by-editor",
     )
     assert result.returncode == 0, result.stdout + result.stderr
     profile = load_taste_profile(state_dir)
@@ -1036,30 +1014,22 @@ def test_cli_add_hard_rule_with_topic_scope(tmp_path: Path) -> None:
 def test_cli_add_hard_rule_with_publisher_scope(tmp_path: Path) -> None:
     """CLI add with --scope publisher for hard rules."""
     state_dir = tmp_path / "state"
-    result = subprocess.run(
-        [
-            sys.executable,
-            "-m",
-            "autoscout",
-            "editorial-profile",
-            "add",
-            "--kind",
-            "hard-rule",
-            "--scope",
-            "publisher",
-            "--subject",
-            "Controversial Press",
-            "--quote",
-            "Block all Controversial Press output.",
-            "--provenance",
-            "legal review",
-            "--state-dir",
-            str(state_dir),
-            "--confirmed-by-editor",
-        ],
-        capture_output=True,
-        text=True,
-        check=False,
+    result = run_cli(
+        "editorial-profile",
+        "add",
+        "--kind",
+        "hard-rule",
+        "--scope",
+        "publisher",
+        "--subject",
+        "Controversial Press",
+        "--quote",
+        "Block all Controversial Press output.",
+        "--provenance",
+        "legal review",
+        "--state-dir",
+        str(state_dir),
+        "--confirmed-by-editor",
     )
     assert result.returncode == 0, result.stdout + result.stderr
     profile = load_taste_profile(state_dir)
@@ -1069,29 +1039,21 @@ def test_cli_add_hard_rule_with_publisher_scope(tmp_path: Path) -> None:
 def test_cli_rejects_invalid_scope(tmp_path: Path) -> None:
     """CLI returns non-zero for invalid scope."""
     state_dir = tmp_path / "state"
-    result = subprocess.run(
-        [
-            sys.executable,
-            "-m",
-            "autoscout",
-            "editorial-profile",
-            "add",
-            "--kind",
-            "hard-rule",
-            "--scope",
-            "nonexistent",
-            "--subject",
-            "x",
-            "--quote",
-            "q",
-            "--provenance",
-            "p",
-            "--state-dir",
-            str(state_dir),
-        ],
-        capture_output=True,
-        text=True,
-        check=False,
+    result = run_cli(
+        "editorial-profile",
+        "add",
+        "--kind",
+        "hard-rule",
+        "--scope",
+        "nonexistent",
+        "--subject",
+        "x",
+        "--quote",
+        "q",
+        "--provenance",
+        "p",
+        "--state-dir",
+        str(state_dir),
     )
     assert result.returncode != 0
     assert "invalid_scope" in result.stdout
@@ -1100,31 +1062,23 @@ def test_cli_rejects_invalid_scope(tmp_path: Path) -> None:
 def test_cli_rejects_invalid_direction(tmp_path: Path) -> None:
     """CLI returns non-zero for invalid direction on soft preference."""
     state_dir = tmp_path / "state"
-    result = subprocess.run(
-        [
-            sys.executable,
-            "-m",
-            "autoscout",
-            "editorial-profile",
-            "add",
-            "--kind",
-            "soft-preference",
-            "--scope",
-            "author",
-            "--subject",
-            "x",
-            "--quote",
-            "q",
-            "--provenance",
-            "p",
-            "--direction",
-            "sideways",
-            "--state-dir",
-            str(state_dir),
-        ],
-        capture_output=True,
-        text=True,
-        check=False,
+    result = run_cli(
+        "editorial-profile",
+        "add",
+        "--kind",
+        "soft-preference",
+        "--scope",
+        "author",
+        "--subject",
+        "x",
+        "--quote",
+        "q",
+        "--provenance",
+        "p",
+        "--direction",
+        "sideways",
+        "--state-dir",
+        str(state_dir),
     )
     assert result.returncode != 0
     assert "invalid_direction" in result.stdout
@@ -1715,36 +1669,28 @@ def test_validate_accepts_matching_terms_on_topic_soft_preference() -> None:
 def test_cli_topic_hard_rule_with_match_term(tmp_path: Path) -> None:
     """CLI add accepts --match-term for topic hard rules; preserves first-supplied order."""
     state_dir = tmp_path / "state"
-    result = subprocess.run(
-        [
-            sys.executable,
-            "-m",
-            "autoscout",
-            "editorial-profile",
-            "add",
-            "--kind",
-            "hard-rule",
-            "--scope",
-            "topic",
-            "--subject",
-            "queer studies",
-            "--quote",
-            "No queer books.",
-            "--provenance",
-            "editor chat",
-            "--match-term",
-            "queerness",
-            "--match-term",
-            "квир",
-            "--match-term",
-            "queerness",
-            "--state-dir",
-            str(state_dir),
-            "--confirmed-by-editor",
-        ],
-        capture_output=True,
-        text=True,
-        check=False,
+    result = run_cli(
+        "editorial-profile",
+        "add",
+        "--kind",
+        "hard-rule",
+        "--scope",
+        "topic",
+        "--subject",
+        "queer studies",
+        "--quote",
+        "No queer books.",
+        "--provenance",
+        "editor chat",
+        "--match-term",
+        "queerness",
+        "--match-term",
+        "квир",
+        "--match-term",
+        "queerness",
+        "--state-dir",
+        str(state_dir),
+        "--confirmed-by-editor",
     )
     assert result.returncode == 0, result.stdout + result.stderr
     assert "profile_entry_created=true" in result.stdout
@@ -1771,33 +1717,25 @@ def test_cli_topic_hard_rule_preview_with_match_term(tmp_path: Path) -> None:
     ]
     seed_state(state_dir, latest_scouting_candidates=candidates)
 
-    result = subprocess.run(
-        [
-            sys.executable,
-            "-m",
-            "autoscout",
-            "editorial-profile",
-            "add",
-            "--kind",
-            "hard-rule",
-            "--scope",
-            "topic",
-            "--subject",
-            "queer studies",
-            "--quote",
-            "No queer books.",
-            "--provenance",
-            "editor chat",
-            "--match-term",
-            "queer",
-            "--match-term",
-            "квир",
-            "--state-dir",
-            str(state_dir),
-        ],
-        capture_output=True,
-        text=True,
-        check=False,
+    result = run_cli(
+        "editorial-profile",
+        "add",
+        "--kind",
+        "hard-rule",
+        "--scope",
+        "topic",
+        "--subject",
+        "queer studies",
+        "--quote",
+        "No queer books.",
+        "--provenance",
+        "editor chat",
+        "--match-term",
+        "queer",
+        "--match-term",
+        "квир",
+        "--state-dir",
+        str(state_dir),
     )
     assert result.returncode == 3, result.stdout + result.stderr
     assert "confirmation_required=true" in result.stdout
@@ -1809,33 +1747,25 @@ def test_cli_topic_hard_rule_preview_with_match_term(tmp_path: Path) -> None:
 def test_cli_topic_hard_rule_rejects_empty_only_match_terms(tmp_path: Path) -> None:
     """CLI rejects --match-term that produce only empty/whitespace values."""
     state_dir = tmp_path / "state"
-    result = subprocess.run(
-        [
-            sys.executable,
-            "-m",
-            "autoscout",
-            "editorial-profile",
-            "add",
-            "--kind",
-            "hard-rule",
-            "--scope",
-            "topic",
-            "--subject",
-            "queer studies",
-            "--quote",
-            "No queer books.",
-            "--provenance",
-            "editor chat",
-            "--match-term",
-            "   ",
-            "--match-term",
-            "",
-            "--state-dir",
-            str(state_dir),
-        ],
-        capture_output=True,
-        text=True,
-        check=False,
+    result = run_cli(
+        "editorial-profile",
+        "add",
+        "--kind",
+        "hard-rule",
+        "--scope",
+        "topic",
+        "--subject",
+        "queer studies",
+        "--quote",
+        "No queer books.",
+        "--provenance",
+        "editor chat",
+        "--match-term",
+        "   ",
+        "--match-term",
+        "",
+        "--state-dir",
+        str(state_dir),
     )
     assert result.returncode == 2, result.stdout + result.stderr
     assert "matching_terms_must_be_non_empty" in result.stdout

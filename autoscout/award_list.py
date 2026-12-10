@@ -20,6 +20,12 @@ the category holds. Everything else follows from the page:
 - the row count must equal the declared count;
 - the page must state the declared year, and no newer one.
 
+A page that has no category heading, sets its year only in prose, and keeps
+title and author in separate elements declares three things instead
+(Issue #1279): the prize phrase that carries the year, the one element that
+contains the rows, and the element of each row that holds its title and its
+author.
+
 A page that breaks any of these is refused whole. Nothing here fetches a
 page, invents a field, or reads a row from outside the declared category.
 """
@@ -28,12 +34,13 @@ from __future__ import annotations
 
 import html as _html
 import re
+import unicodedata
 from collections.abc import Mapping
 from dataclasses import dataclass
+from dataclasses import replace
 from datetime import date
 from html.parser import HTMLParser
 from typing import Any
-from urllib.parse import urlparse
 
 from autoscout.annual_source_audit import is_annual_source
 from autoscout.helper_metadata import HELPER_METADATA_FIELDS
@@ -47,7 +54,7 @@ from autoscout.source_page_identity import _push_visibility
 from autoscout.source_page_identity import _VisibilityFrame
 from autoscout.source_page_identity import normalize_visible_text
 from autoscout.source_page_identity import validate_visible_title_selector
-from autoscout.source_proposals import normalize_source_identity
+from autoscout.source_proposals import page_identity
 
 FAMILY = "award-list"
 
@@ -66,6 +73,12 @@ TITLE_ELEMENT_FIELD = "award_row_title_element"
 # Issue #795. A news article labels its lists with a bold paragraph, not a
 # heading element.
 CATEGORY_LABEL_ELEMENT_FIELD = "award_category_label_element"
+# Issue #1279. A page whose year is an image states it only in prose, inside
+# the prize's name; it has no category heading, and each row keeps its title
+# and its author in separate elements.
+YEAR_PHRASE_FIELD = "award_year_phrase"
+ROWS_CONTAINER_FIELD = "award_rows_container"
+ROW_FIELDS_FIELD = "award_row_fields"
 
 REQUIRED_FIELDS: tuple[str, ...] = (
     YEAR_FIELD,
@@ -82,10 +95,30 @@ AWARD_LIST_FIELDS: tuple[str, ...] = (
     ADDITIONAL_CATEGORY_HEADINGS_FIELD,
     TITLE_ELEMENT_FIELD,
     CATEGORY_LABEL_ELEMENT_FIELD,
+    YEAR_PHRASE_FIELD,
+    ROWS_CONTAINER_FIELD,
+    ROW_FIELDS_FIELD,
 )
+# Each new declaration replaces declarations that describe the same thing
+# another way; a source that declares both has two answers to one question.
+_EXCLUSIVE_WITH: dict[str, tuple[str, ...]] = {
+    YEAR_PHRASE_FIELD: (YEAR_SELECTOR_FIELD,),
+    ROWS_CONTAINER_FIELD: (
+        CATEGORY_HEADING_FIELD,
+        ADDITIONAL_CATEGORY_HEADINGS_FIELD,
+        CATEGORY_LABEL_ELEMENT_FIELD,
+    ),
+    ROW_FIELDS_FIELD: (ROW_FORMAT_FIELD, SPLIT_FIRST_FIELD, TITLE_ELEMENT_FIELD),
+}
 
 # A row is one of these elements, or an element carrying a declared class.
 ROW_TAGS: frozenset[str] = frozenset({"li", "p", "tr", "dd", "div"})
+# Issue #1338. An article that sets each book as its own heading, "<h2><em>Title</em>
+# by Author</h2>", with the review prose after it. Such a row is read only inside
+# a declared rows container and only as a direct child of it, so a tagline in the
+# article header or a heading further down is never a row, and only the heading's
+# own text is read, never the prose that follows it.
+HEADING_ROW_TAGS: frozenset[str] = frozenset({"h2", "h3"})
 # The emphasis markup a page may set a row's title in.
 TITLE_ELEMENT_TAGS: frozenset[str] = frozenset({"em", "i", "cite", "b", "strong"})
 # The bold markup a page may set a whole category label paragraph in.
@@ -156,6 +189,7 @@ REASON_REFERENCE_DATE = "award_reference_date"
 REASON_CATEGORY_HEADING = "award_category_heading"
 REASON_ROW_SHAPE = "award_row_shape"
 REASON_ROW_COUNT = "award_row_count"
+REASON_ROWS_CONTAINER = "award_rows_container"
 
 _YEAR_RE = re.compile(r"(?<!\d)(20\d{2})(?!\d)")
 _CLASS_SELECTOR_PART_RE = re.compile(r"\.[A-Za-z_][A-Za-z0-9_-]*")
@@ -183,6 +217,48 @@ _ISBN_VALUE_RE = re.compile(r"(?:97[89]\d{10}|\d{9}[\dXx])")
 _INLINE_TAGS: frozenset[str] = frozenset(
     {"a", "abbr", "b", "cite", "em", "i", "mark", "q", "small", "span", "strong", "sub", "sup", "u"}
 )
+# The prize phrase and declared row fields are read across all phrasing
+# markup, so ``新書大賞<time>2026</time>`` is one phrase and ``Learn C<code>++
+# </code> Today`` one title. A line break or a block boundary still ends a
+# run of text. Row text read by a row format keeps the narrower set above,
+# so existing rows read as before.
+_PHRASE_INLINE_TAGS: frozenset[str] = _INLINE_TAGS | frozenset(
+    {
+        "bdi",
+        "bdo",
+        "code",
+        "data",
+        "del",
+        "dfn",
+        "font",
+        "ins",
+        "kbd",
+        "rp",
+        "rt",
+        "ruby",
+        "s",
+        "samp",
+        "time",
+        "var",
+        "wbr",
+    }
+)
+# A heading holds phrasing content only, so a heading row ends at any other
+# start tag, a custom element included (Issue #1338). Non-rendered elements
+# show nothing and end nothing.
+_HEADING_ROW_CONTENT_TAGS: frozenset[str] = _PHRASE_INLINE_TAGS | frozenset(
+    {"br", "img", "script", "style", "template", "noscript"}
+)
+# Furigana and its fallback parentheses annotate a word; they are not part of
+# a title or a name.
+_RUBY_ANNOTATION_TAGS: frozenset[str] = frozenset({"rt", "rp"})
+# Where one run of page text ends. A phrase is matched within one run.
+_RUN_BREAK = "\x00"
+# Document metadata is not page text: a browser title states no award year.
+_METADATA_TAGS: frozenset[str] = frozenset({"head", "title"})
+# One element as the page sets it: a number unique within one reading, its
+# tag, and its class attribute.
+_Node = tuple[int, str, str]
 
 
 _MENTION_FIELDS: frozenset[str] = frozenset(
@@ -229,6 +305,10 @@ class AwardRow:
     category: str = ""
     # Where the declared title element sits in ``text``, when one is declared.
     title_span: tuple[int, int] | None = None
+    # The elements from the page root down to the row, and each field
+    # element below the row, as the page set them (Issue #1279).
+    markup_path: tuple[_Node, ...] = ()
+    field_markup: tuple[tuple[str, tuple[_Node, ...], str], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -435,12 +515,12 @@ def _row_selector(value: object) -> tuple[str, tuple[str, ...]]:
     if not isinstance(value, str) or not value.strip():
         raise ValueError(f"{ROW_SELECTOR_FIELD} must be a nonblank string")
     text = value.strip()
-    if text.casefold() in ROW_TAGS:
+    if text.casefold() in ROW_TAGS | HEADING_ROW_TAGS:
         return text.casefold(), ()
     parts = [part.strip() for part in text.split(">")]
     if any(_CLASS_SELECTOR_PART_RE.fullmatch(part) is None for part in parts):
         raise ValueError(
-            f"{ROW_SELECTOR_FIELD} must be one of {', '.join(sorted(ROW_TAGS))} "
+            f"{ROW_SELECTOR_FIELD} must be one of {', '.join(sorted(ROW_TAGS | HEADING_ROW_TAGS))} "
             "or .class tokens joined by direct-child '>' combinators"
         )
     return "", tuple(part[1:] for part in parts)
@@ -461,7 +541,12 @@ def _declared_row_count(source: Mapping[str, Any]) -> int:
 
 
 def category_headings(source: Mapping[str, Any]) -> tuple[str, ...]:
-    """Return every declared category heading, the first one first."""
+    """Return every declared category heading, the first one first.
+
+    A page read inside a declared rows container has none (Issue #1279).
+    """
+    if _rows_container(source):
+        return ()
     first = str(source.get(CATEGORY_HEADING_FIELD) or "").strip()
     additional = source.get(ADDITIONAL_CATEGORY_HEADINGS_FIELD)
     if additional in (None, "", []):
@@ -500,15 +585,144 @@ def _category_label_element(source: Mapping[str, Any]) -> str:
     return value.strip().casefold()
 
 
+def _declared(source: Mapping[str, Any], field: str) -> bool:
+    return source.get(field) not in (None, "", [], {}, False)
+
+
+def _nfkc(text: str) -> str:
+    """Fold full-width digits and letters, so ``新書大賞２０２６`` reads as ``新書大賞2026``."""
+    return _normalize_whitespace(unicodedata.normalize("NFKC", text))
+
+
+def _year_phrase(source: Mapping[str, Any]) -> tuple[str, str] | None:
+    """Return the declared prize phrase as the text before and after ``{year}``."""
+    value = source.get(YEAR_PHRASE_FIELD)
+    if value in (None, ""):
+        return None
+    if not isinstance(value, str):
+        raise ValueError(f"{YEAR_PHRASE_FIELD} must be a string such as '新書大賞{{year}}'")
+    text = _nfkc(value)
+    if text.count("{year}") != 1:
+        raise ValueError(f"{YEAR_PHRASE_FIELD} must contain {{year}} exactly once")
+    before, _, after = text.partition("{year}")
+    if "{" in before + after or "}" in before + after:
+        raise ValueError(f"{YEAR_PHRASE_FIELD} contains a brace outside {{year}}")
+    # The phrase is what grounds the year. ``{year}`` alone, or wrapped in
+    # punctuation, would take a year from any text on the page.
+    if re.search(r"[^\W\d_]", before + after) is None:
+        raise ValueError(f"{YEAR_PHRASE_FIELD} must name the prize around {{year}}, not only the year")
+    return before, after
+
+
+def _rows_container(source: Mapping[str, Any]) -> tuple[str, ...]:
+    """Return the class chain of the declared rows container, or an empty tuple."""
+    value = source.get(ROWS_CONTAINER_FIELD)
+    if value in (None, ""):
+        return ()
+    if not isinstance(value, str) or any(
+        _CLASS_SELECTOR_PART_RE.fullmatch(part.strip()) is None for part in value.split(">")
+    ):
+        raise ValueError(f"{ROWS_CONTAINER_FIELD} must be .class tokens joined by direct-child '>' combinators")
+    return tuple(_class_chain(value))
+
+
+# One alternative of a row field selector: a tag name, or a class chain.
+_FieldSelector = tuple[str, tuple[str, ...]]
+_FIELD_TAG_RE = re.compile(r"[a-z][a-z0-9]*")
+_UNREADABLE_FIELD_TAGS: frozenset[str] = frozenset({"script", "style", "template", "noscript", "head", "title"})
+
+
+def _field_selector(name: str, value: str) -> _FieldSelector:
+    text = value.strip()
+    if _FIELD_TAG_RE.fullmatch(text.casefold()) and text.casefold() not in _VOID_TAGS | _UNREADABLE_FIELD_TAGS:
+        return text.casefold(), ()
+    if text and all(_CLASS_SELECTOR_PART_RE.fullmatch(part.strip()) for part in text.split(">")):
+        return "", tuple(_class_chain(text))
+    raise ValueError(
+        f"{ROW_FIELDS_FIELD} {name} must be an element name that holds text, such as h4, "
+        "or .class tokens joined by direct-child '>' combinators"
+    )
+
+
+def _canonical_selector(value: str) -> str:
+    return " > ".join(part.strip() for part in value.split(">"))
+
+
+def normalized_row_fields(value: object) -> object:
+    """Return a declared ``award_row_fields`` value with its selectors in one spelling.
+
+    The probe retains this spelling and the scaffold compares against it, so
+    ``" h4 "`` and ``"h4"`` are one declaration. A value of any other shape is
+    returned unchanged for :func:`validate_declaration` to refuse.
+    """
+    if not isinstance(value, Mapping) or not all(isinstance(item, str) for item in value.values()):
+        return value
+    return {
+        key: ", ".join(_canonical_selector(part) for part in item.split(","))
+        if key == "author"
+        else _canonical_selector(item)
+        for key, item in value.items()
+    }
+
+
+def _row_fields(source: Mapping[str, Any]) -> dict[str, tuple[_FieldSelector, ...]]:
+    """Return the declared title and author selectors, or an empty mapping.
+
+    The author may list alternatives separated by commas, ``h5, .name``, for a
+    page that marks its authors up two ways. The title names one element.
+    """
+    value = source.get(ROW_FIELDS_FIELD)
+    if value in (None, "", {}):
+        return {}
+    if not isinstance(value, Mapping) or set(value) != {"title", "author"}:
+        raise ValueError(f"{ROW_FIELDS_FIELD} must be an object with exactly the keys title and author")
+    fields: dict[str, tuple[_FieldSelector, ...]] = {}
+    for name in ("title", "author"):
+        selector = value[name]
+        if not isinstance(selector, str) or not selector.strip():
+            raise ValueError(f"{ROW_FIELDS_FIELD} {name} must be a nonblank selector")
+        parts = selector.split(",") if name == "author" else [selector]
+        fields[name] = tuple(_field_selector(name, part) for part in parts)
+    if len(set(fields["title"]) | set(fields["author"])) != len(fields["title"]) + len(fields["author"]):
+        raise ValueError(f"{ROW_FIELDS_FIELD} must name different elements, each once, for title and author")
+    return fields
+
+
+def _new_declaration_error(source: Mapping[str, Any]) -> str:
+    """Return why the Issue #1279 declarations are unusable, or an empty string."""
+    for field, replaced in _EXCLUSIVE_WITH.items():
+        if not _declared(source, field):
+            continue
+        conflicting = [other for other in replaced if _declared(source, other)]
+        if conflicting:
+            return f"{field} must not be declared with " + ", ".join(conflicting)
+    try:
+        _year_phrase(source)
+        _rows_container(source)
+        _row_fields(source)
+    except ValueError as exc:
+        return str(exc)
+    return ""
+
+
 def page_declaration_error(source: Mapping[str, Any]) -> str:
     """Return why the declared page shape is unusable, or an empty string.
 
     These are the declarations a page is read with. A probe has only these;
     a configured source also answers :func:`validate_declaration`.
     """
-    missing = [field for field in REQUIRED_FIELDS if source.get(field) in (None, "")]
+    # A rows container replaces the category heading, and row fields replace
+    # the row format (Issue #1279).
+    replaced = {
+        CATEGORY_HEADING_FIELD: _declared(source, ROWS_CONTAINER_FIELD),
+        ROW_FORMAT_FIELD: _declared(source, ROW_FIELDS_FIELD),
+    }
+    missing = [field for field in REQUIRED_FIELDS if source.get(field) in (None, "") and not replaced.get(field, False)]
     if missing:
         return f"{FAMILY} requires " + ", ".join(missing)
+    new_error = _new_declaration_error(source)
+    if new_error:
+        return new_error
     # An award list has no reporting period, no freshness window, and no
     # title exclusions. A declaration of one would be read by nothing.
     foreign = sorted(
@@ -527,13 +741,17 @@ def page_declaration_error(source: Mapping[str, Any]) -> str:
     try:
         _declared_year(source)
         _declared_row_count(source)
-        compile_row_format(source.get(ROW_FORMAT_FIELD))
+        if not _row_fields(source):
+            compile_row_format(source.get(ROW_FORMAT_FIELD))
         _author_conjunction(source)
         if source.get(SPLIT_FIRST_FIELD) not in (None, "", True, False):
             raise ValueError(f"{SPLIT_FIRST_FIELD} must be true or false")
         _title_element(source)
         _category_label_element(source)
-        _row_tag, row_classes = _row_selector(source.get(ROW_SELECTOR_FIELD))
+        row_tag, row_classes = _row_selector(source.get(ROW_SELECTOR_FIELD))
+        if row_tag in HEADING_ROW_TAGS and not _rows_container(source):
+            # Outside a container a heading bounds a category; it cannot also be its row.
+            raise ValueError(f"{ROW_SELECTOR_FIELD} {row_tag} requires {ROWS_CONTAINER_FIELD}")
         if source.get(YEAR_SELECTOR_FIELD) not in (None, ""):
             validate_visible_title_selector(source[YEAR_SELECTOR_FIELD])
             year_classes = tuple(_class_chain(str(source[YEAR_SELECTOR_FIELD])))
@@ -544,6 +762,8 @@ def page_declaration_error(source: Mapping[str, Any]) -> str:
                 )
     except ValueError as exc:
         return str(exc)
+    if _rows_container(source):
+        return ""
     heading = source.get(CATEGORY_HEADING_FIELD)
     if not isinstance(heading, str) or not heading.strip():
         return f"{CATEGORY_HEADING_FIELD} must be a nonblank string"
@@ -572,8 +792,16 @@ def validate_declaration(source: Mapping[str, Any]) -> str:
     # that declares none has no mention that could satisfy the contract.
     if not str(source.get("expected_signal_strength") or "").strip():
         return f"{FAMILY} requires expected_signal_strength"
-    # The annual audit is what reports a list that is one edition behind, and
-    # it reads only sources that declare an annual cadence.
+    return annual_cadence_declaration_error(source)
+
+
+def annual_cadence_declaration_error(source: Mapping[str, Any]) -> str:
+    """Return why an award list's cadence is unusable, or an empty string.
+
+    The annual audit is what reports a list that is one edition behind, and
+    it reads only sources that declare an annual cadence. The add-source
+    preview applies this rule before confirmation (Issue #1293).
+    """
     if not is_annual_source(source):
         return f"{FAMILY} requires an annual check_frequency or refresh_cadence"
     return ""
@@ -589,6 +817,11 @@ class _CategoryRowCollector(HTMLParser):
     With a declared label element, a category heading is instead a paragraph
     whose whole visible text is set in one such element. The category runs
     from that label to the next label paragraph or the next heading.
+
+    With a declared rows container, the rows are those inside the container,
+    and no heading opens or ends anything (Issue #1279). With declared row
+    fields, each row also records the visible text of every element that
+    matches its title or its author selector.
     """
 
     def __init__(
@@ -599,8 +832,49 @@ class _CategoryRowCollector(HTMLParser):
         year_classes: tuple[str, ...] = (),
         title_tag: str = "",
         label_tag: str = "",
+        container_classes: tuple[str, ...] = (),
+        row_fields: Mapping[str, tuple[_FieldSelector, ...]] | None = None,
+        collect_page_text: bool = False,
+        page_title_classes: tuple[str, ...] = (),
     ) -> None:
         super().__init__(convert_charrefs=True)
+        # The element path of every open element, beside ``_elements``, so a
+        # replay page can set each row and field as the page set it.
+        self._nodes: list[_Node] = []
+        self._node_count = 0
+        self.container_path: tuple[_Node, ...] = ()
+        self._page_title_classes = page_title_classes
+        # The paths of the page title element and of the year label, when
+        # they sit inside the rows container.
+        self.page_title_path: tuple[_Node, ...] = ()
+        self.year_label_path: tuple[_Node, ...] = ()
+        self.row_paths: list[tuple[_Node, ...]] = []
+        # For each row, its field elements in page order: name, path below
+        # the row, and visible text.
+        self.row_field_markup: list[tuple[tuple[str, tuple[_Node, ...], str], ...]] = []
+        self._field_records: list[list[Any]] = []
+        self._field_record_index: dict[str, int] = {}
+        # Whether a row of a field-declared page holds another row.
+        self.row_nested: list[bool] = []
+        self._row_nested = False
+        self._metadata_depth = 0
+        self._annotation_depth = 0
+        self._container_classes = container_classes
+        self._container_depth = 0
+        # Visible elements the container selector matches, nested ones included.
+        self.container_matches = 0
+        self._row_fields = dict(row_fields or {})
+        # The open field elements of the current row: name to element depth.
+        self._field_depths: dict[str, int] = {}
+        self._field_parts: dict[str, list[str]] = {}
+        self._field_texts: dict[str, list[str]] = {}
+        self._field_overlap = False
+        # For each row, the text of every element matching each field, and
+        # whether one field element sat inside another.
+        self.row_field_texts: list[dict[str, list[str]]] = []
+        self.row_field_overlaps: list[bool] = []
+        # All visible text, with a space at each block boundary.
+        self._page_parts: list[str] | None = [] if collect_page_text else None
         self._label_tag = label_tag
         # Depth of the open paragraph that may be a category label, and of
         # the label element inside it.
@@ -649,6 +923,15 @@ class _CategoryRowCollector(HTMLParser):
             return tag == self._row_tag
         return self._matches(classes, self._row_classes)
 
+    def _is_container_row(self, tag: str, classes: frozenset[str]) -> bool:
+        """Whether the element just opened is a row of the rows container.
+
+        A heading row is one only as a direct child of the container (Issue #1338).
+        """
+        if not self._is_row(tag, classes):
+            return False
+        return self._row_tag not in HEADING_ROW_TAGS or len(self._elements) == self._container_depth + 1
+
     def _matches(self, classes: frozenset[str], chain: tuple[str, ...]) -> bool:
         if chain[-1] not in classes:
             return False
@@ -663,6 +946,65 @@ class _CategoryRowCollector(HTMLParser):
         self.year_labels.append(_normalize_whitespace("".join(self._year_parts)))
         self._year_depth = 0
         self._year_parts = []
+
+    def page_text_runs(self) -> list[str]:
+        """Return the visible text runs, each ended by a block boundary or a line break."""
+        return "".join(self._page_parts or []).split(_RUN_BREAK)
+
+    def _matches_below_row(self, classes: frozenset[str], chain: tuple[str, ...]) -> bool:
+        """Match a field's class chain using only ancestors below the open row.
+
+        A field is read from the row alone, so a step that would need the row
+        itself or anything above it does not match: a replay page keeps the
+        row and what is inside it, not the row's ancestors.
+        """
+        if chain[-1] not in classes:
+            return False
+        ancestors = [element[1] for element in self._elements[self._row_depth : -1]]
+        if len(ancestors) < len(chain) - 1:
+            return False
+        return all(wanted in actual for wanted, actual in zip(chain[:-1], ancestors[-(len(chain) - 1) :], strict=False))
+
+    def _in_container(self) -> bool:
+        return bool(self._container_depth) and len(self._elements) > self._container_depth
+
+    def _in_rows_scope(self) -> bool:
+        if self._container_classes:
+            # Inside the container, never the container itself.
+            return self._in_container()
+        return bool(self._category_level)
+
+    def _field_matches(self, selectors: tuple[_FieldSelector, ...], tag: str, classes: frozenset[str]) -> bool:
+        return any(tag == wanted if wanted else self._matches_below_row(classes, chain) for wanted, chain in selectors)
+
+    def _open_fields(self, tag: str, classes: frozenset[str]) -> None:
+        for name, selectors in self._row_fields.items():
+            if not self._field_matches(selectors, tag, classes):
+                continue
+            if self._field_depths:
+                # A field inside another field, or inside a second element
+                # of its own kind: the row does not say which text is which.
+                self._field_overlap = True
+            if name in self._field_depths:
+                self._field_texts.setdefault(name, []).append("")
+                continue
+            self._field_depths[name] = len(self._elements)
+            self._field_parts[name] = []
+            self._field_record_index[name] = len(self._field_records)
+            self._field_records.append([name, tuple(self._nodes[self._row_depth :]), ""])
+
+    def _close_fields(self, *, all_fields: bool = False) -> None:
+        for name, depth in list(self._field_depths.items()):
+            if all_fields or len(self._elements) < depth:
+                text = _normalize_whitespace("".join(self._field_parts[name]))
+                self._field_texts.setdefault(name, []).append(text)
+                self._field_records[self._field_record_index.pop(name)][2] = text
+                del self._field_depths[name]
+                del self._field_parts[name]
+
+    def _field_space(self) -> None:
+        for parts in self._field_parts.values():
+            parts.append(" ")
 
     def _close_title(self) -> None:
         if not self._title_depth:
@@ -706,9 +1048,18 @@ class _CategoryRowCollector(HTMLParser):
         if not self._row_depth:
             return
         self._close_title()
+        self._close_fields(all_fields=True)
         # An empty row is kept: it is a row that states no title or author.
         text = _normalize_whitespace("".join(self._row_parts))
         self.rows.append(text)
+        self.row_field_texts.append(self._field_texts)
+        self.row_field_overlaps.append(self._field_overlap)
+        self.row_field_markup.append(tuple((name, path, text) for name, path, text in self._field_records))
+        self.row_nested.append(self._row_nested)
+        self._field_texts = {}
+        self._field_overlap = False
+        self._field_records = []
+        self._row_nested = False
         self.row_categories.append(self._category)
         self.row_title_spans.append(tuple(self._title_span(text, start, end) for start, end in self._title_marks))
         self._row_depth = 0
@@ -727,12 +1078,38 @@ class _CategoryRowCollector(HTMLParser):
                     break
                 if element in barriers:
                     break
+        current = self._elements[-1][0] if self._elements else ""
+        if tag in _HEADING_TAGS and current in _HEADING_TAGS:
+            # A heading start tag closes a heading that is the current open
+            # element, as a browser closes it, hidden or not: left open, a
+            # hidden heading would hide every row after it (Issue #1338).
+            self.handle_endtag(current)
+        elif (
+            self._row_depth
+            and tag not in _HEADING_ROW_CONTENT_TAGS
+            and self._row_tag in HEADING_ROW_TAGS
+            and not (self._visibility and self._visibility[-1].hidden)
+        ):
+            # A heading row whose end tag the page omits ends at the first
+            # start tag that is not phrasing content, such as the review
+            # paragraph after it; left open, it would take in that text as
+            # its author. Inside a template or a hidden element of the row,
+            # nothing is rendered, so nothing there ends it (Issue #1338).
+            self.handle_endtag(self._row_tag)
         hidden = _push_visibility(self._visibility, tag, attrs)
         classes = frozenset(
             token for name, value in attrs if name.casefold() == "class" for token in (value or "").split()
         )
         if tag not in _VOID_TAGS:
             self._elements.append((tag, classes))
+            self._node_count += 1
+            class_attribute = next((value or "" for name, value in attrs if name.casefold() == "class"), "")
+            self._nodes.append((self._node_count, tag, _normalize_whitespace(class_attribute)))
+            if tag in _METADATA_TAGS and not self._metadata_depth:
+                self._metadata_depth = len(self._elements)
+            if tag == "body":
+                # A page that never closes its head starts its body here.
+                self._metadata_depth = 0
             # A hidden duplicate of the year label, such as an alternate
             # layout, is not a second label.
             if (
@@ -742,20 +1119,56 @@ class _CategoryRowCollector(HTMLParser):
                 and self._matches(classes, self._year_classes)
             ):
                 self._year_depth = len(self._elements)
+                if self._in_container():
+                    self.year_label_path = tuple(self._nodes)
                 if self._row_depth or self._other_row_depth:
                     # The year element sits inside a row, of this category
                     # or of another one on the same page.
                     self.year_contains_rows = True
+            if self._container_classes and not hidden and self._matches(classes, self._container_classes):
+                self.container_matches += 1
+                if not self._container_depth:
+                    self._container_depth = len(self._elements)
+                    self.container_path = tuple(self._nodes)
+            if (
+                self._page_title_classes
+                and not hidden
+                and not self.page_title_path
+                and self._in_container()
+                and self._matches(classes, self._page_title_classes)
+            ):
+                self.page_title_path = tuple(self._nodes)
         if hidden:
             return
+        if self._page_parts is not None and tag not in _PHRASE_INLINE_TAGS:
+            self._page_parts.append(_RUN_BREAK)
         if self._year_depth and tag not in _INLINE_TAGS:
             self._year_parts.append(" ")
         if self._row_depth:
             if tag not in _INLINE_TAGS:
                 self._row_parts.append(" ")
+            if tag not in _PHRASE_INLINE_TAGS:
+                self._field_space()
+            if tag in _RUBY_ANNOTATION_TAGS and not self._annotation_depth:
+                self._annotation_depth = len(self._elements)
             if tag == self._title_tag and not self._title_depth:
                 self._title_depth = len(self._elements)
                 self._title_start = len(self._row_parts)
+            if self._row_fields and tag not in _VOID_TAGS:
+                if self._is_row(tag, classes):
+                    # A row inside a row: the fields of the two would merge.
+                    self._row_nested = True
+                self._open_fields(tag, classes)
+            return
+        if (
+            self._container_classes
+            and tag not in _VOID_TAGS
+            and self._in_rows_scope()
+            and self._is_container_row(tag, classes)
+        ):
+            # Inside a rows container no heading bounds anything, so a row
+            # may itself be a heading, ``<h4 class="row">``.
+            self._start_row()
             return
         if self._heading_tag and tag not in _INLINE_TAGS:
             # A line break or a block inside a heading separates two words.
@@ -792,7 +1205,7 @@ class _CategoryRowCollector(HTMLParser):
             return
         # A paragraph that contains a row is a container, not a label.
         self._label_other_text = True
-        if not self._category_level:
+        if not self._in_rows_scope():
             # A bare ``div`` selector matches most of a page outside the
             # category, so only a class-selected ``div`` means a row there.
             if self._row_tag != "div" and not self._other_row_depth:
@@ -802,6 +1215,10 @@ class _CategoryRowCollector(HTMLParser):
                 if self._year_depth and self._year_depth < len(self._elements):
                     self.year_contains_rows = True
             return
+        self._start_row()
+
+    def _start_row(self) -> None:
+        self.row_paths.append(tuple(self._nodes))
         self._row_depth = len(self._elements)
         self._row_parts = []
         if self._year_depth:
@@ -812,6 +1229,10 @@ class _CategoryRowCollector(HTMLParser):
         hidden = _pop_visibility(self._visibility, tag)
         if self._row_depth and tag not in _INLINE_TAGS and not hidden:
             self._row_parts.append(" ")
+        if self._row_depth and tag not in _PHRASE_INLINE_TAGS and not hidden:
+            self._field_space()
+        if self._page_parts is not None and tag not in _PHRASE_INLINE_TAGS and not hidden:
+            self._page_parts.append(_RUN_BREAK)
         if self._year_depth and tag not in _INLINE_TAGS and not hidden:
             self._year_parts.append(" ")
         if tag == self._heading_tag and not hidden:
@@ -833,11 +1254,20 @@ class _CategoryRowCollector(HTMLParser):
         for index in range(len(self._elements) - 1, -1, -1):
             if self._elements[index][0] == tag:
                 del self._elements[index:]
+                del self._nodes[index:]
                 break
         if self._title_depth and len(self._elements) < self._title_depth:
             self._close_title()
+        if self._field_depths:
+            self._close_fields()
         if self._row_depth and len(self._elements) < self._row_depth:
             self._close_row()
+        if self._container_depth and len(self._elements) < self._container_depth:
+            self._container_depth = 0
+        if self._metadata_depth and len(self._elements) < self._metadata_depth:
+            self._metadata_depth = 0
+        if self._annotation_depth and len(self._elements) < self._annotation_depth:
+            self._annotation_depth = 0
         if self._label_element_depth and len(self._elements) < self._label_element_depth:
             self._label_element_depth = 0
         if self._label_depth and len(self._elements) < self._label_depth:
@@ -850,6 +1280,11 @@ class _CategoryRowCollector(HTMLParser):
     def handle_data(self, data: str) -> None:
         if self._visibility and self._visibility[-1].hidden:
             return
+        if self._page_parts is not None and not self._metadata_depth:
+            self._page_parts.append(data)
+        if not self._annotation_depth:
+            for parts in self._field_parts.values():
+                parts.append(data)
         if self._year_depth:
             self._year_parts.append(data)
         if self._heading_tag:
@@ -879,6 +1314,10 @@ def _collected(html_content: str, source: Mapping[str, Any]) -> _CategoryRowColl
         year_classes,
         _title_element(source),
         _category_label_element(source),
+        _rows_container(source),
+        _row_fields(source),
+        _year_phrase(source) is not None,
+        tuple(_class_chain(str(source.get("visible_title_selector") or ""))),
     )
     collector.feed(html_content)
     collector.close()
@@ -903,15 +1342,81 @@ def year_texts(html_content: str, source: Mapping[str, Any]) -> tuple[str, ...]:
     return tuple(labels) if len(collector.year_labels) == 1 else ()
 
 
+# Scripts that set words without spaces between them.
+_UNSPACED_SCRIPTS: tuple[str, ...] = ("CJK ", "HIRAGANA", "KATAKANA", "HANGUL", "THAI", "LAO", "KHMER", "MYANMAR")
+
+
+def _space_delimited(character: str) -> bool:
+    """Say whether *character* is a letter or digit of a script that spaces its words."""
+    return character.isalnum() and not unicodedata.name(character, "").startswith(_UNSPACED_SCRIPTS)
+
+
+def phrase_years(html_content: str, source: Mapping[str, Any]) -> tuple[int, ...]:
+    """Return the year of every visible occurrence of the declared prize phrase.
+
+    The page text and the phrase are both NFKC-normalized, so a full-width
+    ``新書大賞２０２６`` is an occurrence of ``新書大賞{year}``. Only the four
+    digits in the ``{year}`` position count; a year anywhere else on the page
+    states nothing.
+    """
+    phrase = _year_phrase(source)
+    if phrase is None:
+        return ()
+    before, after = phrase
+    # Without literal text on one side, the year must not run into other
+    # digits there: ``{year} Prize`` is not stated by ``12026 Prize``. A
+    # prize name in a script that separates words with spaces must not run
+    # into another word: ``National Book Award {year}`` is not stated by
+    # ``International Book Award 2026``. Japanese and Chinese set words
+    # without spaces, so ``新書大賞`` stays an occurrence inside 「新書大賞2026」.
+    opening = r"(?<!\w)" if before and _space_delimited(before[0]) else ""
+    closing = r"(?!\w)" if after and _space_delimited(after[-1]) else ""
+    pattern = re.compile(
+        (opening + re.escape(before.casefold()) if before else r"(?<!\d)")
+        + r"(\d{4})"
+        + (re.escape(after.casefold()) + closing if after else r"(?!\d)")
+    )
+    runs = _collected(html_content, source).page_text_runs()
+    return tuple(int(value) for run in runs for value in pattern.findall(_nfkc(run).casefold()))
+
+
+def _phrase_year_error(html_content: str, source: Mapping[str, Any], year: int) -> AwardListError | None:
+    """Return why the prize phrase does not state the declared year (Issue #1279).
+
+    Every occurrence must state one year, and it must be the declared one. A
+    page whose occurrences disagree does not say which edition it lists.
+    """
+    stated = phrase_years(html_content, source)
+    phrase = str(source.get(YEAR_PHRASE_FIELD) or "").strip()
+    if not stated:
+        return AwardListError(REASON_YEAR_MISSING, f"award page never states the prize phrase {phrase!r} with a year")
+    if max(stated) > year:
+        return AwardListError(
+            REASON_YEAR_SUPERSEDED,
+            f"award page states the newer award year {max(stated)}; the declared {year} list needs a rollover check",
+        )
+    if len(set(stated)) > 1:
+        return AwardListError(
+            REASON_YEAR_MISSING,
+            f"award page states the prize phrase {phrase!r} with different years: "
+            + ", ".join(str(value) for value in sorted(set(stated))),
+        )
+    if stated[0] != year:
+        return AwardListError(REASON_YEAR_MISSING, f"award page does not state the declared award year {year}")
+    return None
+
+
 def stated_year_error(html_content: str, source: Mapping[str, Any]) -> AwardListError | None:
     """Return why the page does not state the declared award year, if it does not.
 
-    The year is read from the visible headings, or from the one element a
-    declared ``award_year_selector`` names. A page that also states a newer
-    year has rolled over to the next edition, so its rows are no longer the
-    declared year's rows.
+    The year is read from the visible headings, from the one element a
+    declared ``award_year_selector`` names, or from the declared prize phrase
+    wherever it occurs. A page that also states a newer year has rolled over
+    to the next edition, so its rows are no longer the declared year's rows.
     """
     year = _declared_year(source)
+    if _year_phrase(source) is not None:
+        return _phrase_year_error(html_content, source, year)
     year_selector = str(source.get(YEAR_SELECTOR_FIELD) or "").strip()
     texts = year_texts(html_content, source)
     if year_selector and any(len(text) > MAX_YEAR_LABEL_CHARS for text in texts):
@@ -955,11 +1460,44 @@ def award_year_error(
     return None
 
 
+def _field_values(collector: _CategoryRowCollector, index: int, source: Mapping[str, Any]) -> dict[str, str]:
+    """Return the title and author one row states in its declared elements (Issue #1279).
+
+    Each field is exactly one element with visible text. A missing, doubled,
+    blank, or nested field refuses the page: the row would not say which
+    text is its title and which its author.
+    """
+    texts = collector.row_field_texts[index - 1]
+    if collector.row_field_overlaps[index - 1]:
+        raise AwardListError(REASON_ROW_SHAPE, f"award row {index} sets one declared field element inside another")
+    selectors = source.get(ROW_FIELDS_FIELD) or {}
+    fields: dict[str, str] = {}
+    for name in ("title", "author"):
+        values = texts.get(name, [])
+        if len(values) != 1 or not values[0]:
+            state = "no" if not values else "a blank" if len(values) == 1 else f"{len(values)}"
+            raise AwardListError(
+                REASON_ROW_SHAPE,
+                f"award row {index} has {state} {name} element{'s' if len(values) > 1 else ''} "
+                f"matching {str(selectors.get(name, '')).strip()!r}; expected exactly one with visible text",
+            )
+        if len(values[0]) > MAX_ROW_CHARS:
+            raise AwardListError(REASON_ROW_SHAPE, f"award row {index} {name} is prose, not a {name}")
+        fields[name] = values[0]
+    return fields
+
+
 def award_rows(html_content: str, source: Mapping[str, Any]) -> tuple[AwardRow, ...]:
     """Return the declared categories' rows, or raise when the page has drifted."""
     headings = category_headings(source)
     expected = _declared_row_count(source)
     title_tag = _title_element(source)
+    container = _rows_container(source)
+    read_fields = bool(_row_fields(source))
+    declaration_error = _new_declaration_error(source)
+    if declaration_error:
+        # Two declarations that answer one question: the page is not read.
+        raise ValueError(declaration_error)
     collector = _collected(html_content, source)
     if collector.year_contains_rows:
         # The element contains a row or sits inside one. A row's own text, a
@@ -968,7 +1506,14 @@ def award_rows(html_content: str, source: Mapping[str, Any]) -> tuple[AwardRow, 
             REASON_YEAR_MISSING, f"{YEAR_SELECTOR_FIELD} matches an element that overlaps the award rows"
         )
     split_first = source.get(SPLIT_FIRST_FIELD) is True
-    segments = _row_segments(source.get(ROW_FORMAT_FIELD))
+    segments = [] if read_fields else _row_segments(source.get(ROW_FORMAT_FIELD))
+    if container and collector.container_matches != 1:
+        # Rows counted in two containers, or in none, are not the declared list.
+        raise AwardListError(
+            REASON_ROWS_CONTAINER,
+            f"award rows container '{source.get(ROWS_CONTAINER_FIELD)}' appears {collector.container_matches} "
+            "times; expected exactly once",
+        )
     for heading in headings:
         if collector.heading_matches[heading] != 1:
             raise AwardListError(
@@ -979,6 +1524,22 @@ def award_rows(html_content: str, source: Mapping[str, Any]) -> tuple[AwardRow, 
     rows: list[AwardRow] = []
     books: dict[tuple[str, tuple[str, ...]], str] = {}
     for index, text in enumerate(collector.rows, start=1):
+        if read_fields:
+            if collector.row_nested[index - 1]:
+                raise AwardListError(REASON_ROW_SHAPE, f"award row {index} holds another row")
+            fields = _field_values(collector, index, source)
+            if not author_names(fields["author"], source):
+                raise AwardListError(REASON_ROW_SHAPE, f"award row {index} states no primary author")
+            _refuse_name_suffix(index, fields["author"], source)
+            row = _unique_row(books, index, fields, text, collector.row_categories[index - 1], None, source)
+            rows.append(
+                replace(
+                    row,
+                    markup_path=collector.row_paths[index - 1],
+                    field_markup=collector.row_field_markup[index - 1],
+                )
+            )
+            continue
         title_span = None
         if title_tag:
             spans = collector.row_title_spans[index - 1]
@@ -1003,43 +1564,19 @@ def award_rows(html_content: str, source: Mapping[str, Any]) -> tuple[AwardRow, 
                 REASON_ROW_SHAPE,
                 f"award row {index} does not state a title and primary author in the declared row format",
             )
-        suffix = next((name for name in author_names(fields["author"], source) if _is_name_suffix(name)), "")
-        if suffix:
-            # ``Martin Luther King, Jr.`` is one author. Splitting it would
-            # publish a cut name and a coauthor who does not exist.
-            raise AwardListError(
-                REASON_ROW_SHAPE,
-                f"award row {index} lists '{suffix}' as an author; it is the suffix of a name "
-                "that contains a separator, which the declared author list cannot state",
-            )
+        _refuse_name_suffix(index, fields["author"], source)
         if not split_first and len(row_readings(text, segments, title_span=title_span)) > 1:
             raise AwardListError(
                 REASON_ROW_SHAPE,
                 f"award row {index} can be divided into title and author in more than one way; "
                 f"declare {SPLIT_FIRST_FIELD} only if the first separator always divides them",
             )
-        category = collector.row_categories[index - 1]
-        # One book is one mention. Listed under two declared categories it
-        # would be two rows that a single mention cannot both answer.
-        book = (
-            normalize_visible_text(fields["title"]),
-            tuple(sorted(normalize_visible_text(name) for name in author_names(fields["author"], source))),
-        )
-        if books.setdefault(book, category) != category:
-            raise AwardListError(
-                REASON_ROW_SHAPE,
-                f"award row {index} repeats a book listed under the declared category '{books[book]}'",
-            )
-        rows.append(
-            AwardRow(
-                title=fields["title"],
-                author=fields["author"],
-                rank=str(int(fields["rank"])) if "rank" in fields else "",
-                identifier=identifier,
-                text=text,
-                category=category,
-                title_span=title_span,
-            )
+        fields["identifier"] = identifier
+        row = _unique_row(books, index, fields, text, collector.row_categories[index - 1], title_span, source)
+        rows.append(replace(row, markup_path=collector.row_paths[index - 1]))
+    if container and len(rows) != expected:
+        raise AwardListError(
+            REASON_ROW_COUNT, f"award rows container exposes {len(rows)} rows; expected exactly {expected}"
         )
     for heading in headings:
         count = sum(1 for row in rows if row.category == heading)
@@ -1049,6 +1586,50 @@ def award_rows(html_content: str, source: Mapping[str, Any]) -> tuple[AwardRow, 
                 REASON_ROW_COUNT, f"award category{named} exposes {count} rows; expected exactly {expected}"
             )
     return tuple(rows)
+
+
+def _refuse_name_suffix(index: int, author_text: str, source: Mapping[str, Any]) -> None:
+    suffix = next((name for name in author_names(author_text, source) if _is_name_suffix(name)), "")
+    if suffix:
+        # ``Martin Luther King, Jr.`` is one author. Splitting it would
+        # publish a cut name and a coauthor who does not exist.
+        raise AwardListError(
+            REASON_ROW_SHAPE,
+            f"award row {index} lists '{suffix}' as an author; it is the suffix of a name "
+            "that contains a separator, which the declared author list cannot state",
+        )
+
+
+def _unique_row(
+    books: dict[tuple[str, tuple[str, ...]], str],
+    index: int,
+    fields: Mapping[str, str],
+    text: str,
+    category: str,
+    title_span: tuple[int, int] | None,
+    source: Mapping[str, Any],
+) -> AwardRow:
+    """Return one row, refusing a book already listed under another declared category."""
+    # One book is one mention. Listed under two declared categories it
+    # would be two rows that a single mention cannot both answer.
+    book = (
+        normalize_visible_text(fields["title"]),
+        tuple(sorted(normalize_visible_text(name) for name in author_names(fields["author"], source))),
+    )
+    if books.setdefault(book, category) != category:
+        raise AwardListError(
+            REASON_ROW_SHAPE,
+            f"award row {index} repeats a book listed under the declared category '{books[book]}'",
+        )
+    return AwardRow(
+        title=fields["title"],
+        author=fields["author"],
+        rank=str(int(fields["rank"])) if "rank" in fields else "",
+        identifier=fields.get("identifier", ""),
+        text=text,
+        category=category,
+        title_span=title_span,
+    )
 
 
 def award_page(html_content: str, source: Mapping[str, Any], *, reference_date: date | None) -> AwardPage:
@@ -1063,7 +1644,12 @@ def award_page(html_content: str, source: Mapping[str, Any], *, reference_date: 
     except ValueError as exc:
         raise AwardListError(REASON_DECLARATION, str(exc)) from exc
     headings = category_headings(source)
-    return AwardPage(year=_declared_year(source), category_heading=headings[0], rows=rows, category_headings=headings)
+    return AwardPage(
+        year=_declared_year(source),
+        category_heading=headings[0] if headings else "",
+        rows=rows,
+        category_headings=headings,
+    )
 
 
 def mention_violation(
@@ -1125,15 +1711,6 @@ def mention_violation(
     return validate_helper_metadata(entry, title_relation=requires_english_helper_fields(dict(source))).replace(
         "exact book list", "award list"
     )
-
-
-def page_identity(url: str) -> tuple[str, str]:
-    """Return the page a URL names, query included.
-
-    ``/awards?year=2026`` and ``/awards?year=2025`` are two lists, so the
-    query is part of the page; the fragment is not.
-    """
-    return normalize_source_identity(url.strip()), urlparse(url.strip()).query
 
 
 def _author_conjunction(source: Mapping[str, Any]) -> str:
@@ -1260,6 +1837,111 @@ def _row_markup(row: AwardRow, title_tag: str) -> str:
     )
 
 
+# Elements a replay page has of its own, so a recorded path does not repeat them.
+_DOCUMENT_TAGS: frozenset[str] = frozenset({"html", "head", "body"})
+
+
+def _open_tag(node: _Node) -> str:
+    _number, tag, classes = node
+    return f'<{tag} class="{_html.escape(classes)}">' if classes else f"<{tag}>"
+
+
+def _render_paths(items: list[tuple[tuple[_Node, ...], str]]) -> str:
+    """Render each item's content inside the elements its path names, in page order.
+
+    Items that share an element, such as the rows container or a row list,
+    are rendered inside one copy of it, because a path names each element
+    by its number in the reading the paths came from. Two items that end at
+    the same element, such as a page title that is also the year label, give
+    it its text once: the first item's.
+    """
+    markup: list[str] = []
+    open_nodes: list[_Node] = []
+    filled: set[int] = set()
+    for raw_path, content in sorted(items, key=lambda item: item[0][-1][0] if item[0] else 0):
+        if raw_path and raw_path[-1][0] in filled:
+            continue
+        if raw_path:
+            filled.add(raw_path[-1][0])
+        path = [node for node in raw_path if node[1] not in _DOCUMENT_TAGS]
+        shared = 0
+        while shared < min(len(open_nodes), len(path)) and open_nodes[shared][0] == path[shared][0]:
+            shared += 1
+        markup.extend(f"</{node[1]}>" for node in reversed(open_nodes[shared:]))
+        del open_nodes[shared:]
+        markup.extend(_open_tag(node) for node in path[shared:])
+        open_nodes.extend(path[shared:])
+        markup.append(content)
+    markup.extend(f"</{node[1]}>" for node in reversed(open_nodes))
+    return "".join(markup)
+
+
+def _fields_markup(row: AwardRow) -> str:
+    """Render a row's field elements as the page set them, each with its own text only.
+
+    The path of each field below the row is the one the page used, so the
+    author alternative that matched is the one replayed, and a table cell
+    stays a direct child of its row.
+    """
+    return _render_paths([(path, _html.escape(text)) for _name, path, text in row.field_markup])
+
+
+def _page_heading_markup(page_heading: str, source: Mapping[str, Any]) -> str:
+    title_chain = _class_chain(str(source.get("visible_title_selector") or ""))
+    title_class = f' class="{_html.escape(title_chain[-1])}"' if title_chain else ""
+    return _nested(title_chain[:-1], f"<h1{title_class}>{_html.escape(page_heading)}</h1>")
+
+
+def _document_shell(path: tuple[_Node, ...]) -> tuple[str, str]:
+    """Return the replay page's ``<html><body>`` with the classes the page gave them.
+
+    A container chain may name a class the page sets on ``<body>``, and the
+    shell is the only ``<body>`` a replay page has.
+    """
+    nodes = {tag: node for node in path if (tag := node[1]) in {"html", "body"}}
+    opening = "".join(_open_tag(nodes.get(tag, (0, tag, ""))) for tag in ("html", "body"))
+    return opening, "</body></html>"
+
+
+def _container_markup(
+    html_content: str, source: Mapping[str, Any], page_heading: str, year_text: str, rows: tuple[AwardRow, ...]
+) -> str:
+    """Render a page read inside a rows container (Issue #1279).
+
+    The container, each row, and each field are the elements the page used,
+    rendered once each. A page title or year label that sits inside the
+    container is rendered inside it, never inside a second container, and an
+    element that is both gets its text once.
+    """
+    collector = _collected(html_content, source)
+    title_tag = _title_element(source)
+    items: list[tuple[tuple[_Node, ...], str]] = []
+    for row in rows:
+        if row.field_markup:
+            items.extend((row.markup_path + path, _html.escape(text)) for _name, path, text in row.field_markup)
+        else:
+            items.append((row.markup_path, _row_markup(row, title_tag)))
+    title_inside = bool(collector.page_title_path)
+    year_inside = bool(collector.year_label_path) and _year_phrase(source) is None
+    lines: list[str] = []
+    if not title_inside and not year_inside:
+        lines.append(_replay_identity_markup(page_heading, year_text, source))
+    else:
+        if title_inside:
+            items.append((collector.page_title_path, _html.escape(page_heading)))
+        else:
+            lines.append(_page_heading_markup(page_heading, source))
+        if year_inside:
+            items.append((collector.year_label_path, _html.escape(year_text)))
+        elif source.get(YEAR_SELECTOR_FIELD):
+            lines.append(_nested(_class_chain(str(source[YEAR_SELECTOR_FIELD])), _html.escape(year_text)))
+        elif normalize_visible_text(year_text) != normalize_visible_text(page_heading):
+            lines.append(f"<h2>{_html.escape(year_text)}</h2>")
+    lines.append(_render_paths(items))
+    opening, closing = _document_shell(collector.container_path)
+    return f"<!doctype html>\n{opening}\n" + "\n".join(line for line in lines if line) + f"\n{closing}\n"
+
+
 def render_replay_html(html_content: str, source: Mapping[str, Any], page_heading: str) -> str:
     """Render the bounded replay page for an accepted award capture.
 
@@ -1267,12 +1949,24 @@ def render_replay_html(html_content: str, source: Mapping[str, Any], page_headin
     states the year, each declared category heading, and the row lines
     themselves, with the declared title element where the page sets it. A
     declared category label element keeps its paragraph shape.
+
+    A declared prize phrase is retained as that phrase with the year, not as
+    the prose around it. A page read inside a rows container keeps the
+    container, its rows and their field elements as the page set them, and
+    declared row fields keep the row element and the elements of its two
+    fields, each with its own text only (Issue #1279).
     """
     rows = award_rows(html_content, source)
     year = _declared_year(source)
     title_tag = _title_element(source)
     label_tag = _category_label_element(source)
-    year_text = next((text for text in year_texts(html_content, source) if str(year) in _YEAR_RE.findall(text)), "")
+    phrase = _year_phrase(source)
+    if phrase is not None:
+        year_text = f"{phrase[0]}{year}{phrase[1]}"
+    else:
+        year_text = next((text for text in year_texts(html_content, source) if str(year) in _YEAR_RE.findall(text)), "")
+    if _rows_container(source):
+        return _container_markup(html_content, source, page_heading, year_text, rows)
     lines = [_replay_identity_markup(page_heading, year_text, source)]
     row_tag, row_classes = _row_selector(source.get(ROW_SELECTOR_FIELD))
     # A category named by the page heading has no heading of its own, so its
@@ -1284,7 +1978,22 @@ def render_replay_html(html_content: str, source: Mapping[str, Any], page_headin
             lines.append(f"<p><{label_tag}>{_html.escape(category_heading)}</{label_tag}></p>")
         elif normalize_visible_text(category_heading) != page_title:
             lines.append(f"<h2>{_html.escape(category_heading)}</h2>")
-        markup = [_row_markup(row, title_tag) for row in rows if row.category == category_heading]
+        category_rows = [row for row in rows if row.category == category_heading]
+        if category_rows and category_rows[0].field_markup:
+            # Each row is its own element with its own field elements, so a
+            # table row keeps its cells and a list item stays an item.
+            wrapper = {"tr": "table", "li": "ul", "dd": "dl", "p": "div"}.get(row_tag, "")
+            if wrapper:
+                opening, closing = f"<{wrapper}>", f"</{wrapper}>"
+            else:
+                ancestors = () if row_tag else row_classes[:-1]
+                opening = "".join(f'<div class="{_html.escape(name)}">' for name in ancestors)
+                closing = "</div>" * len(ancestors)
+            lines.append(opening)
+            lines.extend(_render_paths([(row.markup_path[-1:], _fields_markup(row))]) for row in category_rows)
+            lines.append(closing)
+            continue
+        markup = [_row_markup(row, title_tag) for row in category_rows]
         if row_tag == "tr":
             lines.append("<table>")
             lines.extend(f"<tr><td>{line}</td></tr>" for line in markup)
@@ -1301,3 +2010,59 @@ def render_replay_html(html_content: str, source: Mapping[str, Any], page_headin
             lines.extend(f'<div class="{_html.escape(row_classes[-1])}">{line}</div>' for line in markup)
             lines.append("</div>" * (len(row_classes) - 1))
     return "<!doctype html>\n<html><body>\n" + "\n".join(line for line in lines if line) + "\n</body></html>\n"
+
+
+def retained_page_data(page_data: Mapping[str, Any], source: Mapping[str, Any]) -> dict[str, Any]:
+    """Reduce a validated award page to what the contract reads (Issue #1338).
+
+    A live page is validated whole, then kept only as the page heading, the
+    text that states the year and the rows: the page the replay fixture holds.
+    Review prose, shop boxes and anything else on the page never reach a
+    capture or the model. A declared visible marker the page shows outside
+    them is kept as its own text, with nothing around it, and declared table
+    headers outside them as one header row of those headers alone, so the
+    stored page still meets its declaration. A page that cannot be reduced raises
+    ``ValueError``.
+    """
+    from autoscout.capture_sanitization import sanitize_captured_html
+    from autoscout.source_page_identity import parse_visible_page_identity
+    from autoscout.source_page_identity import table_header_row_found
+    from autoscout.source_page_identity import visible_page_text
+
+    markup = str(page_data.get("html", ""))
+    identity = parse_visible_page_identity(markup, str(source.get("visible_title_selector") or ""))
+    expected = normalize_visible_text(str(source.get("expected_page_heading") or ""))
+    heading = next(
+        (text for text in identity.identity_texts if expected and normalize_visible_text(text) == expected),
+        identity.identity_texts[0] if identity.identity_texts else "",
+    )
+    if not heading:
+        raise ValueError("award page has no visible heading to retain")
+    reduced = render_replay_html(markup, source, heading)
+    page_text, reduced_text = visible_page_text(markup), visible_page_text(reduced)
+    evidence = "".join(
+        f"<aside>{_html.escape(marker)}</aside>\n"
+        for marker in _declared_visible_markers(source)
+        if normalize_visible_text(marker) in page_text and normalize_visible_text(marker) not in reduced_text
+    )
+    if evidence:
+        reduced = reduced.replace("</body>", f"{evidence}</body>", 1)
+    raw_headers = source.get("expected_table_headers", [])
+    headers = [str(value).strip() for value in raw_headers] if isinstance(raw_headers, list) else []
+    headers = [header for header in headers if header]
+    if headers and table_header_row_found(markup, headers) and not table_header_row_found(reduced, headers):
+        # The declared header cells, as their own text in one header row,
+        # first in the body so no award row scope can take the row in.
+        cells = "".join(f"<th>{_html.escape(header)}</th>" for header in headers)
+        reduced = re.sub(
+            r"<body\b[^>]*>", lambda body: f"{body.group(0)}\n<table><tr>{cells}</tr></table>", reduced, count=1
+        )
+    return {**page_data, "html": sanitize_captured_html(reduced)}
+
+
+def _declared_visible_markers(source: Mapping[str, Any]) -> list[str]:
+    """The texts page validation looks for anywhere in the visible page."""
+    raw = source.get("expected_visible_markers", [])
+    markers = [str(value).strip() for value in raw] if isinstance(raw, list) else []
+    markers += [str(source.get(field) or "").strip() for field in ("expected_sort_label", "expected_range_marker")]
+    return [marker for marker in markers if marker]

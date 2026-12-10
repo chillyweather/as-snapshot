@@ -23,12 +23,14 @@ from dataclasses import field
 from pathlib import Path
 from typing import Any
 
+from autoscout.annual_edition import ANNUAL_EDITION_FIELD
 from autoscout.annual_edition import AnnualEdition
 from autoscout.annual_edition import parse_annual_edition
 from autoscout.annual_source_audit import ROLLOVER_AVAILABLE
 from autoscout.annual_source_audit import STABLE_URL_NEW_EDITION
 from autoscout.annual_source_audit import STAGE_REVIEW_REQUIRED
 from autoscout.annual_source_audit import AnnualSourceVerdict
+from autoscout.year_end_list import LIST_KIND_FIELD
 
 KIND_EDITION_ROLLOVER = "edition-rollover"
 KIND_STABLE_URL_REFRESH = "stable-url-edition-refresh"
@@ -69,7 +71,9 @@ _NOT_PAGE_SHAPE = frozenset(
         "name",
         "portfolio_name",
         "url",
-        "annual_edition",
+        ANNUAL_EDITION_FIELD,
+        # The kind of a Year-End List carries no year: the next edition keeps it (#1304).
+        LIST_KIND_FIELD,
         "notes",
         "lifecycle_status",
         "lifecycle_note",
@@ -153,11 +157,58 @@ def describe_evidence(verdict: AnnualSourceVerdict) -> list[str]:
     return lines
 
 
-def _record_handling(old: SourceState, new: SourceState, wiring: RepositoryWiring) -> tuple[str, str, str]:
+def _year_end_list_name(name: str, old: SourceState, new_year: int) -> tuple[str, str]:
+    """The new edition's name of a Year-End List, and why it differs from *name* (empty when it does not).
+
+    A Year-End List is resolved by source name, so an edition of another year
+    never shares its predecessor's name (#1304): a name without the new year
+    gets it appended, and a name still equal to the old one (an old name that
+    already carried the new year, as a list of the next year's anticipated
+    books does) gets ``(<new year> edition)``, the list year the review shows.
+    """
+    if new_year == old.edition_year:
+        return name, ""
+    year = rf"(?<!\d){new_year}(?!\d)"
+    if not re.search(year, name):
+        appended = f"{name} {new_year}"
+        return (
+            appended,
+            f"the old name carries no year, so the new record is named {appended!r}: the old name with the new "
+            f"edition's year {new_year} appended",
+        )
+    if name == old.name:
+        distinct = f"{name} ({new_year} edition)"
+        return (
+            distinct,
+            f"the old name already carries the year {new_year}, so the new record is named {distinct!r}: the old "
+            f"name with the new edition's year {new_year} appended as its edition",
+        )
+    return name, ""
+
+
+def _record_handling(
+    old: SourceState,
+    new: SourceState,
+    wiring: RepositoryWiring,
+    *,
+    year_end_list: bool = False,
+    name_note: str = "",
+) -> tuple[str, str, str]:
     if new.name == old.name:
         return (
             UPDATE_IN_PLACE,
             "the source name does not change, so every reference to it, including any benchmark case, stays valid",
+            "",
+        )
+    if year_end_list:
+        # A Year-End List is resolved by source name, so the previous edition
+        # must stay configured with its own year and kind (#1304).
+        return (
+            RETIRE_OLD_AND_ADD_NEW,
+            f"{old.name!r} declares {LIST_KIND_FIELD}, and a Year-End List is resolved by source name: the old "
+            f"record is retired with its {ANNUAL_EDITION_FIELD} (edition_year {old.edition_year}) and "
+            f"{LIST_KIND_FIELD}, not renamed, so the books it reported keep their Year-End List, and a new record "
+            "is added" + (f"; {name_note}" if name_note else ""),
             "",
         )
     if old.name in wiring.benchmark_cases:
@@ -282,8 +333,11 @@ def build_proposal(
             new_stage = old.stage
             basis = "the tracked stage, kept: the source declares no stage_markers, so one URL carries the whole cycle"
         new_url = verdict.proposed_url or f"to be located from the landing page {declared.landing_url}"
-    new = SourceState(proposed_name(old.name, old, new_year, new_stage), new_url, new_year, new_stage)
-    handling, reason, alternative = _record_handling(old, new, wiring)
+    renamed = proposed_name(old.name, old, new_year, new_stage)
+    year_end_list = LIST_KIND_FIELD in source
+    new_name, name_note = _year_end_list_name(renamed, old, new_year) if year_end_list else (renamed, "")
+    new = SourceState(new_name, new_url, new_year, new_stage)
+    handling, reason, alternative = _record_handling(old, new, wiring, year_end_list=year_end_list, name_note=name_note)
     alternatives: tuple[str, ...] = ()
     if kind == KIND_STAGE_CHANGE:
         alternatives = (

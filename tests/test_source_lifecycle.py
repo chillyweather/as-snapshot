@@ -2,17 +2,17 @@ from __future__ import annotations
 
 import json
 import subprocess
-import sys
 from pathlib import Path
 
 import pytest
+from cli_support import run_cli
 from source_contract_battery import assert_source_onboarding_metadata
 from state_store_support import seed_state
 from test_source_onboarding_contract import LEGACY_PORTFOLIO_SOURCES
 
 
 def run_autoscout(*args: str) -> subprocess.CompletedProcess[str]:
-    return subprocess.run([sys.executable, "-m", "autoscout", *args], check=False, capture_output=True, text=True)
+    return run_cli(*args)
 
 
 def write_config(path: Path, sources: list[dict], run_date: str = "2026-06-15", **extra: object) -> None:

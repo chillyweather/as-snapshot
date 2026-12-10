@@ -34,6 +34,8 @@ from datetime import date
 from pathlib import Path
 from typing import ClassVar
 
+from built_once import copy_of_built
+from built_once import without_background_git_maintenance
 from state_store_support import state_databases
 
 from autoscout.__main__ import main as cli_main
@@ -58,12 +60,31 @@ REAL_DOCTOR_LAUNCHER = REPO_ROOT / "scripts" / "doctor"
 
 
 def _init_git_repo(path: Path, with_remote: bool = True) -> None:
+    """Make *path* a repository on main with one commit, pushed to a remote inside its ``.git``.
+
+    The repository is built once per process and copied (#1341). The copy
+    points its origin at its own remote, the one path the build holds, and
+    refreshes the index's file stat data, which the copy changed.
+    """
+    copy_of_built((__name__, "_init_git_repo", with_remote), lambda built: _build_git_repo(built, with_remote), path)
+    if with_remote:
+        subprocess.run(
+            ["git", "remote", "set-url", "origin", str(path / ".git" / "test-remote.git")],
+            cwd=str(path),
+            capture_output=True,
+            check=True,
+        )
+    subprocess.run(["git", "update-index", "-q", "--refresh"], cwd=str(path), capture_output=True, check=True)
+
+
+def _build_git_repo(path: Path, with_remote: bool) -> None:
     subprocess.run(
         ["git", "init", "-b", "main"],
         cwd=str(path),
         capture_output=True,
         check=True,
     )
+    without_background_git_maintenance(path)
     subprocess.run(
         ["git", "config", "user.email", "test@test.test"],
         cwd=str(path),
@@ -99,6 +120,7 @@ def _init_git_repo(path: Path, with_remote: bool = True) -> None:
             capture_output=True,
             check=True,
         )
+        without_background_git_maintenance(remote_path)
         subprocess.run(
             ["git", "remote", "add", "origin", str(remote_path)],
             cwd=str(path),

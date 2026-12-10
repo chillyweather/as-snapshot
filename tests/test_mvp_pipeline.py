@@ -6,11 +6,13 @@ import unittest
 from contextlib import redirect_stderr
 from pathlib import Path
 
+from cli_support import run_cli
 from state_store_support import seed_state
 
 from autoscout import russian_editions as autoscout_main
 from autoscout.cli.weekly import run_mvp as _cli_run_mvp
 from autoscout.content_description import DESCRIPTION_FALLBACK
+from tests.built_once import built_once
 from tests.fixtures import copy_fixture
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -43,6 +45,23 @@ def run_pipeline(tmp_path: Path, config_path: Path, output_dir: Path | None = No
         return _InProcessResult(1, captured.getvalue() + str(e)), output_dir
     except Exception as e:
         return _InProcessResult(1, captured.getvalue() + "\n" + str(e)), output_dir
+
+
+_RUN_ONCE_RESULTS: dict[str, _InProcessResult] = {}
+
+
+def _run_once(config_path: str) -> tuple[_InProcessResult, Path]:
+    """One run of a checked-in config with no state directory, run once per process (#1341).
+
+    The tests that only read what that run wrote share it, and still assert on
+    its exit status.
+    """
+
+    def build(directory: Path) -> None:
+        _RUN_ONCE_RESULTS[config_path] = run_pipeline(directory, Path(config_path))[0]
+
+    root = built_once(("mvp-pipeline-run", config_path), build)
+    return _RUN_ONCE_RESULTS[config_path], root / "runs"
 
 
 class MvpPipelineTests(unittest.TestCase):
@@ -1841,221 +1860,208 @@ class MvpPipelineTests(unittest.TestCase):
             self.assertIn("Dima review", review_notes.read_text(encoding="utf-8"))
 
     def test_recorded_media_list_trial_preserves_weekly_report_contracts(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            tmp_path = Path(tmp)
+        result, output_dir = _run_once("configs/recorded-media-trial.json")
 
-            result, output_dir = run_pipeline(tmp_path, Path("configs/recorded-media-trial.json"))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        with (output_dir / "editor-facing.csv").open(encoding="utf-8", newline="") as handle:
+            reader = csv.reader(handle)
+            header = next(reader)
+        self.assertEqual(
+            header,
+            [
+                "Title",
+                "Author",
+                "Annotation",
+                "Description",
+                "Description status",
+                "Signal count",
+                "Visible-risk status",
+                "Risk comment",
+                "English title",
+                "English author display",
+                "English annotation",
+                "Check date",
+                "Source",
+                "Source URL",
+                "Publisher / year",
+                "Category / topic",
+                "Why it entered the list",
+                "Signal summary",
+                "Priority label",
+                "Russian-edition status",
+                "Russian-edition URL",
+                "Links",
+                "Update delta",
+                "Lifecycle",
+                "Review context",
+                "Taste profile notes",
+                "Editor status",
+                "Editor note",
+                "Candidate ID",
+                "Durable Candidate ID",
+            ],
+        )
 
-            self.assertEqual(result.returncode, 0, result.stderr)
-            with (output_dir / "editor-facing.csv").open(encoding="utf-8", newline="") as handle:
-                reader = csv.reader(handle)
-                header = next(reader)
-            self.assertEqual(
-                header,
-                [
-                    "Title",
-                    "Author",
-                    "Annotation",
-                    "Description",
-                    "Description status",
-                    "Signal count",
-                    "Visible-risk status",
-                    "Risk comment",
-                    "English title",
-                    "English author display",
-                    "English annotation",
-                    "Check date",
-                    "Source",
-                    "Source URL",
-                    "Publisher / year",
-                    "Category / topic",
-                    "Why it entered the list",
-                    "Signal summary",
-                    "Priority label",
-                    "Russian-edition status",
-                    "Russian-edition URL",
-                    "Links",
-                    "Update delta",
-                    "Lifecycle",
-                    "Review context",
-                    "Taste profile notes",
-                    "Editor status",
-                    "Editor note",
-                    "Candidate ID",
-                    "Durable Candidate ID",
-                ],
-            )
+        summary = json.loads((output_dir / "run-summary.json").read_text(encoding="utf-8"))
+        self.assertEqual(summary["raw_candidate_count"], 16)
+        self.assertEqual(summary["excluded_candidate_count"], 4)
+        self.assertEqual(summary["editor_facing_count"], 10)
+        self.assertEqual(summary["shortfall_reason"], "")
+        self.assertEqual(
+            summary["major_warnings"],
+            [
+                "10 editor-facing rows have unclear Russian-edition status",
+                # Issue #714: every status was supplied with its mention,
+                # so the Visible Risk screen concluded on none of the rows.
+                "Visible Risk screen concluded for none of 10 editor-facing rows",
+            ],
+        )
 
-            summary = json.loads((output_dir / "run-summary.json").read_text(encoding="utf-8"))
-            self.assertEqual(summary["raw_candidate_count"], 16)
-            self.assertEqual(summary["excluded_candidate_count"], 4)
-            self.assertEqual(summary["editor_facing_count"], 10)
-            self.assertEqual(summary["shortfall_reason"], "")
-            self.assertEqual(
-                summary["major_warnings"],
-                [
-                    "10 editor-facing rows have unclear Russian-edition status",
-                    # Issue #714: every status was supplied with its mention,
-                    # so the Visible Risk screen concluded on none of the rows.
-                    "Visible Risk screen concluded for none of 10 editor-facing rows",
-                ],
-            )
+        with (output_dir / "editor-facing.csv").open(encoding="utf-8", newline="") as handle:
+            rows = list(csv.DictReader(handle))
+        self.assertEqual(
+            [],
+            [row["Title"] for row in rows if not row["Publisher / year"].strip()],
+        )
+        self.assertNotIn(
+            "The Anxious Generation: How the Great Rewiring of Childhood Is Causing an Epidemic of Mental Illness",
+            {row["Title"] for row in rows},
+        )
+        risk_rows = [row for row in rows if row["Visible-risk status"] == "clear visible risk"]
+        self.assertGreaterEqual(len(risk_rows), 1)
+        self.assertTrue(all(row["Priority label"] == "D" for row in risk_rows))
 
-            with (output_dir / "editor-facing.csv").open(encoding="utf-8", newline="") as handle:
-                rows = list(csv.DictReader(handle))
-            self.assertEqual(
-                [],
-                [row["Title"] for row in rows if not row["Publisher / year"].strip()],
-            )
-            self.assertNotIn(
+        exclusions = json.loads((output_dir / "internal-exclusions.json").read_text(encoding="utf-8"))
+        self.assertEqual(len(exclusions), 4)
+        self.assertEqual(
+            {exclusion["title"] for exclusion in exclusions},
+            {
                 "The Anxious Generation: How the Great Rewiring of Childhood Is Causing an Epidemic of Mental Illness",
-                {row["Title"] for row in rows},
-            )
-            risk_rows = [row for row in rows if row["Visible-risk status"] == "clear visible risk"]
-            self.assertGreaterEqual(len(risk_rows), 1)
-            self.assertTrue(all(row["Priority label"] == "D" for row in risk_rows))
-
-            exclusions = json.loads((output_dir / "internal-exclusions.json").read_text(encoding="utf-8"))
-            self.assertEqual(len(exclusions), 4)
-            self.assertEqual(
-                {exclusion["title"] for exclusion in exclusions},
-                {
-                    "The Anxious Generation: How the Great Rewiring of Childhood Is Causing an Epidemic of Mental Illness",
-                    "Challenger: A True Story of Heroism and Disaster on the Edge of Space",
-                    "Smoke and Ashes: Opium's Hidden Histories",
-                },
-            )
-            self.assertTrue(all(exclusion["exclusion_reason"] == "found in Russian" for exclusion in exclusions))
+                "Challenger: A True Story of Heroism and Disaster on the Edge of Space",
+                "Smoke and Ashes: Opium's Hidden Histories",
+            },
+        )
+        self.assertTrue(all(exclusion["exclusion_reason"] == "found in Russian" for exclusion in exclusions))
 
     def test_recorded_media_list_trial_aggregates_multi_family_signals(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            tmp_path = Path(tmp)
-            result, output_dir = run_pipeline(tmp_path, Path("configs/recorded-media-trial.json"))
+        result, output_dir = _run_once("configs/recorded-media-trial.json")
 
-            self.assertEqual(result.returncode, 0, result.stderr)
-            candidates = json.loads((output_dir / "scouting-candidates.json").read_text(encoding="utf-8"))
-            multi_signal_candidates = [
-                candidate for candidate in candidates if candidate.get("independent_signal_count", 0) >= 2
-            ]
+        self.assertEqual(result.returncode, 0, result.stderr)
+        candidates = json.loads((output_dir / "scouting-candidates.json").read_text(encoding="utf-8"))
+        multi_signal_candidates = [
+            candidate for candidate in candidates if candidate.get("independent_signal_count", 0) >= 2
+        ]
 
-            self.assertGreaterEqual(len(multi_signal_candidates), 2)
-            self.assertIn(
-                {"media/curated list", "award"},
-                [set(candidate.get("independent_signal_families", [])) for candidate in multi_signal_candidates],
-            )
-            self.assertIn(
-                {"media/curated list", "bestseller/ranking"},
-                [set(candidate.get("independent_signal_families", [])) for candidate in multi_signal_candidates],
-            )
-            self.assertIn(
-                "award",
-                {
-                    str(candidate.get("primary_signal", {}).get("source_family", ""))
-                    for candidate in multi_signal_candidates
-                },
-            )
+        self.assertGreaterEqual(len(multi_signal_candidates), 2)
+        self.assertIn(
+            {"media/curated list", "award"},
+            [set(candidate.get("independent_signal_families", [])) for candidate in multi_signal_candidates],
+        )
+        self.assertIn(
+            {"media/curated list", "bestseller/ranking"},
+            [set(candidate.get("independent_signal_families", [])) for candidate in multi_signal_candidates],
+        )
+        self.assertIn(
+            "award",
+            {
+                str(candidate.get("primary_signal", {}).get("source_family", ""))
+                for candidate in multi_signal_candidates
+            },
+        )
 
-            with (output_dir / "editor-facing.csv").open(encoding="utf-8", newline="") as handle:
-                rows = list(csv.DictReader(handle))
-            self.assertIn("B", {row["Priority label"] for row in rows})
+        with (output_dir / "editor-facing.csv").open(encoding="utf-8", newline="") as handle:
+            rows = list(csv.DictReader(handle))
+        self.assertIn("B", {row["Priority label"] for row in rows})
 
     def test_recorded_media_list_trial_writes_pilot_status_with_incomplete_verification(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            tmp_path = Path(tmp)
-            result, output_dir = run_pipeline(tmp_path, Path("configs/recorded-media-trial.json"))
+        result, output_dir = _run_once("configs/recorded-media-trial.json")
 
-            self.assertEqual(result.returncode, 0, result.stderr)
-            pilot_status = json.loads((output_dir / "pilot-status.json").read_text(encoding="utf-8"))
-            self.assertFalse(pilot_status["ready_for_editor"])
-            self.assertEqual(pilot_status["editor_facing_count"], 10)
-            self.assertEqual(pilot_status["csv_path"], "editor-facing.csv")
-            self.assertIn("unclear Russian-edition status", " ".join(pilot_status["caveats"]))
-            self.assertIn("Not ready to share with the editor friend", pilot_status["share_note"])
-            self.assertEqual(
-                pilot_status["shareable_artifacts"],
-                [
-                    {
-                        "path": "editor-facing.csv",
-                        "purpose": "editor-facing Weekly Report Rows for pilot review",
-                    },
-                    {
-                        "path": "editor-review-guide.md",
-                        "purpose": "plain-language review prompts and pilot caveats for the editor",
-                    },
-                ],
-            )
-            internal_paths = {artifact["path"] for artifact in pilot_status["internal_artifacts"]}
-            self.assertIn("run-summary.json", internal_paths)
-            self.assertIn("source-runs.json", internal_paths)
-            self.assertIn("source-proposals.json", internal_paths)
-            self.assertIn("internal-exclusions.json", internal_paths)
-            self.assertIn("russian-edition-checks.json", internal_paths)
-            self.assertEqual(pilot_status["readiness_basis"]["editor_facing_count"], 10)
-            self.assertEqual(pilot_status["readiness_basis"]["editor_row_target"], 10)
-            self.assertEqual(pilot_status["readiness_basis"]["pilot_row_min"], 8)
-            self.assertEqual(pilot_status["readiness_basis"]["pilot_row_max"], 12)
-            self.assertEqual(pilot_status["readiness_basis"]["shortfall_reason"], "")
-            # Unclear Russian status plus the issue #714 inert-screen warning.
-            self.assertEqual(pilot_status["readiness_basis"]["major_warning_count"], 2)
-            self.assertTrue(pilot_status["readiness_basis"]["found_in_russian_exclusions_stay_internal"])
-            self.assertTrue(pilot_status["readiness_basis"]["clear_visible_risk_rows_stay_visible"])
-            self.assertIn("source_contributions", pilot_status["readiness_basis"])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        pilot_status = json.loads((output_dir / "pilot-status.json").read_text(encoding="utf-8"))
+        self.assertFalse(pilot_status["ready_for_editor"])
+        self.assertEqual(pilot_status["editor_facing_count"], 10)
+        self.assertEqual(pilot_status["csv_path"], "editor-facing.csv")
+        self.assertIn("unclear Russian-edition status", " ".join(pilot_status["caveats"]))
+        self.assertIn("Not ready to share with the editor friend", pilot_status["share_note"])
+        self.assertEqual(
+            pilot_status["shareable_artifacts"],
+            [
+                {
+                    "path": "editor-facing.csv",
+                    "purpose": "editor-facing Weekly Report Rows for pilot review",
+                },
+                {
+                    "path": "editor-review-guide.md",
+                    "purpose": "plain-language review prompts and pilot caveats for the editor",
+                },
+            ],
+        )
+        internal_paths = {artifact["path"] for artifact in pilot_status["internal_artifacts"]}
+        self.assertIn("run-summary.json", internal_paths)
+        self.assertIn("source-runs.json", internal_paths)
+        self.assertIn("source-proposals.json", internal_paths)
+        self.assertIn("internal-exclusions.json", internal_paths)
+        self.assertIn("russian-edition-checks.json", internal_paths)
+        self.assertEqual(pilot_status["readiness_basis"]["editor_facing_count"], 10)
+        self.assertEqual(pilot_status["readiness_basis"]["editor_row_target"], 10)
+        self.assertEqual(pilot_status["readiness_basis"]["pilot_row_min"], 8)
+        self.assertEqual(pilot_status["readiness_basis"]["pilot_row_max"], 12)
+        self.assertEqual(pilot_status["readiness_basis"]["shortfall_reason"], "")
+        # Unclear Russian status plus the issue #714 inert-screen warning.
+        self.assertEqual(pilot_status["readiness_basis"]["major_warning_count"], 2)
+        self.assertTrue(pilot_status["readiness_basis"]["found_in_russian_exclusions_stay_internal"])
+        self.assertTrue(pilot_status["readiness_basis"]["clear_visible_risk_rows_stay_visible"])
+        self.assertIn("source_contributions", pilot_status["readiness_basis"])
 
     def test_recorded_media_trial_visible_rows_all_have_richer_russian_content_descriptions(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            tmp_path = Path(tmp)
-            result, output_dir = run_pipeline(tmp_path, Path("configs/recorded-media-trial.json"))
+        result, output_dir = _run_once("configs/recorded-media-trial.json")
 
-            self.assertEqual(result.returncode, 0, result.stderr)
-            candidates = json.loads((output_dir / "scouting-candidates.json").read_text(encoding="utf-8"))
-            self.assertEqual(len(candidates), 10)
-            missing = [
-                candidate["title"]
-                for candidate in candidates
-                if not str(candidate.get("content_description", "")).strip()
-            ]
-            self.assertEqual(missing, [])
-            for candidate in candidates:
-                description = str(candidate["content_description"])
-                self.assertGreaterEqual(description.count("."), 2, candidate["title"])
-                self.assertLessEqual(len(description), 700, candidate["title"])
-                self.assertTrue(has_cyrillic(description), candidate["title"])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        candidates = json.loads((output_dir / "scouting-candidates.json").read_text(encoding="utf-8"))
+        self.assertEqual(len(candidates), 10)
+        missing = [
+            candidate["title"] for candidate in candidates if not str(candidate.get("content_description", "")).strip()
+        ]
+        self.assertEqual(missing, [])
+        for candidate in candidates:
+            description = str(candidate["content_description"])
+            self.assertGreaterEqual(description.count("."), 2, candidate["title"])
+            self.assertLessEqual(len(description), 700, candidate["title"])
+            self.assertTrue(has_cyrillic(description), candidate["title"])
 
-            descriptions_by_title = {candidate["title"]: candidate["content_description"] for candidate in candidates}
-            with (output_dir / "editor-facing.csv").open(encoding="utf-8", newline="") as handle:
-                rows = list(csv.DictReader(handle))
-            for row in rows:
-                self.assertTrue(
-                    row["Description"].startswith(descriptions_by_title[row["Title"]]),
-                    row["Title"],
-                )
-                self.assertTrue(has_cyrillic(row["Description"]), row["Title"])
+        descriptions_by_title = {candidate["title"]: candidate["content_description"] for candidate in candidates}
+        with (output_dir / "editor-facing.csv").open(encoding="utf-8", newline="") as handle:
+            rows = list(csv.DictReader(handle))
+        for row in rows:
+            self.assertTrue(
+                row["Description"].startswith(descriptions_by_title[row["Title"]]),
+                row["Title"],
+            )
+            self.assertTrue(has_cyrillic(row["Description"]), row["Title"])
 
     def test_recorded_media_trial_writes_editor_review_guide_for_pilot(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            tmp_path = Path(tmp)
-            result, output_dir = run_pipeline(tmp_path, Path("configs/recorded-media-trial.json"))
+        result, output_dir = _run_once("configs/recorded-media-trial.json")
 
-            self.assertEqual(result.returncode, 0, result.stderr)
-            pilot_status = json.loads((output_dir / "pilot-status.json").read_text(encoding="utf-8"))
-            self.assertEqual(pilot_status["editor_review_guide_path"], "editor-review-guide.md")
-            guide = (output_dir / "editor-review-guide.md").read_text(encoding="utf-8")
-            self.assertIn("recorded scouting trial", guide)
-            self.assertIn("not a production weekly report", guide)
-            self.assertIn("not legal clearance", guide)
-            self.assertIn("rights availability is not determined", guide)
-            self.assertIn("configured checks and recorded fixtures", guide)
-            for review_prompt in (
-                "Are these plausible Scouting Candidates?",
-                "Are Evidence Notes concise and useful?",
-                "Are Source, Source URL, Signal Summary, and Links enough to verify provenance?",
-                "Do Priority Labels match editorial intuition?",
-                "Are Russian-edition statuses understandable?",
-                "Are Visible Risk statuses and comments understandable?",
-                "Are English helper fields useful where present?",
-                "Does one Weekly Report Row per Scouting Candidate work for review?",
-            ):
-                self.assertIn(review_prompt, guide)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        pilot_status = json.loads((output_dir / "pilot-status.json").read_text(encoding="utf-8"))
+        self.assertEqual(pilot_status["editor_review_guide_path"], "editor-review-guide.md")
+        guide = (output_dir / "editor-review-guide.md").read_text(encoding="utf-8")
+        self.assertIn("recorded scouting trial", guide)
+        self.assertIn("not a production weekly report", guide)
+        self.assertIn("not legal clearance", guide)
+        self.assertIn("rights availability is not determined", guide)
+        self.assertIn("configured checks and recorded fixtures", guide)
+        for review_prompt in (
+            "Are these plausible Scouting Candidates?",
+            "Are Evidence Notes concise and useful?",
+            "Are Source, Source URL, Signal Summary, and Links enough to verify provenance?",
+            "Do Priority Labels match editorial intuition?",
+            "Are Russian-edition statuses understandable?",
+            "Are Visible Risk statuses and comments understandable?",
+            "Are English helper fields useful where present?",
+            "Does one Weekly Report Row per Scouting Candidate work for review?",
+        ):
+            self.assertIn(review_prompt, guide)
 
     def test_pilot_status_documents_feedback_intake_contract(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -2143,25 +2149,23 @@ class MvpPipelineTests(unittest.TestCase):
         self.assertNotIn("russian_edition_status_source", config_text)
         self.assertIn("russian_edition_checks", config_text)
 
-        with tempfile.TemporaryDirectory() as tmp:
-            tmp_path = Path(tmp)
-            result, output_dir = run_pipeline(tmp_path, Path("configs/recorded-media-trial.json"))
+        result, output_dir = _run_once("configs/recorded-media-trial.json")
 
-            self.assertEqual(result.returncode, 0, result.stderr)
-            with (output_dir / "editor-facing.csv").open(encoding="utf-8", newline="") as handle:
-                rows = list(csv.DictReader(handle))
-            self.assertEqual(len(rows), 10)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        with (output_dir / "editor-facing.csv").open(encoding="utf-8", newline="") as handle:
+            rows = list(csv.DictReader(handle))
+        self.assertEqual(len(rows), 10)
 
-            exclusions = json.loads((output_dir / "internal-exclusions.json").read_text(encoding="utf-8"))
-            self.assertEqual(len(exclusions), 4)
-            self.assertTrue(all(row["exclusion_reason"] == "found in Russian" for row in exclusions))
+        exclusions = json.loads((output_dir / "internal-exclusions.json").read_text(encoding="utf-8"))
+        self.assertEqual(len(exclusions), 4)
+        self.assertTrue(all(row["exclusion_reason"] == "found in Russian" for row in exclusions))
 
-            russian_checks = json.loads((output_dir / "russian-edition-checks.json").read_text(encoding="utf-8"))
-            self.assertGreaterEqual(len(russian_checks["candidate_checks"]), 10)
-            self.assertIn(
-                "found in Russian",
-                {check["resolved_status"] for check in russian_checks["candidate_checks"]},
-            )
+        russian_checks = json.loads((output_dir / "russian-edition-checks.json").read_text(encoding="utf-8"))
+        self.assertGreaterEqual(len(russian_checks["candidate_checks"]), 10)
+        self.assertIn(
+            "found in Russian",
+            {check["resolved_status"] for check in russian_checks["candidate_checks"]},
+        )
 
     def test_obvious_duplicate_mentions_merge_into_one_work_level_candidate(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -4244,22 +4248,20 @@ class MvpPipelineTests(unittest.TestCase):
             self.assertEqual([run["status"] for run in source_runs], ["collected", "skipped"])
 
     def test_checked_in_current_weekly_config_does_not_ship_placeholder_rows(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            tmp_path = Path(tmp)
-            result, output_dir = run_pipeline(tmp_path, Path("configs/current-weekly-pilot.json"))
+        result, output_dir = _run_once("configs/current-weekly-pilot.json")
 
-            self.assertEqual(result.returncode, 0, result.stderr)
-            with (output_dir / "editor-facing.csv").open(encoding="utf-8", newline="") as handle:
-                rows = list(csv.DictReader(handle))
-            combined_text = "\n".join("\n".join([row["Title"], row["Description"], row["Annotation"]]) for row in rows)
-            self.assertNotIn("Current Pilot Signal", combined_text)
-            self.assertNotIn("Original scouting note", combined_text)
-            self.assertGreater(len(rows), 0)
-            self.assertTrue(all(row["Title"].strip() for row in rows))
-            self.assertTrue(all(row["Description"].strip() for row in rows))
-            self.assertTrue(all(has_cyrillic(row["Description"]) for row in rows))
-            pilot_status = json.loads((output_dir / "pilot-status.json").read_text(encoding="utf-8"))
-            self.assertEqual(pilot_status["editor_facing_count"], len(rows))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        with (output_dir / "editor-facing.csv").open(encoding="utf-8", newline="") as handle:
+            rows = list(csv.DictReader(handle))
+        combined_text = "\n".join("\n".join([row["Title"], row["Description"], row["Annotation"]]) for row in rows)
+        self.assertNotIn("Current Pilot Signal", combined_text)
+        self.assertNotIn("Original scouting note", combined_text)
+        self.assertGreater(len(rows), 0)
+        self.assertTrue(all(row["Title"].strip() for row in rows))
+        self.assertTrue(all(row["Description"].strip() for row in rows))
+        self.assertTrue(all(has_cyrillic(row["Description"]) for row in rows))
+        pilot_status = json.loads((output_dir / "pilot-status.json").read_text(encoding="utf-8"))
+        self.assertEqual(pilot_status["editor_facing_count"], len(rows))
 
     def test_ambiguous_retailer_match_resolves_to_unclear_not_found_in_russian(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -4925,77 +4927,72 @@ class MvpPipelineTests(unittest.TestCase):
             )
 
     def test_stage4_replay_sources_flow_end_to_end_from_current_config(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            tmp_path = Path(tmp)
-            output_dir = tmp_path / "current-weekly"
-            config_path = REPO_ROOT / "configs" / "current-weekly-pilot.json"
-            result, _ = run_pipeline(tmp_path, config_path, output_dir=output_dir)
+        config_path = REPO_ROOT / "configs" / "current-weekly-pilot.json"
+        result, output_dir = _run_once("configs/current-weekly-pilot.json")
 
-            self.assertEqual(result.returncode, 0, result.stderr)
-            source_runs = json.loads((output_dir / "source-runs.json").read_text(encoding="utf-8"))
-            stage4_runs = {
-                run["source_name"]: run
-                for run in source_runs
-                if run["source_name"]
-                in {
-                    "National Book Awards 2026 Nonfiction",
-                    "Goodreads Choice Awards 2026 Nonfiction",
-                    "Audiobooks.com Nonfiction Audiobook Bestsellers",
-                }
+        self.assertEqual(result.returncode, 0, result.stderr)
+        source_runs = json.loads((output_dir / "source-runs.json").read_text(encoding="utf-8"))
+        stage4_runs = {
+            run["source_name"]: run
+            for run in source_runs
+            if run["source_name"]
+            in {
+                "National Book Awards 2026 Nonfiction",
+                "Goodreads Choice Awards 2026 Nonfiction",
+                "Audiobooks.com Nonfiction Audiobook Bestsellers",
             }
-            self.assertEqual(
-                set(stage4_runs),
-                {
-                    "National Book Awards 2026 Nonfiction",
-                    "Goodreads Choice Awards 2026 Nonfiction",
-                    "Audiobooks.com Nonfiction Audiobook Bestsellers",
-                },
-            )
-            self.assertTrue(all(run["status"] == "collected" for run in stage4_runs.values()))
-            expected_counts = {
-                "National Book Awards 2026 Nonfiction": 1,
-                # Issue #996: the 2026 replay carries the twenty opening-round nominees.
-                "Goodreads Choice Awards 2026 Nonfiction": 20,
-                "Audiobooks.com Nonfiction Audiobook Bestsellers": 2,
-            }
-            for name, run in stage4_runs.items():
-                self.assertEqual(run["valid_mention_count"], expected_counts[name])
+        }
+        self.assertEqual(
+            set(stage4_runs),
+            {
+                "National Book Awards 2026 Nonfiction",
+                "Goodreads Choice Awards 2026 Nonfiction",
+                "Audiobooks.com Nonfiction Audiobook Bestsellers",
+            },
+        )
+        self.assertTrue(all(run["status"] == "collected" for run in stage4_runs.values()))
+        expected_counts = {
+            "National Book Awards 2026 Nonfiction": 1,
+            # Issue #996: the 2026 replay carries the twenty opening-round nominees.
+            "Goodreads Choice Awards 2026 Nonfiction": 20,
+            "Audiobooks.com Nonfiction Audiobook Bestsellers": 2,
+        }
+        for name, run in stage4_runs.items():
+            self.assertEqual(run["valid_mention_count"], expected_counts[name])
 
-            mentions = json.loads((output_dir / "source-mentions.json").read_text(encoding="utf-8"))
-            self.assertIn("reader-interest", {mention["source_family"] for mention in mentions})
-            self.assertIn("award", {mention["source_family"] for mention in mentions})
-            self.assertIn("audiobook ranking", {mention["source_family"] for mention in mentions})
-            # Issue #766 retired the Publishers Marketplace Rights Offerings page; Issue #945 restores the
-            # rights/deal family with the PM deals emails, so that source is the only one in the family.
-            self.assertEqual(
-                {mention["source_name"] for mention in mentions if mention["source_family"] == "rights/deal"},
-                {"Publishers Marketplace Deals"},
-            )
-            self.assertEqual(
-                next(run for run in source_runs if run["source_name"] == "Publishers Marketplace Rights Offerings")[
-                    "status"
-                ],
-                "inactive",
-            )
+        mentions = json.loads((output_dir / "source-mentions.json").read_text(encoding="utf-8"))
+        self.assertIn("reader-interest", {mention["source_family"] for mention in mentions})
+        self.assertIn("award", {mention["source_family"] for mention in mentions})
+        self.assertIn("audiobook ranking", {mention["source_family"] for mention in mentions})
+        # Issue #766 retired the Publishers Marketplace Rights Offerings page; Issue #945 restores the
+        # rights/deal family with the PM deals emails, so that source is the only one in the family.
+        self.assertEqual(
+            {mention["source_name"] for mention in mentions if mention["source_family"] == "rights/deal"},
+            {"Publishers Marketplace Deals"},
+        )
+        self.assertEqual(
+            next(run for run in source_runs if run["source_name"] == "Publishers Marketplace Rights Offerings")[
+                "status"
+            ],
+            "inactive",
+        )
 
-            candidates = json.loads((output_dir / "scouting-candidates.json").read_text(encoding="utf-8"))
-            summaries_by_title = {candidate["title"]: candidate["signal_summary"] for candidate in candidates}
-            # Issue #996: a 2026 Goodreads nominee that no other replay source lists.
-            self.assertIn("reader-interest", summaries_by_title["Birth Vibes"])
-            self.assertIn(
-                "award", summaries_by_title["The Midnight Special: The Secret Prison History of American Music"]
-            )
-            self.assertIn("audiobook ranking", summaries_by_title["Atomic Habits"])
-            summary = json.loads((output_dir / "run-summary.json").read_text(encoding="utf-8"))
-            # Issue #379: echo the configured target instead of a hardcoded number, so
-            # tuning the row cap or the target does not force a test rebase. Read the
-            # same resolved path the run used, not a second relative literal.
-            pilot_config = json.loads(config_path.read_text(encoding="utf-8"))
-            self.assertEqual(summary["editor_row_target"], pilot_config["editor_row_target"])
-            self.assertEqual(
-                summary["rights_deal_evidence_note"],
-                "absence of open rights/deal mentions is not evidence of no rights activity",
-            )
+        candidates = json.loads((output_dir / "scouting-candidates.json").read_text(encoding="utf-8"))
+        summaries_by_title = {candidate["title"]: candidate["signal_summary"] for candidate in candidates}
+        # Issue #996: a 2026 Goodreads nominee that no other replay source lists.
+        self.assertIn("reader-interest", summaries_by_title["Birth Vibes"])
+        self.assertIn("award", summaries_by_title["The Midnight Special: The Secret Prison History of American Music"])
+        self.assertIn("audiobook ranking", summaries_by_title["Atomic Habits"])
+        summary = json.loads((output_dir / "run-summary.json").read_text(encoding="utf-8"))
+        # Issue #379: echo the configured target instead of a hardcoded number, so
+        # tuning the row cap or the target does not force a test rebase. Read the
+        # same resolved path the run used, not a second relative literal.
+        pilot_config = json.loads(config_path.read_text(encoding="utf-8"))
+        self.assertEqual(summary["editor_row_target"], pilot_config["editor_row_target"])
+        self.assertEqual(
+            summary["rights_deal_evidence_note"],
+            "absence of open rights/deal mentions is not evidence of no rights activity",
+        )
 
     def test_signal_diversity_merges_three_families_and_same_family_duplicates(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -5679,7 +5676,7 @@ class MvpPipelineTests(unittest.TestCase):
                 <div class="row search-container pt10" data-id="01009658033">
                   <b class="js-item-authorinfo" data-id="01009658033">Ньюпорт, Кэл.</b>
                   <span class="js-item-maininfo" data-id="01009658033">
-                    Хватит мечтать, займись делом! [Текст] : почему важнее хорошо работать, чем искать хорошую работу : перевод с английского : [0+] / Кэл Ньюпорт. - Москва : Альпина паблишер, 2018. - 279, [2] с.; 17 см.; ISBN 978-5-9614-7002-4 : 3000 экз.
+                    Хватит мечтать, займись делом! [Текст] : почему важнее хорошо работать, чем искать хорошую работу : перевод с английского : [0+] / Кэл Ньюпорт. - Москва : [издательство] паблишер, 2018. - 279, [2] с.; 17 см.; ISBN 978-5-9614-7002-4 : 3000 экз.
                   </span>
                   <a class="rsl-modal" href="/ru/record/01009658033">Описание</a>
                 </div>
@@ -6408,15 +6405,7 @@ class RecurringReadinessTests(unittest.TestCase):
 
             self.assertEqual(result.returncode, 0, result.stderr)
 
-            import subprocess
-            import sys
-
-            proc = subprocess.run(
-                [sys.executable, "-m", "autoscout", "run-health", "--output-dir", str(output_dir)],
-                check=False,
-                capture_output=True,
-                text=True,
-            )
+            proc = run_cli("run-health", "--output-dir", str(output_dir))
             stdout = proc.stdout
             self.assertEqual(proc.returncode, 0, f"run-health failed: {proc.stderr}")
             self.assertIn("readiness_purpose=recurring-weekly", stdout)

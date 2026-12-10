@@ -11,7 +11,7 @@
 #   ./scripts/qualify-description-model --refresh-benchmark
 #
 # Qualification replays the frozen synthesis benchmark through Codex (or the
-# Claude API for a claude-api/ candidate) and
+# Claude API for a claude-api/ candidate, OpenCode Go for an opencode-go/ one) and
 # writes a comparison report and a blind-review sheet under
 # data/description-qualification/reports. It never changes a pin, never
 # fetches source pages, and never calls Git. --refresh-benchmark is the only

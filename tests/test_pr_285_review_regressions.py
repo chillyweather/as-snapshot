@@ -4,14 +4,13 @@ import argparse
 import hashlib
 import json
 import math
-import subprocess
-import sys
 from datetime import date
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from cli_support import run_cli
 from state_store_support import fail_database_commits
 from state_store_support import read_state
 from state_store_support import seed_state
@@ -319,12 +318,7 @@ def test_validate_iso_date_rejects_malformed_values(value: str) -> None:
 
 
 def test_cli_malformed_run_date_has_clean_argparse_failure() -> None:
-    result = subprocess.run(
-        [sys.executable, "-m", "autoscout", "run-weekly", "--config", "x", "--output-dir", "y", "--run-date", "bad"],
-        check=False,
-        capture_output=True,
-        text=True,
-    )
+    result = run_cli("run-weekly", "--config", "x", "--output-dir", "y", "--run-date", "bad")
     assert result.returncode != 0
     assert "Traceback" not in result.stderr + result.stdout
 

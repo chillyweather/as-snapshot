@@ -1,4 +1,10 @@
-"""Agent-extraction backends: fake, fixture and real, and the model transport behind the real one."""
+"""Agent-extraction backends: fake, fixture and real, and the model transport behind the real one.
+
+The model transport is model traffic, not a page read, so it stays outside the
+Web Door (``tests/test_web_door_stake.py`` names it with its reason). It opens
+its endpoint with this module's ``urlopen``, resolved at call time: a test
+replaces ``agent_backends.urlopen`` (#1393).
+"""
 
 from __future__ import annotations
 
@@ -12,7 +18,13 @@ from typing import Protocol
 from urllib.error import HTTPError
 from urllib.error import URLError
 from urllib.request import Request
+from urllib.request import urlopen
 
+from autoscout.list_page_run import FAILURE_EXTRACTION_EMPTY
+from autoscout.list_page_run import ListPageRunError
+from autoscout.list_page_run import captured_pages
+from autoscout.list_page_run import list_page_entries
+from autoscout.list_page_run import list_page_run_declared
 from autoscout.source_collectors.agent_model_input import frontlist_model_batches
 from autoscout.source_collectors.agent_model_input import model_bounded_page_data
 from autoscout.source_collectors.base import DEFAULT_MODEL_MAX_OUTPUT_TOKENS
@@ -102,7 +114,7 @@ class OpenAIChatCompletionAgentExtractionTransport:
             method="POST",
         )
         try:
-            with collectors_pkg().urlopen(request, timeout=timeout_seconds) as response:
+            with urlopen(request, timeout=timeout_seconds) as response:
                 response_data = json.loads(response.read().decode("utf-8"))
         except TimeoutError:
             raise _collector_error(
@@ -255,11 +267,13 @@ class RealAgentExtractionBackend:
                     debug_metadata=agent_backend_debug(self.name, "real-live-unavailable", "missing_credentials"),
                 )
             transport = self.transport or collectors_pkg().REAL_AGENT_EXTRACTION_TRANSPORT
-            batches = (
-                frontlist_model_batches(page_data, source, max_output_tokens)
-                if contract_family(source) == "nuevoslibros-frontlist"
-                else [model_page_data]
-            )
+            list_run = list_page_run_declared(source)
+            if contract_family(source) == "nuevoslibros-frontlist":
+                batches = frontlist_model_batches(page_data, source, max_output_tokens)
+            elif list_run:
+                batches = list_page_model_batches(page_data, source, max_chars, self.name)
+            else:
+                batches = [model_page_data]
             batch_entries: list[Any] = []
             if not batches:
                 # A NuevosLibros capture with no card in the recent window makes no model
@@ -269,7 +283,7 @@ class RealAgentExtractionBackend:
 
                 data = {"mentions": [], "empty_reason": NO_RECENT_CARD_REASON}
                 transport_debug = {"model_request_count": 0}
-            for batch in batches:
+            for batch_number, batch in enumerate(batches, start=1):
                 data, transport_debug = transport.extract(
                     api_key=credential_value,
                     backend_name=self.name,
@@ -295,10 +309,21 @@ class RealAgentExtractionBackend:
                             self.name, "real-live-unavailable", "model_output_malformed"
                         ),
                     )
+                if list_run:
+                    # Issue #1306: every retained page of a run lists books, so an empty answer is a
+                    # failed extraction, and each row keeps the page it was read from for grounding.
+                    if not entries:
+                        raise _collector_error(
+                            f"Agent extraction real backend returned no mentions for list page {batch_number}",
+                            debug_metadata=agent_backend_debug(
+                                self.name, "real-live-unavailable", FAILURE_EXTRACTION_EMPTY
+                            ),
+                        )
+                    entries = list_page_entries(entries, batch_number)
                 batch_entries.extend(entries)
             else:
                 if len(batches) > 1:
-                    data = {"mentions": batch_entries}
+                    data = {"mentions": _first_of_each_evidence_url(batch_entries) if list_run else batch_entries}
                     transport_debug = {**transport_debug, "model_request_count": len(batches)}
             return data, {
                 **agent_backend_debug(self.name, "real-live", "ok"),
@@ -316,6 +341,47 @@ class RealAgentExtractionBackend:
             "real_extraction_transport": "deterministic",
             "prompt_contract": "source-mention-metadata-only",
         }
+
+
+def list_page_model_batches(
+    page_data: dict[str, Any], source: dict[str, Any], max_chars: int, backend_name: str
+) -> list[dict[str, Any]]:
+    """Return one model input per captured page of a declared run, in page order (Issue #1306).
+
+    A page the model input bound would cut fails the source: the run keeps
+    every row of every page or none.
+    """
+    try:
+        pages = captured_pages(page_data, source)
+    except ListPageRunError as exc:
+        raise _collector_error(
+            f"Agent extraction list page run capture is invalid: {exc}",
+            debug_metadata=agent_backend_debug(backend_name, "real-live-unavailable", exc.reason_code),
+        ) from exc
+    batches: list[dict[str, Any]] = []
+    for number, page in enumerate(pages, start=1):
+        bounded, debug = model_bounded_page_data(page, max_chars, source=source)
+        if debug.get("model_input_truncated"):
+            raise _collector_error(
+                f"Agent extraction list page {number} exceeds max_model_input_chars={max_chars}",
+                debug_metadata=agent_backend_debug(backend_name, "real-live-unavailable", "list_page_input_truncated"),
+            )
+        batches.append(bounded)
+    return batches
+
+
+def _first_of_each_evidence_url(entries: list[Any]) -> list[Any]:
+    """Keep the first entry of each evidence URL, in page order (Issue #1306)."""
+    seen: set[str] = set()
+    kept: list[Any] = []
+    for entry in entries:
+        evidence_url = entry.get("evidence_url") if isinstance(entry, dict) else None
+        if isinstance(evidence_url, str):
+            if evidence_url in seen:
+                continue
+            seen.add(evidence_url)
+        kept.append(entry)
+    return kept
 
 
 def _positive_setting[Number: (int, float)](
@@ -389,6 +455,31 @@ def live_agent_extraction_response(
     source: dict[str, Any],
     page_data: dict[str, Any],
 ) -> tuple[Any, dict[str, Any]]:
+    from autoscout.source_collectors.row_families import row_family
+
+    family = row_family(source)
+    if family is not None and family.extraction_entries is not None:
+        # The family's extraction is built by code from the validated capture; no backend is asked (#1337).
+        try:
+            mentions = family.extraction_entries(page_data, source)
+        except family.error as exc:
+            raise _collector_error(
+                str(exc),
+                debug_metadata={
+                    "collector_kind": "agent-extraction",
+                    "safe_failure_status": str(getattr(exc, "reason_code", "")),
+                },
+            ) from exc
+        # The same acceptance rule as every artifact of the family (#1337).
+        from autoscout.extraction_completeness import code_extraction_violation
+
+        violation = code_extraction_violation(source, page_data, mentions)
+        if violation:
+            raise _collector_error(
+                violation,
+                debug_metadata={"collector_kind": "agent-extraction", "safe_failure_status": "incomplete_extraction"},
+            )
+        return {"mentions": mentions}, {"extraction_backend": "code", "backend_name": "code"}
     backend = select_agent_extraction_backend(source)
     data, debug = backend.extract(config_path, source, page_data)
     backend_mode = str(debug.get("backend_mode") or backend.mode)

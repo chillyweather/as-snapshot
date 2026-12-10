@@ -17,9 +17,13 @@ from dataclasses import replace
 from datetime import date
 from urllib.parse import urlsplit
 
+from autoscout.author_spans import _grounded_author_span
+from autoscout.author_spans import _marker_author
 from autoscout.http_evidence import HttpEvidencePolicy
 from autoscout.http_evidence import HttpStatusEvidence
 from autoscout.http_evidence import declared_head_404_fallback
+from autoscout.list_page_run import LIST_PAGE_BOOK_LINK_PATTERN_FIELD
+from autoscout.list_page_run import entry_book_link
 from autoscout.ranking_author_policy import ranking_row_author_required
 from autoscout.ranking_detail_route import RankingDetailRoute
 from autoscout.ranking_detail_route import ranking_detail_fields_from_html
@@ -31,15 +35,15 @@ from autoscout.ranking_request import ranking_request_from_source
 from autoscout.source_collectors.base import CONTRACT_FAMILIES
 from autoscout.source_collectors.base import contract_family as configured_contract_family
 from autoscout.source_collectors.base import likely_blocked_response
+from autoscout.source_metadata import PAGE_CATEGORY_ALLOWLIST_FIELD
 from autoscout.source_page_identity import ACTION_LABELS
-from autoscout.source_page_identity import AUTHOR_MARKER_RE
-from autoscout.source_page_identity import LINK_KIND_BOOK
 from autoscout.source_page_identity import SourceListEntry
 from autoscout.source_page_identity import amazon_charts_dated_url_matches
 from autoscout.source_page_identity import amazon_charts_entries
 from autoscout.source_page_identity import amazon_charts_week_url
 from autoscout.source_page_identity import audible_chart_entries
 from autoscout.source_page_identity import audible_de_entry_author_names
+from autoscout.source_page_identity import eligible_ranking_rows
 from autoscout.source_page_identity import is_cover_label
 from autoscout.source_page_identity import normalize_visible_text
 from autoscout.source_page_identity import page_title_text
@@ -50,6 +54,7 @@ from autoscout.source_page_identity import parse_visible_page_identity
 from autoscout.source_page_identity import ranking_incomplete_row_count
 from autoscout.source_page_identity import ranking_page_identity
 from autoscout.source_page_identity import ranking_raw_row_count_error
+from autoscout.source_page_identity import ranking_role_error_rows
 from autoscout.source_page_identity import ranking_row_bounds
 from autoscout.source_page_identity import ranking_row_diagnostics
 from autoscout.source_page_identity import ranking_rows
@@ -59,7 +64,7 @@ from autoscout.source_page_identity import validate_entry_scope_selector
 from autoscout.source_page_identity import validate_page_shape
 from autoscout.source_page_identity import validate_ranking_detail_pages
 from autoscout.source_page_identity import validate_ranking_detail_row_urls
-from autoscout.source_proposals import normalize_source_identity
+from autoscout.source_proposals import page_identity
 
 OUTCOME_ACCEPT = "accept"
 OUTCOME_DEFER = "defer"
@@ -327,9 +332,17 @@ def validate_http_status_evidence(
     return None, fallback
 
 
+# A HEAD answered with one of these says nothing about GET: the method is
+# unsupported (405, 501), or the edge refuses HEAD itself (403) while it serves
+# GET, as Smithsonian's Cloudflare does for every client (#1338). The probe then
+# sends its one plain GET and judges the source by it; a GET refused in turn
+# still rejects. 429 is a rate limit and never falls back.
+DEFAULT_HEAD_FALLBACK_STATUSES = frozenset({403, 405, 501})
+
+
 def head_fallback_allowed(status: int, *, allow_head_404: bool = False) -> bool:
     """Default method fallback, with a separately declared ranking-source 404 exception."""
-    return status in {405, 501} or (status == 404 and allow_head_404 is True)
+    return status in DEFAULT_HEAD_FALLBACK_STATUSES or (status == 404 and allow_head_404 is True)
 
 
 def audible_head_fallback_allowed(status: int) -> bool:
@@ -775,9 +788,23 @@ def evaluate_ranking_table_feasibility(
             reporting_period=identity.reporting_period,
             contract_family="ranking-table",
         )
+    role_errors = ranking_role_error_rows(rows, source, route=route)
+    if role_errors:
+        row = role_errors[0]
+        return _verdict(
+            OUTCOME_REJECT,
+            REASON_RANKING_ROW_SHAPE,
+            f"ranking row {row.rank}: {row.role_error}",
+            use_get_fallback=fallback,
+            detected_heading=identity.heading,
+            raw_row_count=raw_row_count,
+            ranking_category=identity.category,
+            reporting_period=identity.reporting_period,
+            contract_family="ranking-table",
+        )
     if detail_route:
         cap_error = (
-            route.validate_page_count(len(ranking_rows_after_title_exclusions(rows, source, route=route)))
+            route.validate_page_count(len(eligible_ranking_rows(rows, source, route=route)))
             if route is not None
             else ""
         )
@@ -806,7 +833,7 @@ def evaluate_ranking_table_feasibility(
                 reporting_period=identity.reporting_period,
                 contract_family="ranking-table",
             )
-    detail_page_by_url: dict[str, Mapping[str, object]] = {}
+    detail_page_by_url: dict[tuple[str, str], Mapping[str, object]] = {}
     if detail_route and detail_pages:
         detail_page_data = {"source_page": configured_url, "html": html, "detail_pages": detail_pages}
         detail_error = validate_ranking_detail_pages(source, detail_page_data, route=route)
@@ -823,16 +850,16 @@ def evaluate_ranking_table_feasibility(
                 contract_family="ranking-table",
             )
         detail_page_by_url = {
-            normalize_source_identity(str(page.get("detail_url", "")).strip()): page
+            page_identity(str(page.get("detail_url", "")).strip()): page
             for page in detail_pages
             if str(page.get("detail_url", "")).strip()
         }
     detail_fields = route.requested_fields if route is not None else ranking_detail_requested_fields(source)
     if detail_route:
         assert route is not None
-    eligible_rows = ranking_rows_after_title_exclusions(rows, source, route=route)
-    eligible_row_ids = {id(row) for row in eligible_rows}
-    seen_identifiers: set[str] = set()
+    # A role-excluded row is out of the sample but still counts as a raw row, so its shape is checked.
+    in_scope_row_ids = {id(row) for row in ranking_rows_after_title_exclusions(rows, source, route=route)}
+    seen_identifiers: set[str | tuple[str, str]] = set()
     qualifying: list[EntrySample] = []
     eligible_category = str(source.get("eligible_candidate_category", "")).strip()
     allowlist_values: object = (
@@ -843,10 +870,10 @@ def evaluate_ranking_table_feasibility(
     allowlist_items = allowlist_values if isinstance(allowlist_values, list | tuple) else ()
     allowlist = {normalize_visible_text(value) for value in allowlist_items if isinstance(value, str) and value.strip()}
     for row_index, row in enumerate(rows, start=1):
-        if id(row) not in eligible_row_ids:
+        if id(row) not in in_scope_row_ids:
             continue
         required_row_fields: list[tuple[str, str]] = [("rank", row.rank), ("title", row.title)]
-        if ranking_row_author_required(source):
+        if row.role_eligible and ranking_row_author_required(source):
             required_row_fields.append(("author", row.author))
         required_row_fields.append(
             ("identifier", row.identifier) if "isbn" not in detail_fields else ("detail_link", row.detail_url)
@@ -885,6 +912,8 @@ def evaluate_ranking_table_feasibility(
                 contract_family="ranking-table",
                 ranking_diagnostics=ranking_row_diagnostics(html, source, row_index),
             )
+        if not row.role_eligible:
+            continue
         identifier = normalize_visible_text(row.identifier)
         category = (
             eligible_category
@@ -892,7 +921,7 @@ def evaluate_ranking_table_feasibility(
             else identity.category
         )
         if detail_route and detail_page_by_url:
-            detail_page = detail_page_by_url.get(normalize_source_identity(row.detail_url))
+            detail_page = detail_page_by_url.get(page_identity(row.detail_url))
             if detail_page is None:
                 return _verdict(
                     OUTCOME_REJECT,
@@ -928,7 +957,7 @@ def evaluate_ranking_table_feasibility(
         identity_key = (
             identifier
             if detail_route and "isbn" in detail_fields and detail_page_by_url
-            else normalize_source_identity(row.detail_url)
+            else page_identity(row.detail_url)
             if detail_route
             else identifier
         )
@@ -1062,8 +1091,14 @@ def evaluate_award_list_feasibility(
     return _verdict(
         OUTCOME_ACCEPT,
         REASON_OK,
-        f"bounded {page.year} award rows under "
-        + ("one visible category heading" if categories == 1 else f"{categories} visible category headings")
+        f"bounded {page.year} award rows "
+        + (
+            "inside the declared rows container"
+            if categories == 0
+            else "under one visible category heading"
+            if categories == 1
+            else f"under {categories} visible category headings"
+        )
         + " accepted",
         use_get_fallback=fallback,
         detected_heading=heading,
@@ -1135,6 +1170,12 @@ def evaluate_source_feasibility(
         if not isinstance(evidence, Mapping):
             return _verdict(OUTCOME_REJECT, REASON_PAGE_SHAPE, "Kirkus listing requires structured retained evidence")
         return kirkus_feasibility(evidence, source)
+    if family == "json-book-list":
+        from autoscout.json_book_list import feasibility as json_book_list_feasibility
+
+        if not isinstance(evidence, Mapping):
+            return _verdict(OUTCOME_REJECT, REASON_PAGE_SHAPE, "JSON book list requires structured retained evidence")
+        return json_book_list_feasibility(evidence, source)
     ranking_enabled = family == "ranking-table" and (bool(declared) or _ranking_declarations_present(source))
     if ranking_enabled and isinstance(evidence, Mapping) and "source_page" not in evidence:
         return _verdict(
@@ -1278,11 +1319,64 @@ def evaluate_source_feasibility(
             ),
             family,
         )
-    return (
-        _with_contract_family(evaluate_captured_source_evidence(captured, http_evidence=status_evidence), family)
-        if declared
-        else evaluate_captured_source_evidence(captured, http_evidence=status_evidence)
+    if not captured.book_link_pattern:
+        captured = replace(
+            captured, book_link_pattern=_book_link_pattern_value(source.get(LIST_PAGE_BOOK_LINK_PATTERN_FIELD))
+        )
+    # The category check reads every entry, so undeclared ones first on the page hide no declared one.
+    verdict = _in_declared_page_categories(
+        evaluate_captured_source_evidence(
+            captured,
+            http_evidence=status_evidence,
+            sample_limit=None if PAGE_CATEGORY_ALLOWLIST_FIELD in source else MAX_SAMPLES,
+        ),
+        captured.html,
+        source,
     )
+    return _with_contract_family(verdict, family) if declared else verdict
+
+
+def _in_declared_page_categories(
+    verdict: FeasibilityVerdict, html: str, source: Mapping[str, object]
+) -> FeasibilityVerdict:
+    """Hold a page to the source's declared category headings, as collection does (Issue #1205).
+
+    A page the HTTP checks refuse keeps that reason: its headings say nothing.
+    *verdict* carries every qualifying entry as a sample, not the first ``MAX_SAMPLES``.
+    An accepted page none of whose linked entries stands under a declared heading is
+    rejected: the links that qualified it belong to books the source does not collect.
+    """
+    if PAGE_CATEGORY_ALLOWLIST_FIELD not in source or verdict.reason_code in {
+        REASON_HEAD_DENIED,
+        REASON_HTTP_ERROR,
+        REASON_EMPTY_RESPONSE,
+        REASON_BLOCKED_RESPONSE,
+        REASON_UNRELATED_REDIRECT,
+    }:
+        return verdict
+    from autoscout.page_category_allowlist import REASON_NO_GROUNDED_ENTRY
+    from autoscout.page_category_allowlist import PageCategoryError
+    from autoscout.page_category_allowlist import page_categories
+
+    def rejected(reason_code: str, reason: str) -> FeasibilityVerdict:
+        return replace(
+            verdict, accepted=False, outcome=OUTCOME_REJECT, reason_code=reason_code, reason=reason, samples=()
+        )
+
+    try:
+        page = page_categories(html, source)
+    except PageCategoryError as exc:
+        return rejected(exc.reason_code, str(exc))
+    if not verdict.accepted or page is None:
+        return verdict
+    if not page.rows:
+        return rejected(REASON_NO_GROUNDED_ENTRY, "no row stands under a declared category heading")
+    samples = tuple(
+        sample for sample in verdict.samples if any(row.states(sample.title, [sample.author]) for row in page.rows)
+    )
+    if not samples:
+        return rejected(REASON_UNLINKED_ENTRIES, "no linked entry stands under a declared category heading")
+    return replace(verdict, bounded_entry_count=len(page.rows), samples=samples[:MAX_SAMPLES])
 
 
 # Short alias for callers that describe the input as a captured page.
@@ -1303,7 +1397,10 @@ class CapturedSourceEvidence:
     of ``.class-token`` parts joined by direct-child ``>`` combinators. When
     supplied, it is authoritative and h1-h6 headings are not used as a fallback.
     *entry_scope_selector* is an absent-by-default selector with at least two
-    class-token parts. Its final class selects direct-child entry containers."""
+    class-token parts. Its final class selects direct-child entry containers.
+    *book_link_pattern* is the source's declared ``list_page_book_link_pattern``
+    (Issue #1306): when it is set, only links on the source's host whose path
+    matches it are book-level links of an entry (Issue #1311)."""
 
     source_url: str
     html: str
@@ -1317,6 +1414,7 @@ class CapturedSourceEvidence:
     reference_date: date | None = None
     source_page: str = ""
     detail_pages: tuple[Mapping[str, object], ...] = ()
+    book_link_pattern: str = ""
 
 
 def _as_int(value: object) -> int:
@@ -1349,6 +1447,8 @@ def evidence_from_mapping(data: Mapping[str, object]) -> CapturedSourceEvidence:
       supplied, it is authoritative and h1-h6 headings are not a fallback.
     * ``entry_scope_selector``: an optional selector with at least two
       ``.class-token`` parts. Its final class selects direct-child entries.
+    * ``list_page_book_link_pattern``: the optional declared path pattern of
+      a book-level link; an invalid regular expression raises ValueError.
 
     Unknown keys are ignored so later probe versions can add fields without
     breaking pure evaluation. Non-integer status values raise ValueError."""
@@ -1379,6 +1479,7 @@ def evidence_from_mapping(data: Mapping[str, object]) -> CapturedSourceEvidence:
         raise ValueError("entry_scope_selector must be a string")
     if "entry_scope_selector" in data and entry_scope_selector.strip():
         validate_entry_scope_selector(entry_scope_selector)
+    book_link_pattern = _book_link_pattern_value(data.get(LIST_PAGE_BOOK_LINK_PATTERN_FIELD))
     landing_html = data.get("landing_html", "")
     if landing_html is None:
         landing_html = ""
@@ -1413,7 +1514,21 @@ def evidence_from_mapping(data: Mapping[str, object]) -> CapturedSourceEvidence:
         identity_html=identity_html,
         reference_date=parsed_reference_date,
         detail_pages=detail_pages,
+        book_link_pattern=book_link_pattern,
     )
+
+
+def _book_link_pattern_value(value: object) -> str:
+    """Return a declared book-link pattern, stripped and checked to compile, or an empty string."""
+    if value is None:
+        return ""
+    if not isinstance(value, str):
+        raise ValueError(f"{LIST_PAGE_BOOK_LINK_PATTERN_FIELD} must be a string")
+    try:
+        re.compile(value.strip())
+    except re.error as exc:
+        raise ValueError(f"{LIST_PAGE_BOOK_LINK_PATTERN_FIELD} is not a valid regular expression: {exc}") from exc
+    return value.strip()
 
 
 # Deterministic client-rendering markers: their presence means the book data
@@ -1460,11 +1575,6 @@ def _same_resolved_page(requested_url: str, resolved_url: str) -> bool:
     )
 
 
-def _http_url(url: str) -> bool:
-    parts = urlsplit(url)
-    return parts.scheme.casefold() in {"http", "https"} and bool(parts.netloc)
-
-
 # Obvious challenge-wall phrases for the source-independent probe. These are
 # deliberately narrower than the configured-source markers in
 # ``likely_blocked_response``: a bare visible CAPTCHA heading or a
@@ -1504,316 +1614,6 @@ def _generic_blocked_response(html_content: str) -> bool:
     return any("captcha" in heading.casefold() for heading in headings)
 
 
-_NON_AUTHOR_TOKENS = frozenset(
-    {
-        "hardcover",
-        "paperback",
-        "ebook",
-        "e-book",
-        "audiobook",
-        "audio",
-        "audible",
-        "kindle",
-        "nook",
-        "edition",
-        "volume",
-        "boxed",
-        "set",
-        "signed",
-        "copy",
-        "reading",
-        "listen",
-        "listening",
-        "preorder",
-        "pre-order",
-        "buy",
-        "shop",
-        "read",
-        "more",
-        "learn",
-        "details",
-        "excerpt",
-        "review",
-        "reviews",
-        "trailer",
-        "series",
-        "collection",
-        "book",
-        "books",
-        "novel",
-        "novels",
-        "out",
-        "now",
-        "soon",
-        "coming",
-        "available",
-        "new",
-        "free",
-        "sample",
-        "play",
-        "add",
-        "cart",
-        "wishlist",
-        "share",
-        "save",
-        "print",
-        "email",
-        "isbn",
-        "price",
-        # Narrative and list-label terms: prose such as "Winner of the
-        # annual prize" or "A sweeping history of Europe" must never be read
-        # as a primary author (Issue #334 review). Deterministic token
-        # rejection only - no model, network, or semantic matching.
-        "winner",
-        "winners",
-        "annual",
-        "prize",
-        "prizes",
-        "shortlist",
-        "shortlisted",
-        "longlist",
-        "longlisted",
-        "nominee",
-        "nominees",
-        "nominated",
-        "finalist",
-        "finalists",
-        "award",
-        "awards",
-        "awarded",
-        "jury",
-        "judge",
-        "judges",
-        "judging",
-        "judged",
-        "category",
-        "categories",
-        "selection",
-        "selections",
-        "selected",
-        "announced",
-        "announces",
-        "announcement",
-        "presented",
-        "presenting",
-        "presentation",
-        # Narrative prose terms: a rejected term anywhere in the contiguous
-        # fallback span fails the whole span closed, so descriptive copy
-        # such as "A sweeping history of Europe" is never stitched into a
-        # non-contiguous author (Issue #334).
-        "sweeping",
-        "history",
-        "story",
-        "stories",
-        "memoir",
-        "memoirs",
-        "biography",
-        "biographies",
-        "autobiography",
-        "epic",
-        # Generic connector/function words: they never carry the author name
-        # and must not keep narrative prose above the two-word threshold.
-        "of",
-        "the",
-        "a",
-        "an",
-        "and",
-        "or",
-        "for",
-        "to",
-        "in",
-        "on",
-        "at",
-        "by",
-        "with",
-        "from",
-        "as",
-        "is",
-        "are",
-        "was",
-        "were",
-        "be",
-        "been",
-        "has",
-        "have",
-        "had",
-        "it",
-        "its",
-        "this",
-        "that",
-        "these",
-        "those",
-        "their",
-        "her",
-        "his",
-        # Prose prepositions and connective adverbs: the same connector class
-        # as above, so descriptive copy such as "Powerful Exploration Across
-        # Europe" fails closed in every path - bare text, explicit marker,
-        # and author-marked element alike. These are common function words,
-        # never name particles and never standalone name words (Issue #334
-        # review).
-        "across",
-        "through",
-        "throughout",
-        "over",
-        "under",
-        "above",
-        "below",
-        "beneath",
-        "between",
-        "beyond",
-        "behind",
-        "beside",
-        "besides",
-        "during",
-        "within",
-        "without",
-        "among",
-        "amongst",
-        "along",
-        "alongside",
-        "around",
-        "toward",
-        "towards",
-        "upon",
-        "inside",
-        "outside",
-        "against",
-        "despite",
-        "except",
-        "until",
-        "since",
-    }
-)
-
-# One Unicode letter in any script: accented Latin (é, ü, ō), extended
-# Latin (Ł, Đ), and Cyrillic (Ё, й, ґ) all count. Python's ``\w`` in the
-# default Unicode mode covers every letter; excluding digits and underscore
-# leaves exactly letters, so a name such as "Łukasz Orbitowski" keeps its
-# first character (Issue #334 review).
-_LETTER = r"[^\W\d_]"
-# Unicode combining marks (Mn/Mc): decomposed accents such as the combining
-# acute in "Lu\u0301kasz" are not letters and not ``\w``, but they belong to
-# the visible spelling of a name and must stay in the contiguous author
-# token, never splitting or dropping the decomposed accent (Issue #334
-# review). The ranges cover Combining Diacritical Marks, Extended, and
-# Supplement blocks plus Combining Half Marks.
-_COMBINING_MARKS = r"\u0300-\u036f\u1ab0-\u1aff\u1dc0-\u1dff\u20d0-\u20ff\ufe20-\ufe2f"
-_LETTER_OR_MARK = rf"(?:{_LETTER}|[{_COMBINING_MARKS}])"
-_LETTER_OR_PUNCT = rf"(?:{_LETTER_OR_MARK}|'|’|\.|\-)"
-_AUTHOR_WORD = rf"{_LETTER}(?:{_LETTER_OR_PUNCT})*"
-_AUTHOR_PERSON_RE = re.compile(rf"{_AUTHOR_WORD}(?:\s+{_AUTHOR_WORD})*")
-_AUTHOR_SPAN_RE = re.compile(
-    rf"(?P<span>{_AUTHOR_WORD}(?:\s+{_AUTHOR_WORD})*(?:,\s*{_AUTHOR_WORD}(?:\s+{_AUTHOR_WORD})*)*)"
-)
-_AUTHOR_LIST_SEPARATOR_RE = re.compile(r"(?<!\w)(?:and|&)(?!\w)", flags=re.IGNORECASE)
-
-
-def _strip_rank_prefix(text: str) -> str:
-    return re.sub(
-        r"^(?:\d{1,3}(?:st|nd|rd|th)?[.)]?\s*|#\s*\d+\s*|№\s*\d+\s*|rank\s+\d+\s*)+",
-        "",
-        text,
-        flags=re.IGNORECASE,
-    )
-
-
-def _marker_author(text: str) -> str:
-    """Author text after an explicit ``by:``/``von:``-style marker, if any.
-
-    The marker is grounded author evidence, so the extracted span is
-    validated with the relaxed grounded-span policy
-    (:func:`_grounded_author_span`) rather than the bare-text fallback: a
-    single-word name stays possible, an ordinary multiword name is
-    accepted, but narrative/function/list-label terms and connector words
-    still fail the span closed, so "By: Powerful Exploration Across Europe"
-    never becomes an author (Issue #334 review)."""
-    candidate = _strip_rank_prefix(re.sub(r"\s+", " ", text).strip())
-    match = AUTHOR_MARKER_RE.match(candidate)
-    if match is None:
-        return ""
-    rest = candidate[match.end() :].strip()
-    rest = re.split(r"\s*[·|—–(]\s*", rest, maxsplit=1)[0].strip(" .,;:»«\"'")
-    return _grounded_author_span(rest, min_words=1)
-
-
-# Common lowercase name particles. A grounded author span may contain them
-# even though every other word must be title-cased/name-like, so "van der
-# Berg" and "Мария фон Трапп" parse while prose such as "Powerful
-# exploration across Europe" fails closed on its lowercase non-particle
-# word "across" (Issue #334 review).
-_NAME_PARTICLES = frozenset(
-    {
-        # Romance particles.
-        "de",
-        "di",
-        "da",
-        "del",
-        "della",
-        "delle",
-        "dei",
-        "d'",
-        "l'",
-        "la",
-        "le",
-        "du",
-        "des",
-        "dos",
-        "das",
-        "y",
-        "e",
-        "i",
-        # Germanic particles.
-        "van",
-        "von",
-        "vom",
-        "der",
-        "den",
-        "ten",
-        "ter",
-        "zu",
-        "zum",
-        "zur",
-        # Arabic/Semitic particles.
-        "al",
-        "el",
-        "ibn",
-        "ben",
-        "bin",
-        "abu",
-        "abd",
-        "um",
-        # Celtic particles.
-        "mac",
-        "mc",
-        "o'",
-        "m'",
-        "nic",
-        # Slavic name particles (Cyrillic and Latin).
-        "фон",
-        "ван",
-        "ди",
-        "дель",
-        # Saint marker: "St. Petersburg".
-        "st",
-        "st.",
-    }
-)
-
-
-def _name_like_word(word: str) -> bool:
-    """True when one grounded-author word is a plausible name word.
-
-    A word is name-like when it starts with an uppercase letter in any
-    script (Latin, accented, extended, or Cyrillic) or when it is a known
-    lowercase name particle. Lowercase prose words such as "across" are
-    never name-like, so descriptive copy fails the whole span closed
-    instead of becoming an invented author (Issue #334 review)."""
-    if word and word[0].isupper():
-        return True
-    return word.casefold() in _NAME_PARTICLES
-
-
 def _span_author(_text: str) -> str:
     """Reject unmarked text because capitalization is not author evidence.
 
@@ -1822,67 +1622,6 @@ def _span_author(_text: str) -> str:
     helper makes accidental fallback reintroduction visible to tests and
     callers (Issue #334 review)."""
     return ""
-
-
-def _grounded_person_span(text: str, *, min_words: int) -> str:
-    """Validate one person or conservative comma-separated person list.
-
-    Commas are structural separators, not disposable punctuation. Validate
-    each segment independently and return the normalized captured span, so a
-    display such as ``Jane Doe, John Smith`` stays exactly that display.
-    """
-    person = re.sub(r"\s+", " ", text).strip()
-    match = _AUTHOR_SPAN_RE.fullmatch(person)
-    if match is None:
-        return ""
-    span = match.group("span") or ""
-    for segment in span.split(","):
-        segment_match = _AUTHOR_PERSON_RE.fullmatch(segment.strip())
-        if segment_match is None:
-            return ""
-        words = segment.split()
-        if len(words) < min_words:
-            return ""
-        if any(word.casefold() in _NON_AUTHOR_TOKENS for word in words):
-            return ""
-        if all(word.islower() for word in words):
-            # A deliberate lowercase name ("bell hooks"), at most two words;
-            # a longer all-lowercase segment is prose and fails closed.
-            if len(words) > 2:
-                return ""
-        elif not all(_name_like_word(word) for word in words):
-            return ""
-    return span
-
-
-def _grounded_author_span(text: str, *, min_words: int = 1) -> str:
-    """Validate one grounded author or a deterministic coauthor display.
-
-    Grounded structure is an explicit ``By``/``Author`` marker, an
-    author-marked element, or a typed author link. Each person segment must
-    be a complete name-like span. ``and`` and ``&`` are the only accepted
-    coauthor separators, so connector words are never deleted from prose to
-    invent an author list. An Oxford comma immediately before ``and`` or
-    ``&`` belongs to that separator and is accepted without changing the
-    returned display. The returned display preserves the visible spelling and
-    separator text after whitespace normalization (Issue #334 review)."""
-    candidate = re.sub(r"\s+", " ", text).strip()
-    if not candidate:
-        return ""
-    separators = list(_AUTHOR_LIST_SEPARATOR_RE.finditer(candidate))
-    if not separators:
-        return _grounded_person_span(candidate, min_words=min_words)
-    start = 0
-    for separator in separators:
-        segment = candidate[start : separator.start()].rstrip()
-        if segment.endswith(","):
-            segment = segment[:-1].rstrip()
-        if not _grounded_person_span(segment, min_words=min_words):
-            return ""
-        start = separator.end()
-    if not _grounded_person_span(candidate[start:], min_words=min_words):
-        return ""
-    return candidate
 
 
 _GENERIC_EXPLICIT_AUTHOR_LABELS = frozenset({"profile", "profiles"})
@@ -2013,6 +1752,7 @@ def evaluate_captured_source_evidence(
     source: Mapping[str, object] | None = None,
     *,
     http_evidence: HttpStatusEvidence | None = None,
+    sample_limit: int | None = MAX_SAMPLES,
 ) -> FeasibilityVerdict:
     """Evaluate already-captured Source Candidate evidence (Issue #334).
 
@@ -2023,10 +1763,10 @@ def evaluate_captured_source_evidence(
 
     Policy, conservative and fail-closed:
 
-    * HEAD 200, or HEAD 405/501 followed by one plain GET 200, is the only
-      HTTP path that may proceed. HEAD evidence and GET evidence are both
+    * HEAD 200, or HEAD 403/405/501 followed by one plain GET 200, is the
+      only HTTP path that may proceed. HEAD evidence and GET evidence are both
       mandatory: a capture missing either status rejects before parsing.
-      HEAD 403, 429, CAPTCHA/bot walls, and any other HEAD status never fall
+      HEAD 429, CAPTCHA/bot walls, and any other HEAD status never fall
       back.
     * The GET must be 200 and resolve to the requested page: the scheme,
       netloc, path, and query must match after harmless trailing-slash
@@ -2057,8 +1797,8 @@ def evaluate_captured_source_evidence(
       visible author reject.
 
     Accepted verdicts expose the detected heading, the bounded entry count,
-    and up to ``MAX_SAMPLES`` grounded title/author/URL samples in document
-    order. The primary sample always uses a grounded book-title link and
+    and up to *sample_limit* grounded title/author/URL samples in document
+    order (``None`` exposes every one). The primary sample always uses a grounded book-title link and
     book URL; an author link inside the same entry grounds the sample author
     without becoming the title. Parser metadata keeps action, navigation,
     and author links distinct from book-level links and supplies explicit
@@ -2128,6 +1868,13 @@ def evaluate_captured_source_evidence(
     entries = server_rendered_list_entries(
         evidence.html, evidence.source_url, entry_scope_selector=evidence.entry_scope_selector
     )
+    book_link_pattern = re.compile(evidence.book_link_pattern) if evidence.book_link_pattern else None
+
+    def book_level(entry: SourceListEntry) -> bool:
+        # A declared book-link pattern decides which of the parser's book links are book-level: a category or
+        # other same-entry link outside it is not. A scoped page run counts links by the same predicate (#1311).
+        return bool(entry_book_link(entry, evidence.source_url, book_link_pattern))
+
     # Site chrome - navigation, header, and footer landmarks - is never a
     # book entry: it is ignored when qualifying entries are found, so it can
     # neither cause a missing-author rejection nor block a valid bounded
@@ -2137,12 +1884,7 @@ def evaluate_captured_source_evidence(
     candidates = [
         entry
         for entry in entries
-        if not entry.in_nav
-        and not entry.in_header
-        and not entry.in_footer
-        and entry.link_kind == LINK_KIND_BOOK
-        and _http_url(entry.url)
-        and entry.title.strip()
+        if not entry.in_nav and not entry.in_header and not entry.in_footer and book_level(entry)
     ]
     # Every non-chrome anchor inside a per-entry container (li/article/tr)
     # belongs to that container's book entry. Action links ("Share", "Buy
@@ -2166,14 +1908,7 @@ def evaluate_captured_source_evidence(
     # A container that holds no book-level link (only action/author links)
     # is not a book entry: it neither counts as a bounded entry nor blocks
     # the rest of the page.
-    book_groups = {
-        block_id: [
-            entry
-            for entry in group
-            if entry.link_kind == LINK_KIND_BOOK and _http_url(entry.url) and entry.title.strip()
-        ]
-        for block_id, group in groups.items()
-    }
+    book_groups = {block_id: [entry for entry in group if book_level(entry)] for block_id, group in groups.items()}
     if not any(book_groups.values()):
         if evidence.entry_scope_selector:
             return _verdict(
@@ -2269,7 +2004,7 @@ def evaluate_captured_source_evidence(
                 detected_heading=detected_heading,
                 bounded_entry_count=bounded_entry_count,
             )
-        if len(samples) < MAX_SAMPLES:
+        if sample_limit is None or len(samples) < sample_limit:
             samples.append(EntrySample(title=primary.title, author=primary_author, url=primary.url))
     return _verdict(
         OUTCOME_ACCEPT,

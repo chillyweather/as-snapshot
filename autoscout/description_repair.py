@@ -129,6 +129,11 @@ REPAIR_EVIDENCE_SHORTFALL_REASONS = frozenset(
         "search_snippet",
         "invalid_source",
         "insufficient_description_depth",
+        # The Web Door refused or skipped every page that could have carried the
+        # evidence (#1392): grounded cannot read them on another attempt either.
+        "web_door_refused",
+        "host_wait_exceeds_budget",
+        "host_wait_too_long",
     }
 )
 

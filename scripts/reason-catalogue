@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+# Blessed repository launcher for the Reason Catalogue command (issue #1351).
+#
+# Sorts the editor's notes from a decision corpus export into the reasons of
+# the Reason Catalogue. draft and sort are live, billed model calls on the
+# reason_catalogue pin; report prints the report with no model call. Writes
+# beside the corpus export (and draft a new configs/reason-catalogue.draft.json),
+# never state. Contract: docs/agents/contracts/reason-catalogue.md.
+#
+# Usage (from repository root or any subdirectory):
+#   ./scripts/reason-catalogue draft [--corpus-dir <dir>] [--catalogue <path>]
+#   ./scripts/reason-catalogue sort [--corpus-dir <dir>] [--catalogue <path>] [--recheck <n>] [--seed <int>]
+#   ./scripts/reason-catalogue report [--corpus-dir <dir>] [--json]
+
+set -euo pipefail
+
+REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+INTERPRETER="${REPO_ROOT}/.venv/bin/python"
+if [[ ! -x "${INTERPRETER}" ]]; then
+    INTERPRETER="$(command -v python3)"
+fi
+cd "${REPO_ROOT}"
+exec "${INTERPRETER}" -m autoscout reason-catalogue "$@"

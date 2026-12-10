@@ -9,6 +9,7 @@ It lets a `task/*` branch reach GitHub only when `./scripts/check` passed on exa
 Pushes to `main` are not gated, so the weekly workflow's state push is unaffected.
 CI runs the same script for pull requests and for `main`, not for every branch push.
 Each checkout or worktree needs its own `.venv` with the project installed into it (`.venv/bin/python -m pip install -e ".[dev]"`); `./scripts/check` refuses to run against an environment installed from another checkout.
+Each checkout also has its own Mypy cache, in `autoscout-mypy-cache` under `git rev-parse --absolute-git-dir`; a fresh worktree's cache starts as a copy of the one another worktree wrote last, and Mypy checks every copied entry against the source before it uses it (`autoscout/mypy_cache.py`). Deleting that directory is always safe.
 
 ## The suite on both State Store backends (#1075)
 
@@ -37,3 +38,9 @@ It does not prohibit ordinary test maintenance or removal of proven duplicates.
 
 A test must not assert that a doc, skill, README or launcher text mentions a phrase.
 A test may read a doc only to protect a real invariant, named in the test name, and compares it with the code's own value, not a literal copied into the test.
+
+## Web requests go through the Web Door (#1386)
+
+A request to a web host goes through the Web Door (`autoscout/web_door.py`): `send` for one request, `admit` for a request the caller opens under its own deadline, `lease` for a page run.
+A host with terms of its own (a permission, a robots rule, a pause, a refusal) gets a Host Policy entry in `configs/host-policy.json` first, with its basis.
+The stake in `tests/test_web_door_stake.py` fails a module that opens a connection itself; ADR 0028 names what stays outside the door.

@@ -13,6 +13,7 @@ from autoscout.source_feasibility import evaluate_source_feasibility
 from autoscout.source_page_identity import ranking_page_identity
 from autoscout.source_page_identity import validate_ranking_contract_metadata
 from autoscout.source_probe import run_source_candidate_probe
+from tests.door_fakes import DoorSeam
 
 URL = "https://example.test/sachbuch"
 REFERENCE_DATE = date(2026, 10, 6)
@@ -141,7 +142,9 @@ def test_date_selector_cannot_be_combined_with_undated_freshness() -> None:
     assert "cannot be combined" in validate_ranking_contract_metadata(source)
 
 
-def test_probe_preserves_single_date_declaration(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_probe_preserves_single_date_declaration(
+    door_seam: DoorSeam, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     class FixedDate(date):
         @classmethod
         def today(cls) -> date:
@@ -160,6 +163,7 @@ def test_probe_preserves_single_date_declaration(tmp_path: Path, monkeypatch: py
         return Response(_html().encode() if request.get_method() == "GET" else b"")
 
     monkeypatch.setattr("autoscout.source_probe.date", FixedDate)
+    door_seam.opener(opener)
     report, code = run_source_candidate_probe(
         [URL],
         contract_families=["ranking-table"],
@@ -167,7 +171,6 @@ def test_probe_preserves_single_date_declaration(tmp_path: Path, monkeypatch: py
         ledger_path=tmp_path / "ledger.json",
         feasibility_dir=tmp_path / "drafts",
         keep_captures=tmp_path / "captures",
-        opener=opener,
     )
     assert code == 0
     assert report["candidates"][0]["contract_metadata"]["ranking_reporting_date_selector"] == ".meta-date"

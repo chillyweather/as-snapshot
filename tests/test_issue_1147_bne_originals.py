@@ -15,8 +15,8 @@ from state_store_support import seed_state
 from state_store_support import state_snapshot
 
 from autoscout.__main__ import main
+from autoscout.host_policy import committed_policy
 from autoscout.library_catalogue import BNE
-from autoscout.library_catalogue import BNE_REQUEST_INTERVAL_SECONDS
 from autoscout.library_catalogue import best_record
 from autoscout.library_catalogue import bne_search_url
 from autoscout.library_catalogue import parse_bne
@@ -28,6 +28,10 @@ from autoscout.original_edition_completion import complete_originals
 FIXTURES = Path(__file__).parent / "fixtures" / "issue-1147-bne-records"
 TODAY = date(2026, 11, 19)
 OL_PREFIX = "https://openlibrary.org/search.json"
+# The BNE's request spacing: the delay of its Host Policy entry (#1392), no longer a constant in the code.
+BNE_REQUEST_INTERVAL_SECONDS = next(
+    entry for entry in committed_policy().entries if entry.id == "bne"
+).min_delay_seconds
 
 LEYES_ISBN = "9788419558916"  # Las leyes de la competición: e-book record without 041, print record with it.
 SAPIENS_ISBN = "9788499926223"  # Sapiens: Hebrew original, romanised 240 title.

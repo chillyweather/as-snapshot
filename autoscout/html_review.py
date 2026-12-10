@@ -20,43 +20,80 @@ from typing import Any
 from urllib.parse import quote
 from urllib.parse import urlparse
 
+from autoscout.amazon_list_presentation import DETAIL_LABEL as AMAZON_LISTS_LABEL
+from autoscout.amazon_list_presentation import amazon_list_lines
+from autoscout.best_of_tab import BEST_OF_COUNT_LABEL
+from autoscout.best_of_tab import BEST_OF_TAB
+from autoscout.best_of_tab import BestOfTab
+from autoscout.best_of_tab import best_of_list_names
+from autoscout.best_of_tab import best_of_tab
 from autoscout.content_description import coverage_denominator
 from autoscout.content_description import pm_logline_count
 from autoscout.content_description import verified_description_count
+from autoscout.housedb_catalogue_presentation import DETAIL_LABEL as OURHOUSE_CATALOGUE_LABEL
+from autoscout.housedb_catalogue_presentation import ourhouse_catalogue_short_mark
+from autoscout.housedb_catalogue_presentation import format_ourhouse_catalogue
+from autoscout.housedb_rights_presentation import DETAIL_LABEL as OURHOUSE_RIGHTS_LABEL
+from autoscout.housedb_rights_presentation import ourhouse_rights_mark_status
+from autoscout.housedb_rights_presentation import ourhouse_rights_short_mark
+from autoscout.housedb_rights_presentation import format_ourhouse_rights_request
+from autoscout.evidence_links import LIST_PAGE
+from autoscout.evidence_links import row_source_link
 from autoscout.fit_scores import FIT_ORDER_NOTE
 from autoscout.fit_scores import FIT_SCORE_COLUMN
 from autoscout.fit_scores import fit_score_text
+from autoscout.identity import normalize_identity_text
 from autoscout.identity import normalize_work_title
 from autoscout.original_edition_presentation import format_original_edition
 from autoscout.review_dates import ARCHIVE_DECIDED_SENTENCE
 from autoscout.review_dates import UNKNOWN_CHANGE_DATE_HEADING
 from autoscout.review_dates import UNKNOWN_DATE_HEADING
 from autoscout.review_dates import UPDATED_TAB_NOTE
+from autoscout.review_dates import WATCH_DUE_TOOLTIP
+from autoscout.review_dates import WATCH_TAB_NOTE
 from autoscout.review_dates import DateSection
 from autoscout.review_dates import added_date
 from autoscout.review_dates import added_on_run_date_count
 from autoscout.review_dates import date_sections
+from autoscout.review_dates import is_watch_due
 from autoscout.review_dates import long_russian_date
 from autoscout.review_dates import marked_updated_count
+from autoscout.review_dates import return_date
+from autoscout.review_dates import short_russian_date
 from autoscout.review_dates import updated_mark_text
 from autoscout.review_dates import updated_sections
+from autoscout.review_dates import watch_due_count
+from autoscout.review_dates import watch_order
 from autoscout.review_hiding import DECIDED_EDITION_HIDDEN_LABEL
+from autoscout.review_hiding import SOURCE_CATEGORY_HIDDEN_LABEL
 from autoscout.review_presentation import review_context as presentation_review_context
 from autoscout.review_presentation import risk_category_label
 from autoscout.review_presentation import risk_scope_explanation
 from autoscout.review_presentation import visible_risk_coverage_review_text
 from autoscout.review_presentation import visible_risk_coverage_summary_text
+from autoscout.rights_holder_presentation import DETAIL_LABEL as RIGHTS_HOLDER_LABEL
+from autoscout.rights_holder_presentation import rights_holder_record_of
 from autoscout.russian_edition_presentation import format_russian_edition
 from autoscout.russian_edition_presentation import russian_edition_mark_status
 from autoscout.russian_edition_presentation import russian_edition_short_mark
+from autoscout.source_language import is_english_language
+from autoscout.source_language import is_spanish_language
 from autoscout.source_page_identity import left_out_titles_text
 from autoscout.source_run_status import summarize_source_runs
+from autoscout.source_statistics_html import SOURCES_SCRIPT
+from autoscout.source_statistics_html import SOURCES_STYLE
+from autoscout.source_statistics_html import SOURCES_TAB
+from autoscout.source_statistics_html import SOURCES_TAB_LABEL
+from autoscout.source_statistics_html import SOURCES_TAB_NOTE
+from autoscout.source_statistics_html import source_statistics_panel_html
 from autoscout.source_trial import TRIAL_SOURCES_FIELD
 from autoscout.source_trial import trial_mark_text
 from autoscout.title_evidence import clean_title
+from autoscout.title_evidence import declared_source_languages
 from autoscout.title_evidence import effective_title_kind
 from autoscout.title_evidence import format_editor_english_author_display
 from autoscout.title_evidence import format_editor_english_title
+from autoscout.title_evidence import without_english_display_label
 from autoscout.visible_risk_coverage import VISIBLE_RISK_SCREEN_COVERAGE_FIELD
 from autoscout.work_age import format_work_age
 
@@ -88,12 +125,17 @@ FLAT_UNDECIDED_NOTE = (
 
 # The page's tabs, in order (#1063): (tab key, label, note shown under the tabs).
 # The "all" tab is the timeline of every book; "undecided" is the same markup
-# filtered in the browser by the card's decision; "updated"
-# holds copies of the recently changed books; rights leads have their own tab.
+# filtered in the browser by the card's decision; "updated" and "watch"
+# hold copies of the recently changed and the watched books (#1203), and
+# "bestof" copies of the undecided books on the year's best-of lists (#1305);
+# rights leads have their own tab.
 REVIEW_TABS: tuple[tuple[str, str, str], ...] = (
     ("all", "Все", ""),
     ("undecided", "Без решения", ""),
     ("updated", "Обновлённые", UPDATED_TAB_NOTE),
+    ("watch", "Наблюдать", WATCH_TAB_NOTE),
+    # The label names the list year and the note counts the books: both come from the rows (``BestOfTab``).
+    (BEST_OF_TAB, "", ""),
     (
         "leads",
         "Сделки и права",
@@ -103,6 +145,9 @@ REVIEW_TABS: tuple[tuple[str, str, str], ...] = (
     ),
 )
 TIMELINE_TAB = "all"
+# In the watch tab the column of the added date shows the return date instead.
+WATCH_TAB = "watch"
+WATCH_DATE_LABEL = "Вернуться"
 # The tabs that filter the timeline instead of having a panel of their own.
 FILTER_TABS = frozenset({"undecided"})
 
@@ -309,6 +354,13 @@ a { color: var(--teal-2); }
 }
 .title-cell .ru-ed--confirmed { color: #8a4b0f; background: #fdf0dd; border: 1px solid #e5b84b; }
 .title-cell .ru-ed--unconfirmed { color: #4b5563; background: #eceef1; border: 1px dashed #9ca3af; }
+/* Ourhouse's rights request (#1241): the same pill; rights held by Ourhouse read green, the others as a caution. */
+.title-cell .alp-req {
+  display: inline-block; padding: .05rem .5rem; border-radius: 999px;
+  font-size: .78rem; font-weight: 600; overflow-wrap: anywhere;
+  color: #8a4b0f; background: #fdf0dd; border: 1px solid #e5b84b;
+}
+.title-cell .alp-req--12 { color: #166534; background: #dcfce7; border-color: #86efac; }
 .cand .author { color: var(--ink-2); font-size: .92rem; min-width: 0; line-height: 1.4; overflow-wrap: anywhere; }
 .cand .num { color: var(--ink-3); font-variant-numeric: tabular-nums; }
 .cand .c-added { font-size: .875rem; }
@@ -442,11 +494,35 @@ _FIT_STYLE = """
 }
 """.strip()
 
+# The best-of tab's source cell is plain text, which the rules for the
+# source link do not reach: a long list name wraps instead of running into
+# the «Списков» column (#1305).
+BEST_OF_SOURCE_WRAP_STYLE = '.group[data-group="bestof"] .source-cell { overflow-wrap: anywhere; }'
+
+# Added to the page only with the best-of tab (#1305): the list count takes the
+# added date's column, and on a phone it needs its own label.
+_BEST_OF_STYLE = f"""
+{BEST_OF_SOURCE_WRAP_STYLE}
+@media (max-width: 1000px) {{
+  .cand .c-lists::before {{ content: "Списков: "; }}
+}}
+""".strip()
+
 # Added to the page only with the continuous undecided list (#1106).
 _FLAT_STYLE = """
 .group[data-group="flat"] { display: none; }
 .tab-panel[data-flat] .group[data-group="flat"] { display: block; }
 .tab-panel[data-flat] .group:not([data-group="flat"]) { display: none; }
+""".strip()
+
+# Added to the page only with the watch tab (#1203). The return date takes the
+# added date's column; a due date is only recoloured, in the caution brown the
+# page already uses for a confirmed Russian edition (quiet marks: no chip).
+_WATCH_STYLE = """
+.cand .c-return--due { color: #8a4b0f; font-weight: 600; }
+@media (max-width: 1000px) {
+  .cand .c-return::before { content: "Вернуться: "; }
+}
 """.strip()
 
 # The continuous undecided list (#1106). The timeline is written once, under
@@ -462,8 +538,9 @@ _FLAT_SCRIPT = (
   var flat = panel && panel.querySelector('.group[data-group="flat"] .table');
   if (!flat || !window.MutationObserver) return;
   var UNSCORED = "__UNSCORED__";
-  function num(card) { return parseFloat(card.dataset.num) || 0; }
-  function byNum(a, b) { return num(a) - num(b); }
+  // The card's place in the page; the # column holds the book's permanent number (#1246).
+  function pos(card) { return parseFloat(card.dataset.pos) || 0; }
+  function byPos(a, b) { return pos(a) - pos(b); }
   function added(card) { return card.dataset.added === "__blank__" ? "" : (card.dataset.added || ""); }
   // The highest score first; the books with no score after them, the newest date first.
   // Priority D books come after all the others, in the same order among themselves.
@@ -474,7 +551,7 @@ _FLAT_SCRIPT = (
     var diff = (parseFloat(a.dataset.fit) || 0) - (parseFloat(b.dataset.fit) || 0);
     if (diff) return diff;
     if (a.dataset.fit === UNSCORED && added(a) !== added(b)) return added(a) < added(b) ? 1 : -1;
-    return byNum(a, b);
+    return byPos(a, b);
   }
   function cards(root, selector) { return Array.prototype.slice.call(root.querySelectorAll(selector)); }
   function clearSort() {
@@ -495,7 +572,7 @@ _FLAT_SCRIPT = (
     } else if (panel.dataset.flat) {
       undecided.forEach(function (card) { if (card._home) card._home.appendChild(card); });
       cards(panel, ".table").forEach(function (table) {
-        cards(table, ":scope > details.cand").sort(byNum).forEach(function (card) { table.appendChild(card); });
+        cards(table, ":scope > details.cand").sort(byPos).forEach(function (card) { table.appendChild(card); });
       });
       delete panel.dataset.flat;
       clearSort();
@@ -537,7 +614,9 @@ _SCRIPT = """
         var s = specs[i], c = compare(a, b, s.key, s.type, s.dir);
         if (c !== 0) return c;
       }
-      return (parseFloat(a.dataset.num) || 0) - (parseFloat(b.dataset.num) || 0);
+      // A tab with its own order (the watch tab) keeps it; every other card keeps page order.
+      return (parseFloat(a.dataset.order) || 0) - (parseFloat(b.dataset.order) || 0)
+        || (parseFloat(a.dataset.pos) || 0) - (parseFloat(b.dataset.pos) || 0);
     });
   }
   function sortPerGroup(specs) {
@@ -613,21 +692,44 @@ _SCRIPT = """
 _ALERTS_FOLD_LENGTH = 700
 
 
+# After the source line's link when it opens the list the source was read from, not the book's page (#1204).
+LIST_PAGE_NOTE = " (страница списка)"
+
+
 def _is_nonblank(value: Any) -> bool:
     return str(value or "").strip() != ""
 
 
-def _link(url: str, text: str | None = None) -> str:
-    """A new-tab link for an http(s) URL; anything else is only its escaped label.
+def linkable_url(url: Any) -> str:
+    """*url* stripped when the review links it (http or https), else "".
 
     Scraped pages can supply ``javascript:``, ``data:`` or relative URLs. Those must
-    never become an anchor, so the label alone is shown.
+    never become an anchor, nor a URL in the review cards snapshot (#1198).
     """
+    url = str(url or "").strip()
+    return url if url.casefold().startswith(("http://", "https://")) else ""
+
+
+def url_host(url: Any) -> str:
+    """The lower-case host of *url* without a port, or "" when it has none or cannot be parsed.
+
+    A scraped or configured URL such as ``https://[bad.example`` makes ``urlparse``
+    raise; it counts as no URL, so one bad address never stops a render.
+    """
+    try:
+        netloc = urlparse(str(url or "").strip()).netloc
+    except ValueError:
+        return ""
+    return netloc.casefold().split(":", 1)[0]
+
+
+def _link(url: str, text: str | None = None) -> str:
+    """A new-tab link for an http(s) URL; anything else is only its escaped label (see ``linkable_url``)."""
     url = str(url or "").strip()
     if not url:
         return ""
     label = escape(text) if text else escape(url)
-    if not url.casefold().startswith(("http://", "https://")):
+    if not linkable_url(url):
         return label
     return f'<a href="{escape(url, quote=True)}" target="_blank" rel="noopener noreferrer">{label}</a>'
 
@@ -660,8 +762,9 @@ def _shop_anchor(kind: str, escaped_url: str, label_html: str) -> str:
 
 
 def _link_list(value: str) -> str:
+    """One URL a line, with nothing between them, so selecting a line copies exactly that URL (#1204)."""
     links = [part.strip() for part in str(value or "").split(" | ") if part.strip()]
-    return " &middot; ".join(_link(link) for link in links)
+    return "".join(f'<div class="link-line">{_link(link)}</div>' for link in links)
 
 
 def _priority_badge(priority: str) -> str:
@@ -700,9 +803,11 @@ COUNTRY_FLAGS: dict[str, str] = {
     "france": "🇫🇷",
     "germany": "🇩🇪",
     "italy": "🇮🇹",
+    "japan": "🇯🇵",
     "norway": "🇳🇴",
     "netherlands": "🇳🇱",
     "poland": "🇵🇱",
+    "south korea": "🇰🇷",
     "spain": "🇪🇸",
     "united kingdom": "🇬🇧",
     "uk": "🇬🇧",
@@ -743,6 +848,7 @@ _SOURCE_DISPLAY_METADATA: dict[str, tuple[str, str]] = {
     "Goodreads Choice Awards 2025 Nonfiction": ("United States", "Goodreads"),
     "Goodreads Choice Awards 2026 Nonfiction": ("United States", "Goodreads"),
     "IndieBound Indie Next List": ("United States", "IndieBound"),
+    "Kirkus Best Nonfiction 2026": ("United States", "Kirkus Best"),
     "Magnesia Litera 2026 — Naučná literatura a Publicistika": ("Czechia", "Magnesia Litera"),
     "National Book Awards 2025 Nonfiction": ("United States", "National Book Awards"),
     "National Book Awards 2026 Nonfiction": ("United States", "National Book Awards"),
@@ -760,6 +866,7 @@ _SOURCE_DISPLAY_METADATA: dict[str, tuple[str, str]] = {
     "TodosTusLibros Librerías Recomiendan No Ficción": ("Spain", "TodosTusLibros"),
     "USA TODAY Bestselling Books Nonfiction": ("United States", "USA TODAY"),
     "Verso — Forthcoming": ("", "Verso"),
+    "Yes24 weekly history bestsellers": ("South Korea", ""),
 }
 
 # A bounded fallback for legacy source evidence that did not persist country
@@ -790,24 +897,34 @@ SOURCE_SHORT_NAMES: dict[str, str] = {
 }
 
 
-def _source_country(row: dict[str, Any]) -> str:
-    explicit = str(row.get("source_country", "")).strip().casefold()
+def source_country_key(source: str, country: Any = "", url: Any = "") -> str:
+    """The country of a source, as a lower-case key of ``COUNTRY_FLAGS``, or "" when none resolves.
+
+    The one resolution the book cards and the source statistics (#1296) share:
+    the country the evidence names, else the source's mapped country, else its
+    domain's.
+    """
+    explicit = str(country or "").strip().casefold()
     if explicit in COUNTRY_FLAGS:
         return explicit
-    source = str(row.get("source", "")).strip()
-    mapped = SOURCE_COUNTRIES.get(source, "").casefold()
+    mapped = SOURCE_COUNTRIES.get(source.strip(), "").casefold()
     if mapped in COUNTRY_FLAGS:
         return mapped
-    host = urlparse(str(row.get("source_url", "")).strip()).netloc.casefold().split(":", 1)[0]
-    for domain, country in SOURCE_DOMAIN_COUNTRIES.items():
+    host = url_host(url)
+    for domain, domain_country in SOURCE_DOMAIN_COUNTRIES.items():
         if host == domain or host.endswith(f".{domain}"):
-            return country.casefold()
+            return domain_country.casefold()
     return ""
 
 
-def _source_short_name(row: dict[str, Any]) -> str:
+def _source_country(row: dict[str, Any]) -> str:
+    return source_country_key(str(row.get("source", "")), row.get("source_country", ""), row.get("source_url", ""))
+
+
+def source_short_name(row: dict[str, Any]) -> str:
+    """The short source name the card's source column shows."""
     source = str(row.get("source", "")).strip()
-    host = urlparse(str(row.get("source_url", "")).strip()).netloc.casefold().split(":", 1)[0]
+    host = url_host(row.get("source_url", ""))
     for domain, short_name in SOURCE_DOMAIN_SHORT_NAMES.items():
         if host == domain or host.endswith(f".{domain}"):
             return short_name
@@ -816,45 +933,85 @@ def _source_short_name(row: dict[str, Any]) -> str:
     return source
 
 
+def source_flag(row: dict[str, Any]) -> str:
+    """The flag beside the source name in the card's source column."""
+    return COUNTRY_FLAGS.get(_source_country(row), "🌐")
+
+
+def source_trial_text(row: dict[str, Any], run_date: str = "") -> str:
+    """The trial mark of a card whose source is a Probation Source, "" otherwise.
+
+    The source column turns violet and says this text in its tooltip.
+    """
+    source_name = str(row.get("source", "")).strip() or source_short_name(row)
+    trial = next((entry for entry in row.get(TRIAL_SOURCES_FIELD) or [] if entry.get("name") == source_name), None)
+    return trial_mark_text(trial, run_date) if trial else ""
+
+
 def _source_cell(row: dict[str, Any], run_date: str = "") -> str:
     """The source name with its flag; violet while the source is a Probation Source.
 
     The colour is the whole mark. The week of the trial is in the tooltip.
     """
-    short_name = _source_short_name(row)
+    short_name = source_short_name(row)
     if not short_name:
         return '<span class="pill">—</span>'
-    flag = COUNTRY_FLAGS.get(_source_country(row), "🌐")
-    source_url = str(row.get("source_url", "")).strip()
+    flag = source_flag(row)
+    link = row_source_link(row)
     source_name = str(row.get("source", "")).strip() or short_name
     source_text = escape(short_name)
-    if source_url:
-        source_text = _link(source_url, short_name)
-    trial = next((entry for entry in row.get(TRIAL_SOURCES_FIELD) or [] if entry.get("name") == source_name), None)
-    cell_class = "source-cell source-cell--trial" if trial else "source-cell"
-    tooltip = trial_mark_text(trial, run_date) if trial else source_name
+    if link.url:
+        source_text = _link(link.url, short_name)
+    trial_text = source_trial_text(row, run_date)
+    cell_class = "source-cell source-cell--trial" if trial_text else "source-cell"
+    tooltip = trial_text or source_name
+    if link.kind == LIST_PAGE:
+        tooltip = f"{tooltip}{LIST_PAGE_NOTE}"
     return (
         f'<span class="{cell_class}" title="{escape(tooltip, quote=True)}">'
         f'<span class="source-flag" aria-hidden="true">{flag}</span>{source_text}</span>'
     )
 
 
-def _sort_data_attrs(row: dict[str, Any], status: str, with_fit: bool = False) -> str:
+def best_of_source_text(row: dict[str, Any], year: int) -> str:
+    """The best-of tab's source column: the book's lists of *year* by their short names, comma-separated."""
+    return ", ".join(SOURCE_SHORT_NAMES.get(name, name) for name in best_of_list_names(row, year))
+
+
+def _best_of_source_cell(row: dict[str, Any], year: int) -> str:
+    """The book's lists of *year* as plain text, their full names in the tooltip: no flag, link or mark."""
+    full_names = ", ".join(best_of_list_names(row, year))
+    return (
+        f'<span class="source-cell" title="{escape(full_names, quote=True)}">'
+        f"{escape(best_of_source_text(row, year))}</span>"
+    )
+
+
+def _book_number_text(row: dict[str, Any]) -> str:
+    """The book's permanent number (#1246), "" for a book without one: never the row's place."""
+    number = row.get("book_number")
+    return "" if number is None else str(number)
+
+
+def _sort_data_attrs(row: dict[str, Any], status: str, with_fit: bool = False, source_text: str | None = None) -> str:
     """Machine-sortable values for the client-side column sorter, one per
     sortable column. Ordinal columns carry a numeric rank; text columns carry a
     lowercased value for case-insensitive comparison. The added date is kept
-    as machine-readable data, with a sentinel when it is unknown."""
+    as machine-readable data, with a sentinel when it is unknown. With
+    *source_text* the source column sorts by that text instead of the source's short name."""
     prio_key = str(row.get("priority", "")).strip().upper()[:1]
     fit = row.get("fit_score")
     first_seen = added_date(row)
     values = {
-        "num": str(row.get("idx", "")),
+        "num": _book_number_text(row),
+        # The card's place in the page, which the script restores after a sort or the undecided tab.
+        "pos": str(row.get("idx", "")),
         "title": str(row.get("title", "")).lower(),
         "author": str(row.get("authors", "")).lower(),
         "priority": str(PRIORITY_RANK.get(prio_key, 9)),
         **({"fit": _UNSCORED_SORT_VALUE if fit is None else f"{-fit:.4f}"} if with_fit else {}),
         "signal": str(_signal_int(row.get("signal_count"))),
-        "source": _source_short_name(row).casefold(),
+        "source": (source_short_name(row) if source_text is None else source_text).casefold(),
         "added": first_seen if first_seen else "__blank__",
         "editor": str(EDITOR_RANK.get(status, 9)),
         # The undecided filter tab reads this (#1063).
@@ -863,29 +1020,71 @@ def _sort_data_attrs(row: dict[str, Any], status: str, with_fit: bool = False) -
     return " ".join(f'data-{key}="{escape(value, quote=True)}"' for key, value in values.items())
 
 
-def _candidate_html(row: dict[str, Any], run_date: str = "", with_fit: bool = False) -> str:
+def _return_cell_html(row: dict[str, Any], run_date: str) -> str:
+    """The watch tab's date cell: the return date, recoloured with a tooltip when it has come, or —."""
+    returned = return_date(row)
+    if not returned:
+        return '<span class="num c-added c-return">—</span>'
+    text = escape(short_russian_date(returned, run_date))
+    if is_watch_due(row, run_date):
+        return (
+            f'<span class="num c-added c-return c-return--due" title="{escape(WATCH_DUE_TOOLTIP, quote=True)}">'
+            f"{text}</span>"
+        )
+    return f'<span class="num c-added c-return">{text}</span>'
+
+
+def _candidate_html(
+    row: dict[str, Any],
+    run_date: str = "",
+    with_fit: bool = False,
+    *,
+    watch_position: int | None = None,
+    best_of: tuple[int, int] | None = None,
+) -> str:
+    """One card. With *watch_position* it is the card's copy in the watch tab, at that place of the tab's order.
+
+    With *best_of* (place, list year) it is the card's copy in the best-of
+    tab: the date cell shows the number of the book's lists of that year, and
+    the source cell names them.
+    """
     status = str(row.get("editor_status", "") or "").strip()
     decision = EDITOR_DECISION.get(status)
     state_cls = decision[0] if decision else ""
     cand_class = "cand" + (f" cand--{state_cls}" if state_cls else "")
-    sort_attrs = _sort_data_attrs(row, status, with_fit)
+    best_of_year = best_of[1] if best_of else None
+    sort_attrs = _sort_data_attrs(
+        row, status, with_fit, None if best_of_year is None else best_of_source_text(row, best_of_year)
+    )
+    position = best_of[0] if best_of else watch_position
+    if position is not None:
+        sort_attrs += f' data-order="{position}"'
+    if best_of_year is not None:
+        added_cell = f'<span class="num c-added c-lists">{len(best_of_list_names(row, best_of_year))}</span>'
+        source_cell = _best_of_source_cell(row, best_of_year)
+    else:
+        added_cell = (
+            _return_cell_html(row, run_date)
+            if watch_position is not None
+            else f'<span class="num c-added">{escape(added_date(row) or "—")}</span>'
+        )
+        source_cell = _source_cell(row, run_date)
     fit_cell = (
         f'<span class="num c-fit">{escape(fit_score_text(row.get("fit_score")) or "—")}</span>' if with_fit else ""
     )
 
-    # Display Added as YYYY-MM-DD, or — when blank.
-    display_added = added_date(row) or "—"
     summary = (
         "<summary>"
-        f'<span class="num c-num">{escape(str(row.get("idx", "")))}</span>'
+        f'<span class="num c-num">{escape(_book_number_text(row))}</span>'
         f'<span class="title-cell"><span class="title">{escape(clean_title(row.get("title", "")))}</span>'
-        f"{_lead_buyer_html(row)}{_updated_mark_html(row, run_date)}{_russian_edition_mark_html(row)}</span>"
+        f"{_row_english_title_html(row)}{_lead_buyer_html(row)}{_updated_mark_html(row, run_date)}{_russian_edition_mark_html(row)}"
+        f"{_ourhouse_catalogue_mark_html(row)}{_ourhouse_rights_mark_html(row)}</span>"
         f'<span class="author c-author">{escape(str(row.get("authors", "")))}</span>'
         f"{_priority_badge(str(row.get('priority', '')))}"
         f"{fit_cell}"
         f'<span class="pill c-sig">{escape(str(row.get("signal_count", "")))}</span>'
-        f"{_source_cell(row, run_date)}"
-        f'<span class="num c-added">{escape(display_added)}</span>'
+        f"{source_cell}"
+        f"{added_cell}"
         f"{_editor_tag(status)}"
         "</summary>"
     )
@@ -901,6 +1100,10 @@ def _candidate_html(row: dict[str, Any], run_date: str = "", with_fit: bool = Fa
     if row.get("earlier_edition_decisions"):
         detail_rows.append(
             _detail_row("Другое издание", "<br>".join(escape(text) for text in row["earlier_edition_decisions"]))
+        )
+    if row.get("author_other_books"):
+        detail_rows.append(
+            _detail_row("Другие книги автора", "<br>".join(escape(text) for text in row["author_other_books"]))
         )
     if row.get("withheld_editions"):
         # Editions left out of the review because of the decision on this card.
@@ -919,19 +1122,8 @@ def _candidate_html(row: dict[str, Any], run_date: str = "", with_fit: bool = Fa
         for value in (str(row.get("publisher", "")).strip(), str(row.get("publication_year", "")).strip())
         if value
     )
-    english_title = str(row.get("english_title", "")).strip()
     original_text, original_url, original_label = format_original_edition(row)
-    original = row.get("original_edition")
-    hide_english = bool(
-        original_text
-        and isinstance(original, dict)
-        and original.get("status") == "confirmed"
-        and original.get("original_language") == "en"
-        and effective_title_kind(row) == "sourced_published"
-        and normalize_work_title(clean_title(english_title))
-        == normalize_work_title(clean_title(original["original_title"]))
-    )
-    if english_title and not hide_english:
+    if shows_english_title(row):
         formatted_title = format_editor_english_title(row)
         if formatted_title:
             kind = effective_title_kind(row)
@@ -956,6 +1148,22 @@ def _candidate_html(row: dict[str, Any], run_date: str = "", with_fit: bool = Fa
         detail_rows.append(
             _detail_row("Русское издание", escape(russian_text) + " · " + _link(russian_url, russian_label))
         )
+    catalogue_text = format_ourhouse_catalogue(row)
+    if catalogue_text:
+        # What Ourhouse's catalogue in Housedb holds of the book or its author, beside the Russian edition (#1240).
+        detail_rows.append(_detail_row(OURHOUSE_CATALOGUE_LABEL, escape(catalogue_text)))
+    rights_request_text = format_ourhouse_rights_request(row)
+    if rights_request_text:
+        # Housedb's status and its dates as recorded, never a conclusion and never the request's text (#1241).
+        detail_rows.append(_detail_row(OURHOUSE_RIGHTS_LABEL, escape(rights_request_text)))
+    rights_holder_text = rights_holder_record_of(row)
+    if rights_holder_text:
+        # How the rights holder has answered Ourhouse, a note and never a filter (#1257).
+        detail_rows.append(_detail_row(RIGHTS_HOLDER_LABEL, escape(rights_holder_text)))
+    amazon_lines = amazon_list_lines(row, run_date)
+    if amazon_lines:
+        # One plain line a marketplace, never a chip or a stripe (#1323).
+        detail_rows.append(_detail_row(AMAZON_LISTS_LABEL, "<br>".join(escape(line) for line in amazon_lines)))
     english_author_display = str(row.get("english_author_display", "")).strip()
     if english_author_display:
         detail_rows.append(
@@ -976,10 +1184,8 @@ def _candidate_html(row: dict[str, Any], run_date: str = "", with_fit: bool = Fa
     last_material_change = str(row.get("last_material_change_date", "")).strip()
     if last_material_change:
         detail_rows.append(_detail_row("Обновлено", escape(last_material_change)))
-    if _is_nonblank(row.get("archive_batch_label")):
-        # The archive issue's date stays on the card: the Added column shows the day the batch came in.
-        issue_date = str(row.get("first_seen_date", "")).strip()
-        archive_text = str(row["archive_batch_label"]) + (f" · выпуск от {issue_date}" if issue_date else "")
+    archive_text = archive_line_text(row)
+    if archive_text:
         detail_rows.append(_detail_row("Архив", escape(archive_text)))
     rendered_context = presentation_review_context(row.get("review_context"))
     if rendered_context:
@@ -995,30 +1201,9 @@ def _candidate_html(row: dict[str, Any], run_date: str = "", with_fit: bool = Fa
     # shows the localized risk status. HTML intentionally has no duplicate
     # status detail row; its compact expanded details keep category, rationale,
     # comment, and evidence.
-    risk_status = str(row.get("risk", "")).strip()
-    if risk_status in {"clear visible risk", "text check required"}:
-        risk_category = str(row.get("risk_category", "")).strip()
-        detail_rows.append(
-            _detail_row(
-                "Категория риска", escape(risk_category_label(risk_category)) if risk_category else "Требует уточнения"
-            )
-        )
-        risk_reason = risk_scope_explanation(row.get("risk_scope"))
-        if not risk_reason and not risk_category and not _is_nonblank(row.get("risk_comment")):
-            risk_reason = (
-                "В сохранённых данных нет категории или подтверждающего объяснения. "
-                "Риск необходимо проверить по источникам."
-            )
-        elif not risk_reason and risk_status == "text check required":
-            risk_reason = (
-                "Публичные данные дают неполный или косвенный сигнал; "
-                "необходимо проверить текст и подтверждающие источники."
-            )
-        elif not risk_reason:
-            risk_reason = (
-                "Категория или комментарий о риске сохранены, "
-                "но основание необходимо сверить с подтверждающим источником."
-            )
+    risk_category_text, risk_reason = risk_lines(row)
+    if risk_category_text:
+        detail_rows.append(_detail_row("Категория риска", escape(risk_category_text)))
         detail_rows.append(_detail_row("Обоснование риска", f'<span class="note">{escape(risk_reason)}</span>'))
     if _is_nonblank(row.get("risk_comment")):
         detail_rows.append(
@@ -1064,18 +1249,20 @@ def _candidate_html(row: dict[str, Any], run_date: str = "", with_fit: bool = Fa
     if _is_nonblank(row.get("signal_summary")):
         detail_rows.append(_detail_row("Сводка сигналов", escape(str(row["signal_summary"]))))
     if _is_nonblank(row.get("source")) or _is_nonblank(row.get("source_url")):
+        link = row_source_link(row)
         source_text = str(row.get("source", "")).strip() or str(row.get("source_url", "")).strip()
-        source_html = (
-            _link(str(row.get("source_url", "")), source_text)
-            if _is_nonblank(row.get("source_url"))
-            else escape(source_text)
-        )
+        source_html = _link(link.url, source_text) if link.url else escape(source_text)
+        if link.kind == LIST_PAGE:
+            source_html += escape(LIST_PAGE_NOTE)
         detail_rows.append(_detail_row("Основной источник", source_html))
     if _is_nonblank(row.get("links")):
         detail_rows.append(_detail_row("Ссылки", _link_list(str(row["links"]))))
     if _is_nonblank(row.get("shop_url")):
         # Links only: AutoScout never fetches BookFinder or IberLibro (issues #975, #983).
         detail_rows.append(_detail_row("Где купить", _shop_link_html(row)))
+    if return_date(row):
+        # The ISO day, as the «Обновлено» line shows its date; the watch tab's column has the short form.
+        detail_rows.append(_detail_row("Вернуться к книге", escape(return_date(row))))
     if _is_nonblank(row.get("editor_note")):
         detail_rows.append(
             _detail_row("Заметка редактора", f'<span class="note">{escape(str(row["editor_note"]))}</span>')
@@ -1093,12 +1280,110 @@ def _candidate_html(row: dict[str, Any], run_date: str = "", with_fit: bool = Fa
     return f'<details class="{cand_class}" {sort_attrs}{id_attr}>{summary}{detail}</details>'
 
 
-def _lead_buyer_html(row: dict[str, Any]) -> str:
-    """Under the title of a rights lead: who bought the book, the one fact a deal always has."""
+def archive_line_text(row: dict[str, Any]) -> str:
+    """The card's «Архив» line, "" for a book that did not come from an archive batch.
+
+    The archive issue's date stays on the card: the Added column shows the day the batch came in.
+    """
+    if not _is_nonblank(row.get("archive_batch_label")):
+        return ""
+    issue_date = str(row.get("first_seen_date", "")).strip()
+    return str(row["archive_batch_label"]) + (f" · выпуск от {issue_date}" if issue_date else "")
+
+
+def risk_lines(row: dict[str, Any]) -> tuple[str, str]:
+    """The «Категория риска» and «Обоснование риска» lines; both "" when the card shows neither.
+
+    Only a book with a visible risk or a required text check has them.
+    """
+    risk_status = str(row.get("risk", "")).strip()
+    if risk_status not in {"clear visible risk", "text check required"}:
+        return "", ""
+    risk_category = str(row.get("risk_category", "")).strip()
+    category_text = risk_category_label(risk_category) if risk_category else "Требует уточнения"
+    risk_reason = risk_scope_explanation(row.get("risk_scope"))
+    if not risk_reason and not risk_category and not _is_nonblank(row.get("risk_comment")):
+        risk_reason = (
+            "В сохранённых данных нет категории или подтверждающего объяснения. "
+            "Риск необходимо проверить по источникам."
+        )
+    elif not risk_reason and risk_status == "text check required":
+        risk_reason = (
+            "Публичные данные дают неполный или косвенный сигнал; "
+            "необходимо проверить текст и подтверждающие источники."
+        )
+    elif not risk_reason:
+        risk_reason = (
+            "Категория или комментарий о риске сохранены, но основание необходимо сверить с подтверждающим источником."
+        )
+    return category_text, risk_reason
+
+
+def shows_english_title(row: dict[str, Any]) -> bool:
+    """True when the card has an «Английское название» line.
+
+    It is left out when it would repeat a confirmed English original's title.
+    """
+    english_title = str(row.get("english_title", "")).strip()
+    if not english_title:
+        return False
+    original_text, _url, _label = format_original_edition(row)
+    original = row.get("original_edition")
+    return not (
+        original_text
+        and isinstance(original, dict)
+        and original.get("status") == "confirmed"
+        and original.get("original_language") == "en"
+        and effective_title_kind(row) == "sourced_published"
+        and normalize_work_title(clean_title(english_title))
+        == normalize_work_title(clean_title(original["original_title"]))
+    )
+
+
+def lead_buyer_text(row: dict[str, Any]) -> str:
+    """Under the title of a rights lead: who bought the book, the one fact a deal always has; "" otherwise."""
     publisher = str(row.get("publisher", "")).strip()
     if not row.get("rights_lead_only") or not publisher:
         return ""
-    return f'<span class="sub">Права купило: {escape(publisher)}</span>'
+    return f"Права купило: {publisher}"
+
+
+def row_english_title(row: dict[str, Any]) -> tuple[str, str] | None:
+    """The English title the row shows under the title, with its kind label, or None (#1206).
+
+    The editor reads English and Spanish, so the row carries the English
+    title only for a book whose declared source languages are all others,
+    and only when the card has an «Английское название» line that does not
+    repeat the row's whole title, ignoring case and punctuation. A shared
+    main title before a colon is no repeat: the subtitle may be the part
+    the editor cannot read. The label is the one the card's line ends with.
+    """
+    if not shows_english_title(row):
+        return None
+    formatted = format_editor_english_title(row)
+    if not formatted:
+        return None
+    languages = declared_source_languages(row)
+    if not languages or any(is_english_language(code) or is_spanish_language(code) for code in languages):
+        return None
+    title = without_english_display_label(formatted)
+    if normalize_identity_text(title) == normalize_identity_text(clean_title(row.get("title", ""))):
+        return None
+    label = formatted.removeprefix(title).strip().removeprefix("(").removesuffix(")")
+    return title, label
+
+
+def _row_english_title_html(row: dict[str, Any]) -> str:
+    shown = row_english_title(row)
+    if shown is None:
+        return ""
+    title, label = shown
+    return f'<span class="sub" title="{escape(label)}">{escape(title)}</span>'
+
+
+def _lead_buyer_html(row: dict[str, Any]) -> str:
+    text = lead_buyer_text(row)
+    return f'<span class="sub">{escape(text)}</span>' if text else ""
 
 
 def _updated_mark_html(row: dict[str, Any], run_date: str) -> str:
@@ -1119,24 +1404,49 @@ def _russian_edition_mark_html(row: dict[str, Any]) -> str:
     return f'<span class="ru-ed ru-ed--{russian_edition_mark_status(row)}">{escape(text)}</span>'
 
 
+def _ourhouse_catalogue_mark_html(row: dict[str, Any]) -> str:
+    """Under the title of a book Ourhouse's group already has: the short mark (#1240)."""
+    text = ourhouse_catalogue_short_mark(row)
+    return f'<span class="alp-req alp-req--12">{escape(text)}</span>' if text else ""
+
+
+def _ourhouse_rights_mark_html(row: dict[str, Any]) -> str:
+    """Under the title of a book whose Ourhouse rights request has a marked status: the short mark (#1241).
+
+    The status and its dates are in the «Заявка в [издательство]» line of the opened card.
+    """
+    text = ourhouse_rights_short_mark(row)
+    if not text:
+        return ""
+    return f'<span class="alp-req alp-req--{ourhouse_rights_mark_status(row)}">{escape(text)}</span>'
+
+
 def _has_decision(row: dict[str, Any]) -> bool:
     """True when the card has an editor status: it is left out of the undecided tab."""
     return bool(str(row.get("editor_status", "") or "").strip())
 
 
-def _tab_counts(rows: list[dict[str, Any]], run_date: str) -> dict[str, int]:
+def _timeline_books(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The books of the timeline tab: every row but the rights-only leads."""
+    return [row for row in rows if not row.get("rights_lead_only")]
+
+
+def _tab_counts(rows: list[dict[str, Any]], run_date: str, best_of: BestOfTab | None = None) -> dict[str, int]:
     """The number of cards of each tab the page shows; a tab left out has no cards to show.
 
     The undecided tab is shown only when the review has books of both kinds:
     otherwise it would repeat the "all" tab or be empty. Books with a decision
-    have no tab of their own; they stay in the "all" tab.
+    stay in the "all" tab; the watched books and leads also have copies in
+    the watch tab. The best-of tab counts the books of *best_of*.
     """
-    books = [row for row in rows if not row.get("rights_lead_only")]
+    books = _timeline_books(rows)
     decided = sum(1 for row in books if _has_decision(row))
     counts = {
         "all": len(books),
         "undecided": len(books) - decided if decided and decided < len(books) else 0,
         "updated": sum(len(section.rows) for section in updated_sections(books, run_date)),
+        "watch": len(watch_order(rows, run_date)),
+        BEST_OF_TAB: len(best_of.rows) if best_of else 0,
         "leads": len(rows) - len(books),
     }
     return {key: count for key, count in counts.items() if count}
@@ -1160,8 +1470,18 @@ def _flat_undecided(rows: list[dict[str, Any]], summary: dict[str, Any]) -> bool
     )
 
 
-def _tab_panels_html(rows: list[dict[str, Any]], run_date: str = "", *, flat_undecided: bool = False) -> str:
+def _tab_panels_html(
+    rows: list[dict[str, Any]],
+    run_date: str = "",
+    *,
+    flat_undecided: bool = False,
+    statistics: dict[str, Any] | None = None,
+) -> str:
     """The tab bar and the panels: the timeline of every book, the updated books, the leads.
+
+    With *statistics* (``source_statistics.build_source_statistics``) the
+    source statistics tab follows the others (#1296); its count is the number
+    of sources in its table.
 
     With *flat_undecided* the timeline starts with an empty table the script
     fills with the undecided cards when the undecided tab opens (#1106).
@@ -1170,11 +1490,29 @@ def _tab_panels_html(rows: list[dict[str, Any]], run_date: str = "", *, flat_und
     read as one list. The timeline is written once: the undecided tab
     filters it in the browser by each card's ``data-decided``.
     """
-    counts = _tab_counts(rows, run_date)
-    tabs = [(key, label, note) for key, label, note in REVIEW_TABS if key in counts]
+    books = _timeline_books(rows)
+    # The best-of tab reads the timeline's books only: a rights-only lead neither appears nor sets the year.
+    best_of = best_of_tab(books)
+    counts = _tab_counts(rows, run_date, best_of)
+    tabs = [
+        (key, best_of.label, best_of.note) if key == BEST_OF_TAB and best_of else (key, label, note)
+        for key, label, note in REVIEW_TABS
+        if key in counts
+    ]
+    if statistics:
+        tabs.append((SOURCES_TAB, SOURCES_TAB_LABEL, SOURCES_TAB_NOTE))
     with_bar = len(tabs) > 1
+    tab_count = {key: str(count) for key, count in counts.items()}
+    if statistics:
+        tab_count[SOURCES_TAB] = str(len(statistics["sources"]))
+    # The link of the watch tab adds the due books in brackets, explained by a tooltip;
+    # its heading keeps only the total.
+    link_count = {key: f'<span class="n">{count}</span>' for key, count in tab_count.items()}
+    if WATCH_TAB in counts:
+        due = watch_due_count(rows, run_date)
+        title = f' title="{escape(watch_due_title(due), quote=True)}"' if due else ""
+        link_count[WATCH_TAB] = f'<span class="n"{title}>{watch_count_text(counts[WATCH_TAB], due)}</span>'
     filtered = "undecided" in counts
-    books = [row for row in rows if not row.get("rights_lead_only")]
     # The note of an archive block counts the decided books too, and those may be leads.
     archive_groups = {batch: (label, note) for batch, label, note in _archive_groups(rows)}
     with_fit = _has_fit_scores(rows)
@@ -1198,18 +1536,22 @@ def _tab_panels_html(rows: list[dict[str, Any]], run_date: str = "", *, flat_und
         "updated": "".join(
             _updated_section_html(section, run_date, with_fit) for section in updated_sections(books, run_date)
         ),
+        WATCH_TAB: _watch_section_html(rows, run_date, with_fit),
+        BEST_OF_TAB: _best_of_section_html(best_of, run_date, with_fit) if best_of else "",
         "leads": "".join(
             _section_html(section, archive_groups, run_date, with_fit=with_fit)
             for section in date_sections([row for row in rows if row.get("rights_lead_only")])
         ),
     }
+    if statistics:
+        contents[SOURCES_TAB] = source_statistics_panel_html(statistics)
     panels = []
     for key, label, note in tabs:
         if key in FILTER_TABS:
             continue
         heading = ""
         if with_bar:
-            heading = f'<h2 class="tab-title">{escape(label)} <span class="count">({counts[key]})</span></h2>'
+            heading = f'<h2 class="tab-title">{escape(label)} <span class="count">({tab_count[key]})</span></h2>'
             if note:
                 heading += f'<p class="tab-note">{escape(note)}</p>'
         panels.append(f'<section class="tab-panel" id="tab-{key}" data-tab="{key}">{heading}{contents[key]}</section>')
@@ -1217,7 +1559,7 @@ def _tab_panels_html(rows: list[dict[str, Any]], run_date: str = "", *, flat_und
     if with_bar:
         links = "".join(
             f'<a class="tab{" tab--filter" if key in FILTER_TABS else ""}" href="#tab-{key}" data-tab="{key}">'
-            f'{escape(label)} <span class="n">{counts[key]}</span></a>'
+            f"{escape(label)} {link_count[key]}</a>"
             for key, label, _note in tabs
         )
         bar = f'<nav class="tabbar" aria-label="Разделы обзора"><div class="tabs">{links}</div></nav>'
@@ -1350,13 +1692,52 @@ def _updated_section_html(section: DateSection, run_date: str, with_fit: bool = 
     )
 
 
+def watch_count_text(total: int, due: int) -> str:
+    """The count of the watch tab's link: «50», or «50(3)» when 3 return dates have come."""
+    return f"{total}({due})" if due else str(total)
+
+
+def watch_due_title(due: int) -> str:
+    """The tooltip of the due count: «Пора вернуться к 1 книге», «… к 2 книгам»."""
+    word = "книге" if due % 10 == 1 and due % 100 != 11 else "книгам"
+    return f"Пора вернуться к {due} {word}"
+
+
+def _watch_section_html(rows: list[dict[str, Any]], run_date: str, with_fit: bool = False) -> str:
+    """The watch tab's one table: every watched book and lead, in ``watch_order``."""
+    return _group_section_html(
+        'data-group="watch"', "", "", watch_order(rows, run_date), run_date, with_fit, watch=True
+    )
+
+
+def _best_of_section_html(best_of: BestOfTab, run_date: str, with_fit: bool = False) -> str:
+    """The best-of tab's one table: the undecided listed books, most-listed first."""
+    return _group_section_html(
+        'data-group="bestof"', "", "", best_of.rows, run_date, with_fit, best_of_year=best_of.year
+    )
+
+
 def _group_section_html(
-    attrs: str, heading_html: str, note: str, rows: list[dict[str, Any]], run_date: str, with_fit: bool = False
+    attrs: str,
+    heading_html: str,
+    note: str,
+    rows: list[dict[str, Any]],
+    run_date: str,
+    with_fit: bool = False,
+    *,
+    watch: bool = False,
+    best_of_year: int | None = None,
 ) -> str:
+    """One section with its heading, note and table.
+
+    A *watch* table shows the return date instead of the added one; a table
+    with *best_of_year* shows the number of the book's lists of that year.
+    """
+    date_label = WATCH_DATE_LABEL if watch else BEST_OF_COUNT_LABEL if best_of_year is not None else ""
     columns = [
-        column
+        (key, date_label, stype) if date_label and key == "added" else (key, label_, stype)
         for entry in COLUMNS
-        for column in ((entry, FIT_COLUMN) if with_fit and entry[0] == _FIT_COLUMN_AFTER else (entry,))
+        for key, label_, stype in ((entry, FIT_COLUMN) if with_fit and entry[0] == _FIT_COLUMN_AFTER else (entry,))
     ]
     header = (
         '<div class="thead">'
@@ -1369,15 +1750,19 @@ def _group_section_html(
         )
         + "</div>"
     )
-    body = "".join(_candidate_html(row, run_date, with_fit) for row in rows)
-    note_html = f'<p class="group-note">{escape(note)}</p>' if note else ""
-    return (
-        f'<section class="group" {attrs}>'
-        f"<h2>{heading_html}</h2>"
-        f"{note_html}"
-        f'<div class="table">{header}{body}</div>'
-        "</section>"
+    body = "".join(
+        _candidate_html(
+            row,
+            run_date,
+            with_fit,
+            watch_position=position if watch else None,
+            best_of=(position, best_of_year) if best_of_year is not None else None,
+        )
+        for position, row in enumerate(rows, start=1)
     )
+    note_html = f'<p class="group-note">{escape(note)}</p>' if note else ""
+    heading = f"<h2>{heading_html}</h2>" if heading_html else ""
+    return f'<section class="group" {attrs}>{heading}{note_html}<div class="table">{header}{body}</div></section>'
 
 
 def _review_totals_text(
@@ -1403,7 +1788,8 @@ def build_html_review(rows: list[dict[str, Any]], summary: dict[str, Any]) -> st
     ``rows`` is a list of candidate dicts already in digest order, each with the
     keys produced by ``review_rendering._build_review_rows``. ``summary`` carries
     ``delta_counts``, ``hidden_by_rule_count``, ``editor_rows_count`` and
-    ``total_count``.
+    ``total_count``. With ``source_statistics`` it carries the data of the
+    source statistics tab (#1296); without it the page has no such tab.
     """
     delta_counts = summary.get("delta_counts", {}) or {}
     hidden = int(summary.get("hidden_by_rule_count", 0) or 0)
@@ -1427,13 +1813,15 @@ def build_html_review(rows: list[dict[str, Any]], summary: dict[str, Any]) -> st
         rule_hidden = int(cumulative_counts.get("rule_hidden_count", 0) or 0)
         retired_hidden = int(cumulative_counts.get("retired_source_hidden_count", 0) or 0)
         edition_hidden = int(cumulative_counts.get("decided_edition_hidden_count", 0) or 0)
-        if rule_hidden or retired_hidden or edition_hidden:
-            # Cards an active Hard Rule, a retired source or a decision on
-            # another edition keeps out of the whole review (#1025).
+        category_hidden = int(cumulative_counts.get("category_hidden_count", 0) or 0)
+        if rule_hidden or retired_hidden or edition_hidden or category_hidden:
+            # Cards an active Hard Rule, a retired source, a decision on another
+            # edition or a hidden category keeps out of the whole review (#1025, #1205).
             cumulative_totals += (
                 f"Скрыто из всего обзора: правилами редактора — {rule_hidden}, "
                 f"из отключённых источников — {retired_hidden}"
                 + (f", {DECIDED_EDITION_HIDDEN_LABEL} — {edition_hidden}" if edition_hidden else "")
+                + (f", {SOURCE_CATEGORY_HIDDEN_LABEL} — {category_hidden}" if category_hidden else "")
                 + ". "
             )
         description_coverage = cumulative_counts.get("description_coverage") or {}
@@ -1547,8 +1935,18 @@ def build_html_review(rows: list[dict[str, Any]], summary: dict[str, Any]) -> st
     ]
     with_fit = _has_fit_scores(rows)
     flat_undecided = _flat_undecided(rows, summary)
-    fit_style = (f"\n{_FIT_STYLE}" if with_fit else "") + (f"\n{_FLAT_STYLE}" if flat_undecided else "")
+    fit_style = (
+        (f"\n{_FIT_STYLE}" if with_fit else "")
+        + (f"\n{_FLAT_STYLE}" if flat_undecided else "")
+        + (f"\n{_WATCH_STYLE}" if watch_order(rows, run_date) else "")
+        + (f"\n{_BEST_OF_STYLE}" if best_of_tab(_timeline_books(rows)) else "")
+    )
     flat_script = f"<script>{_FLAT_SCRIPT}</script>\n" if flat_undecided else ""
+    # The source statistics tab (#1296): absent from the summary, the page is exactly as before.
+    statistics = summary.get("source_statistics") or None
+    if statistics:
+        fit_style += f"\n{SOURCES_STYLE}"
+        flat_script += f"<script>{SOURCES_SCRIPT}</script>\n"
     order_note = (
         f'<div class="order-note">Порядок книг: {escape(FIT_ORDER_NOTE)}</div>'
         if with_fit and summary.get("ordered_by_fit")
@@ -1566,7 +1964,7 @@ def build_html_review(rows: list[dict[str, Any]], summary: dict[str, Any]) -> st
         f"{alerts_html}"
         f"{totals_block}"
         "</div>"
-        + _tab_panels_html(rows, run_date, flat_undecided=flat_undecided)
+        + _tab_panels_html(rows, run_date, flat_undecided=flat_undecided, statistics=statistics)
         + "<footer>Обзор предназначен только для чтения. "
         "Решения по книгам передавайте в чате.</footer>"
         "</div>"

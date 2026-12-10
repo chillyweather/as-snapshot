@@ -1,0 +1,220 @@
+#!/usr/bin/env bash
+# Build this checkout's .venv on the project's own Python (#1247).
+#
+# The interpreter is a uv-managed CPython of the version in .python-version,
+# never the operating system's: Ubuntu 24.04's system Python links OpenSSL
+# 3.0.13, and edge-protected sources (Verso's Shopify edge) refuse that client
+# on its first request. uv's builds bundle a current OpenSSL.
+#
+# Usage (from repository root or any subdirectory):
+#   ./scripts/setup-venv              dev and every extra the current .venv uses
+#   ./scripts/setup-venv dev,pw       exactly these extras
+#   ./scripts/setup-venv --dry-run    print the plan, change nothing
+#
+# The extras default to what the code gate keeps on this machine (#1130): dev,
+# every extra with a package in the current .venv, and those recorded in
+# data/code-gate/extras.json.
+#
+# It refuses while AutoScout is running: the weekly-run guard is held, or one
+# of the nightly units is active under systemd --user. It also refuses when the
+# guard cannot be read.
+#
+# The current .venv is moved aside while the new one is built. When the build
+# passes it becomes .venv.previous (an older .venv.previous is replaced); when
+# any step fails, the new .venv is removed and the old one moved back. Roll
+# back by hand with: mv .venv .venv.failed && mv .venv.previous .venv
+#
+# Exit 0 when the new .venv is in place (or the dry run printed its plan), 1
+# when it is not, 2 on a usage error.
+
+set -euo pipefail
+
+usage() {
+    echo "usage: ./scripts/setup-venv [--dry-run] [<extra>[,<extra>...]]" >&2
+    exit 2
+}
+
+DRY_RUN=0
+EXTRAS=""
+while (($# > 0)); do
+    case "$1" in
+        --dry-run)
+            DRY_RUN=1
+            ;;
+        -h | --help)
+            usage
+            ;;
+        -*)
+            echo "auto-scout: unknown option: $1" >&2
+            usage
+            ;;
+        *)
+            [[ -z "${EXTRAS}" ]] || usage
+            [[ "$1" =~ ^[A-Za-z0-9_-]+(,[A-Za-z0-9_-]+)*$ ]] || {
+                echo "auto-scout: extras are a comma-separated list of names: $1" >&2
+                usage
+            }
+            EXTRAS="$1"
+            ;;
+    esac
+    shift
+done
+
+# Bash builtins only up to the uv check, so the refusal works on any PATH.
+SCRIPT_PATH="${BASH_SOURCE[0]}"
+SCRIPT_DIR="${SCRIPT_PATH%/*}"
+if [[ "${SCRIPT_DIR}" == "${SCRIPT_PATH}" ]]; then
+    SCRIPT_DIR="."
+fi
+REPO_ROOT="$(cd -- "${SCRIPT_DIR}/.." && pwd -P)"
+cd "${REPO_ROOT}"
+
+PYTHON_VERSION=""
+if [[ -f .python-version ]]; then
+    while IFS= read -r line || [[ -n "${line}" ]]; do
+        line="${line%%#*}"
+        line="${line//[[:space:]]/}"
+        if [[ -n "${line}" ]]; then
+            PYTHON_VERSION="${line}"
+            break
+        fi
+    done <.python-version
+fi
+if [[ -z "${PYTHON_VERSION}" ]]; then
+    echo "auto-scout: .python-version names no Python version in ${REPO_ROOT}" >&2
+    exit 1
+fi
+
+if ! command -v uv >/dev/null 2>&1; then
+    echo "auto-scout: uv is not on PATH; it provides the project's Python" >&2
+    echo "  install it: curl -LsSf https://astral.sh/uv/install.sh | sh" >&2
+    echo "  (or see https://docs.astral.sh/uv/getting-started/installation/), then run ./scripts/setup-venv again" >&2
+    exit 1
+fi
+
+VENV=".venv"
+PREVIOUS=".venv.previous"
+ASIDE=".venv.setup-old"
+
+echo "[setup-venv] checkout: ${REPO_ROOT}"
+echo "[setup-venv] python: uv-managed CPython ${PYTHON_VERSION} (from .python-version)"
+if [[ -n "${EXTRAS}" ]]; then
+    echo "[setup-venv] extras: ${EXTRAS}"
+else
+    echo "[setup-venv] extras: dev and every extra the current ${VENV} uses (decided after step 1)"
+fi
+echo "[setup-venv] plan:"
+echo "  1. uv python install ${PYTHON_VERSION}"
+if [[ -e "${VENV}" || -L "${VENV}" ]]; then
+    echo "  2. move ${VENV} to ${ASIDE} while the new one is built"
+else
+    echo "  2. no ${VENV} to keep"
+fi
+echo "  3. uv venv --seed --managed-python --python ${PYTHON_VERSION} ${VENV}"
+echo "  4. ${VENV}/bin/python -m pip install -e \".[${EXTRAS:-<extras>}]\""
+echo "  5. check that ${VENV} imports autoscout from this checkout"
+if [[ -e "${VENV}" || -L "${VENV}" ]]; then
+    echo "  6. keep the old ${VENV} as ${PREVIOUS} (replacing any older ${PREVIOUS})"
+fi
+
+if ((DRY_RUN)); then
+    echo "[setup-venv] dry run: nothing changed"
+    exit 0
+fi
+
+if [[ -e "${ASIDE}" || -L "${ASIDE}" ]]; then
+    echo "auto-scout: ${ASIDE} is left from an interrupted ./scripts/setup-venv; it is the .venv that run moved aside" >&2
+    echo "  move it back (rm -rf ${VENV} && mv ${ASIDE} ${VENV}) or delete it, then run ./scripts/setup-venv again" >&2
+    exit 1
+fi
+
+# A run in progress imports from the .venv this would replace.
+if command -v systemctl >/dev/null 2>&1; then
+    for unit in autoscout-run.service autoscout-run-retry.service autoscout-kirkus.service autoscout-amazon-lists.service; do
+        state="$(systemctl --user is-active "${unit}" 2>/dev/null || true)"
+        case "${state}" in
+            active | activating | deactivating | reloading | refreshing)
+                echo "auto-scout: ${unit} is ${state}; AutoScout is running, so the .venv is not replaced" >&2
+                echo "  run ./scripts/setup-venv again after it finishes (./scripts/doctor shows the run)" >&2
+                exit 1
+                ;;
+        esac
+    done
+fi
+
+uv python install "${PYTHON_VERSION}"
+MANAGED_PYTHON="$(uv python find --managed-python "${PYTHON_VERSION}")"
+
+# The guard module imports only the standard library and this checkout's code.
+GUARD="$("${MANAGED_PYTHON}" -I -c '
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from autoscout.git_envelope import weekly_run_in_progress
+print("running" if weekly_run_in_progress(Path(sys.argv[1]) / "data") else "idle")
+' "${REPO_ROOT}" || true)"
+case "${GUARD}" in
+    running)
+        echo "auto-scout: the weekly-run guard is held; AutoScout is running, so the .venv is not replaced" >&2
+        echo "  run ./scripts/setup-venv again after it finishes (./scripts/doctor shows the run)" >&2
+        exit 1
+        ;;
+    idle) ;;
+    *)
+        echo "auto-scout: could not read the weekly-run guard, so the .venv is not replaced" >&2
+        echo "  run ./scripts/doctor to see whether a run is in progress and why the guard cannot be read" >&2
+        exit 1
+        ;;
+esac
+
+if [[ -z "${EXTRAS}" ]]; then
+    # The gate's own rule, run by the new interpreter on this checkout's code;
+    # the package list comes from the current .venv's Python.
+    EXTRAS="$("${MANAGED_PYTHON}" -I -c '
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from autoscout.code_gate import setup_extras
+print(",".join(setup_extras(Path(sys.argv[1]))))
+' "${REPO_ROOT}")"
+    echo "[setup-venv] extras: ${EXTRAS}"
+fi
+
+# Once the old ${VENV} is aside, ${VENV} is only ever the new one, so a failure
+# may remove it. The trap is set before the move, so no exit escapes it.
+HAD_OLD=0
+restore() {
+    echo "auto-scout: the new ${VENV} was not built; nothing was replaced" >&2
+    if ((HAD_OLD)) && [[ ! -e "${ASIDE}" && ! -L "${ASIDE}" ]]; then
+        # The old ${VENV} was never moved aside, so it is still in place.
+        return
+    fi
+    rm -rf -- "${VENV}"
+    if ((HAD_OLD)); then
+        mv -- "${ASIDE}" "${VENV}"
+        echo "  the previous ${VENV} is back in place" >&2
+    fi
+}
+trap restore EXIT
+if [[ -e "${VENV}" || -L "${VENV}" ]]; then
+    HAD_OLD=1
+    mv -- "${VENV}" "${ASIDE}"
+fi
+
+uv venv --seed --managed-python --python "${PYTHON_VERSION}" "${VENV}"
+"${VENV}/bin/python" -m pip install --disable-pip-version-check -e ".[${EXTRAS}]"
+
+INSTALLED_ROOT="$(cd / && "${REPO_ROOT}/${VENV}/bin/python" -I -c 'import pathlib, autoscout; print(pathlib.Path(autoscout.__file__).resolve().parents[1])' || true)"
+if [[ "${INSTALLED_ROOT}" != "${REPO_ROOT}" ]]; then
+    echo "auto-scout: the new ${VENV} does not import autoscout from this checkout (got: ${INSTALLED_ROOT:-nothing})" >&2
+    exit 1
+fi
+
+trap - EXIT
+if ((HAD_OLD)); then
+    rm -rf -- "${PREVIOUS}"
+    mv -- "${ASIDE}" "${PREVIOUS}"
+    echo "[setup-venv] the old ${VENV} is kept as ${PREVIOUS}"
+fi
+"${VENV}/bin/python" -I -c 'import platform, ssl; print(f"[setup-venv] done: Python {platform.python_version()}, {ssl.OPENSSL_VERSION}")'
+echo "[setup-venv] next: ./scripts/code-gate --run, so this checkout's code passes ./scripts/check on the new interpreter before the next night"

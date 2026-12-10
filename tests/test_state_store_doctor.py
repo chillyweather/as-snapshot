@@ -160,11 +160,11 @@ def test_the_doctor_reports_the_database_by_its_path_class_and_never_by_a_path(t
     assert report.diagnosis is DiagnosisClass.HEALTHY
     assert facts["backend"] == SQLITE_BACKEND
     assert facts["database_path_class"] == database_path_class(setup.database)
-    assert facts["schema_version"] == 2
+    assert facts["schema_version"] == 3
     assert facts["export_status"] == EXPORT_CURRENT
     assert "database" not in facts
     line = text.splitlines()[1]
-    assert line.startswith("Хранилище состояния: SQLite (") and "схема 2" in line and "экспорт в Git актуален" in line
+    assert line.startswith("Хранилище состояния: SQLite (") and "схема 3" in line and "экспорт в Git актуален" in line
     assert str(tmp_path) not in text and str(tmp_path) not in json.dumps(report.to_dict(), ensure_ascii=False)
 
 
@@ -330,7 +330,7 @@ def test_a_database_changed_after_the_last_export_is_one_finding_with_the_export
     returncode, lines = setup.run_health(capsys)
     assert returncode == 1
     assert "state_export=behind" in lines and f"state_export_command={STATE_EXPORT_COMMAND}" in lines
-    assert "state_backend=sqlite" in lines and "state_schema_version=2" in lines
+    assert "state_backend=sqlite" in lines and "state_schema_version=3" in lines
     # The command the finding names repairs it, and then both are clean.
     assert main(["state-database", "export", "--state-dir", str(setup.state_dir), "--config", str(setup.config)]) == 0
     assert setup.diagnose().diagnosis is DiagnosisClass.HEALTHY

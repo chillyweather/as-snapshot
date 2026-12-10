@@ -5,6 +5,8 @@ from __future__ import annotations
 import ast
 from pathlib import Path
 
+from tests.repo_sources import may_hold_string
+
 REPOSITORY_RUN_COMPONENTS = ("runs", "current-weekly-pilot-russian")
 _REPOSITORY_ROOT = "<repository-root>"
 
@@ -80,8 +82,8 @@ def _assigned_names(node: ast.AST) -> set[str]:
     return set()
 
 
-def _root_names(tree: ast.Module) -> set[str]:
-    assignments = [node for node in ast.walk(tree) if isinstance(node, ast.Assign | ast.AnnAssign | ast.NamedExpr)]
+def _root_names(nodes: list[ast.AST]) -> set[str]:
+    assignments = [node for node in nodes if isinstance(node, ast.Assign | ast.AnnAssign | ast.NamedExpr)]
     root_names: set[str] = set()
     changed = True
     while changed:
@@ -106,10 +108,18 @@ def _root_names(tree: ast.Module) -> set[str]:
 
 
 def _forbidden_path_constructions(source: str) -> list[tuple[int, int]]:
-    tree = ast.parse(source)
-    root_names = _root_names(tree)
+    # Every finding has the alias directory as a part of a string literal, so
+    # a file no literal of which can hold it has none and is not parsed.
+    if not may_hold_string(source, REPOSITORY_RUN_COMPONENTS[1]):
+        return []
+    nodes = list(ast.walk(ast.parse(source)))
+    root_names = _root_names(nodes)
     violations: set[tuple[int, int]] = set()
-    for node in ast.walk(tree):
+    # Only a division or a joinpath call joins the repository root to a
+    # literal; every other node's parts are the root alone or literals alone.
+    for node in nodes:
+        if not isinstance(node, ast.BinOp | ast.Call):
+            continue
         parts = _path_parts(node, root_names)
         if parts is None or _REPOSITORY_ROOT not in parts:
             continue

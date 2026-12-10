@@ -71,8 +71,7 @@ class ParsedIssue:
 
 def valid_isbn(value: str) -> bool:
     return (
-        len(value) == 13
-        and value.isdigit()
+        re.fullmatch(r"[0-9]{13}", value) is not None
         and value.startswith(("978", "979"))
         and sum(int(n) * (1 if i % 2 == 0 else 3) for i, n in enumerate(value)) % 10 == 0
     )

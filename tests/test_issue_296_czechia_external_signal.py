@@ -92,7 +92,7 @@ def test_portfolio_metadata() -> None:
     assert source["expected_signal_strength"] == "longlist"
     assert source["eligible_candidate_category"] == "adult nonfiction"
     assert source["lifecycle_status"] == "established"
-    assert source["expected_page_heading"] == "Magnesia Litera Kniha roku"
+    assert source["expected_page_heading"] == "NF IOCB Tech Litera za naučnou literaturu"
 
 
 # ── category markers ────────────────────────────────────────────────────────

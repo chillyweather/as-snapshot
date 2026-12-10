@@ -31,6 +31,9 @@ from autoscout.codex_recovery import _DaemonFuture
 from autoscout.codex_recovery import _DaemonThreadPool
 from autoscout.codex_recovery import _terminate_process_tree
 
+# These tests run the Codex CLI path from the default pin (#1065).
+pytestmark = pytest.mark.usefixtures("pin_on_codex_cli")
+
 # ── helpers ─────────────────────────────────────────────────────────────────
 
 

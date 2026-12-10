@@ -19,32 +19,46 @@ For each selected book:
    corresponds to the book's author (one that does not is ignored and
    replaced), else
    the Russian label of the author's Wikidata entry (asked only when the
-   first two gave nothing). Without one, the author route is skipped. A
-   LiveLib spelling is stored as ``russian_author_name`` only when the book
-   ends ``confirmed`` or ``unconfirmed`` with it; a Wikidata one whenever it
-   is learned.
+   first two gave nothing); after these, the spellings a model proposed
+   (#1300, :class:`AuthorSpellingProposer`). The model is asked once per
+   batch, before its lookups, for the batch's first authors written in Latin
+   script and not yet asked in the pass, a stored name or not (a stored Wikidata label may be the wrong
+   spelling), and is given their Latin names alone; a proposal is used only when
+   it is a Cyrillic personal name that corresponds to the book's author
+   (:func:`autoscout.russian_edition.accepted_spellings`). Without any name,
+   the author route is skipped. A LiveLib or proposed spelling is stored as
+   ``russian_author_name`` only when the book ends ``confirmed`` with it (a
+   LiveLib one also when it ends ``unconfirmed`` on its own result); a
+   Wikidata one whenever it is learned.
 3. **The Russian State Library** (by author; when LiveLib located a title,
    by author and that title as well, and both must answer) and 4.
    **LitRes** list the author's Russian-language books by that name; an
    edition is kept when a credited author is both that name and the book's
-   author. When neither lists anything and a
-   second, different spelling is already known, they are asked once more
-   with it: at most two spellings per book. The State Library answers ten
+   author. The distinct spellings are tried in that order, at most
+   :data:`MAX_SPELLINGS` per book, until one lists an edition that can pass
+   the guards of step 6 (a retelling alone does not stop it). The State
+   Library answers ten
    records: an author-only answer with more hits is partial, and settles a
    miss only when LiveLib answered for the book in this pass.
 5. **A model** is asked one closed question per book, in batches: which of
    the numbered Russian titles, if any, is the same work. Only editions that
    can pass the guards of step 6 are numbered
    (:class:`SameWorkMatcher`). Its input holds bibliographic fields only
-   (:data:`MATCH_ITEM_FIELDS`, :data:`MATCH_ENTRY_FIELDS`).
+   (:data:`MATCH_ITEM_FIELDS`, :data:`MATCH_ENTRY_FIELDS`), including the
+   title's language when known, whether the title is the confirmed original
+   (one that is not may itself be a translation) and the listing's language
+   as a hint (#1301).
 6. :func:`autoscout.russian_edition.decide` applies the guards that do not
    depend on the model and builds the ``russian_edition`` record.
 
-Each source is paced, named honestly, and given up for the rest of the pass
+Each source is paced (:func:`request_interval_seconds`, from the Host Policy;
+every request goes through the Web Door, which keeps the same pause across
+callers and processes), named honestly, and given up for the rest of the pass
 after three failures or blocks in a row. LiveLib is optional for
 completeness (:meth:`_Lookup.complete`): a book with a Cyrillic author name
-is complete when every enabled catalogue answered for it, and a book without
-one when LiveLib and Wikidata, each when enabled, answered for it; either way
+from any source, a proposed spelling included, is complete when every enabled
+catalogue answered for every spelling tried, and a book without one when
+LiveLib and Wikidata, each when enabled, answered for it; either way
 at least one edition search (LiveLib, the State Library or LitRes) must have
 answered for it, so ``no_find`` always follows a search. A book
 that is not complete is recorded only when it is confirmed; otherwise it
@@ -67,7 +81,6 @@ import copy
 import http.client
 import json
 import tempfile
-import time
 from collections.abc import Callable
 from collections.abc import Mapping
 from collections.abc import Sequence
@@ -81,8 +94,9 @@ from typing import Protocol
 from urllib.error import HTTPError
 from urllib.error import URLError
 from urllib.request import Request
-from urllib.request import urlopen
 
+from autoscout import elapsed_time
+from autoscout.host_policy import committed_policy
 from autoscout.json_io import read_json
 from autoscout.json_io import read_json_or_default
 from autoscout.learned_field_completion import SCOPE_CURRENT
@@ -104,10 +118,13 @@ from autoscout.russian_edition import LEARNED_FIELDS
 from autoscout.russian_edition import LIVELIB_SEARCH_DATE_FIELD
 from autoscout.russian_edition import LOOKUP_DATE_FIELD
 from autoscout.russian_edition import MATCH_RESPONSE_SCHEMA
+from autoscout.russian_edition import MAX_PROPOSED_SPELLINGS
 from autoscout.russian_edition import RUSSIAN_EDITION_FIELD
+from autoscout.russian_edition import SPELLING_RESPONSE_SCHEMA
 from autoscout.russian_edition import STATUS_CONFIRMED
 from autoscout.russian_edition import STATUS_UNCONFIRMED
 from autoscout.russian_edition import TitleGroup
+from autoscout.russian_edition import accepted_spellings
 from autoscout.russian_edition import build_no_find
 from autoscout.russian_edition import credits_author
 from autoscout.russian_edition import cyrillic_name
@@ -120,15 +137,20 @@ from autoscout.russian_edition import names_correspond
 from autoscout.russian_edition import russian_main_title
 from autoscout.russian_edition import validate_match_response
 from autoscout.russian_edition import validate_russian_edition
+from autoscout.russian_edition import validate_spelling_response
 from autoscout.russian_edition import wikidata_russian_name
+from autoscout.russian_edition import written_in
 from autoscout.russian_edition_settings import WeeklySettings
 from autoscout.russian_edition_settings import weekly_settings
 from autoscout.russian_edition_sources import CATALOGUE_SOURCES
+from autoscout.russian_edition_sources import LITRES_SEARCH_URL
+from autoscout.russian_edition_sources import LIVELIB_ROOT
 from autoscout.russian_edition_sources import SOURCE_LITRES
 from autoscout.russian_edition_sources import SOURCE_LIVELIB
 from autoscout.russian_edition_sources import SOURCE_RSL
 from autoscout.russian_edition_sources import SOURCE_WIKIDATA
 from autoscout.russian_edition_sources import SOURCES
+from autoscout.russian_edition_sources import WIKIDATA_API_URL
 from autoscout.russian_edition_sources import EditionEntry
 from autoscout.russian_edition_sources import LiveLibResult
 from autoscout.russian_edition_sources import has_cyrillic
@@ -143,8 +165,11 @@ from autoscout.russian_edition_sources import parse_rsl_author_answer
 from autoscout.russian_edition_sources import parse_wikidata_search
 from autoscout.russian_edition_sources import rsl_author_query
 from autoscout.russian_edition_sources import wikidata_search_url
+from autoscout.source_language import is_english_language
 from autoscout.state_store import StateStore
 from autoscout.state_store import open_state_store
+from autoscout.title_evidence import TITLE_TYPE_ORIGINAL
+from autoscout.work_age import BASIS_ORIGINAL_EDITION
 
 STAGE_NAME = "russian-edition-completion"
 REPORT_FILENAME = "russian-edition-completion.json"
@@ -161,8 +186,13 @@ MAX_BOOKS = 150
 # A source that failed or blocked this many times in a row is not asked
 # again in the same pass.
 SOURCE_FAILURE_LIMIT = 3
-# Wikidata refused this client after about ten requests a minute (2026-11-21).
-MIN_REQUEST_INTERVAL_SECONDS = {SOURCE_LIVELIB: 6.0, SOURCE_WIKIDATA: 7.0, SOURCE_RSL: 1.0, SOURCE_LITRES: 1.0}
+# Where each source is asked: the URL its Host Policy entry is found by (#1394).
+SOURCE_URLS = {
+    SOURCE_LIVELIB: LIVELIB_ROOT,
+    SOURCE_WIKIDATA: WIKIDATA_API_URL,
+    SOURCE_RSL: "https://search.rsl.ru/",
+    SOURCE_LITRES: LITRES_SEARCH_URL,
+}
 # LiveLib answered 31 searches 3 seconds apart and then sent every search to
 # its rate-limit captcha for longer than ten minutes (2026-11-21), so a pass
 # stays well below that. A repeat of a search already answered is not counted.
@@ -180,6 +210,16 @@ MIN_STAGE_SECONDS = REQUEST_TIMEOUT_SECONDS + MIN_MATCH_SECONDS
 # often (real seconds), so the doctor never reads a live stage as stalled.
 KEEPALIVE_TICK_SECONDS = 0.25
 DESCRIPTION_LIMIT = 400
+# A book's catalogues are asked under at most this many distinct spellings.
+MAX_SPELLINGS = 3
+# The spelling call (#1300) is one per batch and short; below the floor it is skipped.
+SPELLING_CALL_TIMEOUT_SECONDS = 90.0
+MIN_SPELLING_SECONDS = 30.0
+# What the spelling call always leaves the batch. A book can need several
+# catalogue requests (the State Library twice per spelling, LitRes, up to
+# three spellings) before the match call, and the spelling call is only a
+# help: it yields to that ordinary work whenever time is short.
+SPELLING_RESERVE_SECONDS = 180.0
 
 # Everything the model is given, field by field. Nothing editorial (editor
 # status, note, priority, visibility, taste profile, risk) is ever added.
@@ -187,6 +227,9 @@ MATCH_ITEM_FIELDS = (
     "candidate_id",
     "title",
     "subtitle",
+    "title_language",
+    "title_is_confirmed_original",
+    "listing_language",
     "author",
     "first_published_year",
     "description",
@@ -195,16 +238,31 @@ MATCH_ITEM_FIELDS = (
 MATCH_ENTRY_FIELDS = ("number", "title", "publisher", "year", "sources")
 
 MATCH_PROMPT = (
-    "Read items.json. Each item is one book (title, subtitle, author, first_published_year, description) "
+    "Read items.json. Each item is one book (title, subtitle, title_language, title_is_confirmed_original, "
+    "listing_language, author, first_published_year, description) "
     "and a numbered list of Russian-language titles that Russian catalogues and bookshops list for its author.\n"
     "For each book, answer the number of the Russian title that is an edition of this same work: a "
     "Russian translation of the whole book, under whatever Russian title it was published.\n"
+    "When title_is_confirmed_original is false, the title may itself be a translation (into title_language, "
+    "when known) of an original in a third language. Russian titles are often not literal translations: "
+    "judge whether one is this work from the author, the description and what you know of the author's books. "
+    "listing_language is the language of the list the book was found on: a hint, not the title's language.\n"
     "Answer null when none of them is. Another book by the same author, a summary, abridgement, "
     "'key ideas' retelling or workbook of the book, and a book about the author are not the same work.\n"
     "When several numbers are the same work, prefer one whose sources include rsl or litres.\n"
-    "Never guess.\n"
+    "Never guess: answer null when unsure.\n"
     "Return one entry per candidate_id, echoing the exact candidate_id from the item.\n"
 )
+SPELLING_PROMPT = (
+    "Read authors.json: a list of authors' names in Latin script.\n"
+    f"For each author, give up to {MAX_PROPOSED_SPELLINGS} conventional Russian spellings of the name, as Russian "
+    "publishers and library catalogues print it on translated books, given name first and surname last "
+    "(for example: Дэвид Маколи). Give the most usual spelling first.\n"
+    "When the name has never been printed in Russian, give its usual Russian transliteration.\n"
+    "Give the name alone, without dates, commas or notes.\n"
+    "Return one entry per author, echoing the exact name from the list.\n"
+)
+SPELLING_AUTHORS_FILENAME = "authors.json"
 MATCH_ITEMS_FILENAME = "items.json"
 MATCH_SCHEMA_FILENAME = "response-schema.json"
 MATCH_RESPONSE_FILENAME = "response.json"
@@ -225,15 +283,24 @@ RESULT_COUNTS = (
     "match_unavailable",
     "budget_exhausted",
     "author_name_learned",
+    "author_spellings_proposed",
+    "author_spellings_rejected",
+    "author_spelling_unavailable",
+    "found_by_proposed_spelling",
 )
 
 
 @dataclass(frozen=True)
 class SourceAnswer:
-    """What one request got: ``answered`` with a body, ``blocked`` or ``failed``."""
+    """What one request got: ``answered`` with a body, ``blocked`` or ``failed``.
+
+    ``sent`` is false for a failure with nothing sent to the source (#1394):
+    the Web Door refused the request, or its wait did not fit in the timeout.
+    """
 
     outcome: str
     body: str = ""
+    sent: bool = True
 
 
 class SourceFetcher(Protocol):
@@ -242,6 +309,12 @@ class SourceFetcher(Protocol):
 
 class SameWorkMatcher(Protocol):
     def match(self, items: Sequence[Mapping[str, Any]], *, timeout: float) -> dict[str, int | None] | None: ...
+
+
+class AuthorSpellingProposer(Protocol):
+    """Proposes Russian spellings for Latin author names: author → spellings, or ``None`` without an answer."""
+
+    def propose(self, authors: Sequence[str], *, timeout: float) -> dict[str, list[str]] | None: ...
 
 
 class _BudgetExhausted(Exception):
@@ -308,6 +381,13 @@ class CompletionReport:
     match_unavailable: int = 0
     budget_exhausted: int = 0
     author_name_learned: int = 0
+    # Model-proposed author spellings (#1300): accepted and refused by the
+    # name guard, spelling calls without a usable answer, and books confirmed
+    # with a proposed spelling as the author name.
+    author_spellings_proposed: int = 0
+    author_spellings_rejected: int = 0
+    author_spelling_unavailable: int = 0
+    found_by_proposed_spelling: int = 0
     # Source → answered, blocked and failed requests, and requests not made
     # because the source was given up or its ceiling was reached.
     sources: dict[str, dict[str, int]] = field(
@@ -335,6 +415,23 @@ class CompletionReport:
 
 
 # ── Selection ────────────────────────────────────────────────────────────
+
+
+def request_interval_seconds(source: str) -> float:
+    """The pause between two requests of the pass to *source*: its Host Policy entry's delay (#1394).
+
+    LiveLib's 6 seconds, Wikidata's 7 and LitRes's 1 are stated in the Host
+    Policy only. The State Library's entry asks none; its lookups declare
+    their own second to the Web Door
+    (:data:`autoscout.russian_editions.RSL_LOOKUP_DELAY_SECONDS`), which the
+    pass keeps too. The Web Door keeps the same pause again, from the end of
+    the previous request to the entry, whoever sent it.
+    """
+    from autoscout.russian_editions import RSL_LOOKUP_DELAY_SECONDS
+
+    entry = committed_policy().entry_for_url(SOURCE_URLS[source])
+    declared = RSL_LOOKUP_DELAY_SECONDS if source == SOURCE_RSL else 0.0
+    return max(entry.min_delay_seconds if entry is not None else 0.0, declared)
 
 
 def _date_field(record: Mapping[str, Any], name: str) -> date | None:
@@ -431,17 +528,52 @@ def _split_title(title: str) -> tuple[str, str]:
     return title.strip(), ""
 
 
-def _full_lookup_title(record: Mapping[str, Any]) -> str:
+def _language(value: Any) -> str | None:
+    return str(value or "").strip().casefold() or None
+
+
+def _source_language(record: Mapping[str, Any]) -> str | None:
+    """The language of the source that listed the book, else the one language all its sources share."""
+    signal = record.get("primary_signal")
+    language = _language(signal.get("language")) if isinstance(signal, Mapping) else None
+    if language:
+        return language
+    evidence = record.get("source_evidence")
+    entries = evidence if isinstance(evidence, list) else []
+    languages = {_language(entry.get("language")) for entry in entries if isinstance(entry, Mapping)}
+    return languages.pop() if len(languages) == 1 else None
+
+
+def _lookup_title_source(record: Mapping[str, Any]) -> tuple[str, str | None, bool]:
+    """The full lookup title, its language when known, and whether it is the confirmed original title.
+
+    The language is known for the confirmed original when its language is
+    confirmed, and for the English title, except when that is the listed title
+    copied as it reads (``english_title_type`` ``original``) on a list known not
+    to be English («Corona Nostra» on a Spanish list). The listing's language is
+    not the title's (an English memoir on a French list), so the book's own
+    title has none.
+    """
     edition = record.get("original_edition")
     if isinstance(edition, Mapping) and edition.get("status") == STATUS_CONFIRMED:
         original = str(edition.get("original_title", "") or "").strip()
         if original:
-            return original
-    for key in ("english_title", "title"):
-        value = str(record.get(key, "") or "").strip()
-        if value:
-            return value
-    return ""
+            language = (
+                _language(edition.get("original_language")) if edition.get("language_confirmed") is True else None
+            )
+            return original, language, True
+    english = str(record.get("english_title", "") or "").strip()
+    if english:
+        listing = _source_language(record)
+        copied = (
+            record.get("english_title_type") == TITLE_TYPE_ORIGINAL and listing and not is_english_language(listing)
+        )
+        return english, None if copied else "en", False
+    return str(record.get("title", "") or "").strip(), None, False
+
+
+def _full_lookup_title(record: Mapping[str, Any]) -> str:
+    return _lookup_title_source(record)[0]
 
 
 def lookup_title(record: Mapping[str, Any]) -> str:
@@ -449,10 +581,41 @@ def lookup_title(record: Mapping[str, Any]) -> str:
     return _split_title(_full_lookup_title(record))[0]
 
 
+def _has_english_evidence(record: Mapping[str, Any]) -> bool:
+    """True when the primary signal or any source evidence entry is from an English source."""
+    evidence = record.get("source_evidence")
+    entries = [record.get("primary_signal"), *(evidence if isinstance(evidence, list) else [])]
+    return any(isinstance(entry, Mapping) and is_english_language(entry.get("language") or "") for entry in entries)
+
+
+def _translation_age(record: Mapping[str, Any], work_age: Mapping[str, Any]) -> bool:
+    """True when the work age was looked up by the book's own title or ISBN, on a listing known not to be English.
+
+    The listing's language stands for the title's, except when an English
+    source listed the book too: then it was also listed under its English title,
+    and the year is the English work's (an English book on a French list keeps
+    its year). Otherwise an original listed in its own non-English language
+    loses its year too, since the record cannot tell it from a translation; the
+    model and the editor are the guard there.
+    """
+    if work_age.get("basis") == BASIS_ORIGINAL_EDITION or _has_english_evidence(record):
+        return False
+    language = _source_language(record)
+    return language is not None and not is_english_language(language)
+
+
 def first_published_year(record: Mapping[str, Any]) -> int | None:
-    """The work's first publication year: the work-age record, else the confirmed original edition."""
+    """The work's first publication year: the work-age record, else the confirmed original edition.
+
+    A book listed in a language known not to be English and looked up by its
+    own title or ISBN carries the translation's age, not the work's (Perry's
+    German edition, 2021, after the Russian one of 2020), so that work-age year
+    is not used (#1301). A year looked up by the confirmed original edition, or
+    for a book listed in English or in an unknown language, or listed by an
+    English source too, is used.
+    """
     work_age = record.get("work_age")
-    if isinstance(work_age, Mapping) and work_age.get("status") == "found":
+    if isinstance(work_age, Mapping) and work_age.get("status") == "found" and not _translation_age(record, work_age):
         year = work_age.get("first_publish_year")
         if isinstance(year, int) and not isinstance(year, bool):
             return year
@@ -478,11 +641,15 @@ def _candidate_id(record: Mapping[str, Any]) -> str:
 
 def match_item(record: Mapping[str, Any], groups: Sequence[TitleGroup]) -> dict[str, Any]:
     """One book for the model: :data:`MATCH_ITEM_FIELDS` and nothing else."""
-    title, subtitle = _split_title(_full_lookup_title(record))
+    full_title, title_language, confirmed_original = _lookup_title_source(record)
+    title, subtitle = _split_title(full_title)
     return {
         "candidate_id": _candidate_id(record),
         "title": title,
         "subtitle": subtitle,
+        "title_language": title_language,
+        "title_is_confirmed_original": confirmed_original,
+        "listing_language": _source_language(record),
         "author": _first_author(record),
         "first_published_year": first_published_year(record),
         "description": _description(record),
@@ -518,6 +685,7 @@ class _Sources:
         self._sleeper = sleeper
         self._failures: dict[str, int] = {}
         self._last_request: dict[str, float] = {}
+        self._intervals = {source: request_interval_seconds(source) for source in SOURCES}
         self._cache: dict[tuple[str, str], Any] = {}
 
     def usable(self, source: str) -> bool:
@@ -528,15 +696,19 @@ class _Sources:
         return self._made.get(source, 0)
 
     def _pace(self, source: str) -> None:
+        """Wait the source's pause since its previous request ended, as the Web Door counts it (#1394).
+
+        So in a pass alone on the machine the door has nothing more to wait,
+        and the request keeps its whole timeout.
+        """
         last = self._last_request.get(source)
         now = self._monotonic()
         if last is not None:
-            wait = last + MIN_REQUEST_INTERVAL_SECONDS.get(source, 1.0) - now
+            wait = last + self._intervals[source] - now
             if wait > 0:
                 if now + wait >= self._deadline:
                     raise _BudgetExhausted
                 self._sleeper(wait)
-        self._last_request[source] = self._monotonic()
 
     def ask(self, source: str, target: str, parse: Callable[[str], Any]) -> Any:
         """The parsed answer of ``source`` for ``target``; raise when it gives none."""
@@ -555,8 +727,11 @@ class _Sources:
         remaining = self._deadline - self._monotonic()
         if remaining <= 0:
             raise _BudgetExhausted
-        self._made[source] = self._made.get(source, 0) + 1
         answer = self._fetcher.fetch(source, target, timeout=min(REQUEST_TIMEOUT_SECONDS, remaining))
+        if answer.sent:
+            # A request that went out counts and is paced from its end; one with nothing sent does neither.
+            self._made[source] = self._made.get(source, 0) + 1
+            self._last_request[source] = self._monotonic()
         parsed = parse(answer.body) if answer.outcome == OUTCOME_ANSWERED else None
         if parsed is not None:
             counts["answered"] += 1
@@ -577,7 +752,10 @@ class _Lookup:
 
     ``unanswered`` names the sources that were needed and gave nothing,
     ``searched`` the edition searches (LiveLib, the catalogues) that answered.
-    ``wikidata_name`` is the name Wikidata gave, ``published_name`` LiveLib's.
+    ``wikidata_name`` is the name Wikidata gave, ``published_name`` LiveLib's;
+    ``proposed_found`` is true when the editions were found under a
+    model-proposed spelling that no other source gave; the book counts in
+    ``found_by_proposed_spelling`` only when it then ends ``confirmed``.
     ``partial`` names the catalogues whose author-only answer was partial
     (more hits than records read).
     """
@@ -586,6 +764,7 @@ class _Lookup:
     author_name: str = ""
     wikidata_name: str = ""
     published_name: str = ""
+    proposed_found: bool = False
     groups: list[TitleGroup] = field(default_factory=list)
     unanswered: set[str] = field(default_factory=set)
     searched: set[str] = field(default_factory=set)
@@ -596,8 +775,10 @@ class _Lookup:
         """True when what is known about the book does not depend on a source that did not answer.
 
         At least one edition search must have answered. With a Cyrillic
-        author name, every enabled catalogue must have answered for it;
-        LiveLib and Wikidata no longer matter. Without one, LiveLib and
+        author name from any source (a model-proposed spelling included),
+        every enabled catalogue must have answered for every spelling tried;
+        LiveLib and Wikidata no longer matter, so a true absence under a
+        proposed spelling is a ``no_find``. Without a name, LiveLib and
         Wikidata, each when enabled, must have answered. A partial
         author-only State Library answer counts as an answer only when
         LiveLib answered for the book in this pass; otherwise the book stays
@@ -704,12 +885,12 @@ def _spelling_key(name: str) -> str:
 
 
 def _spellings(*names: str) -> list[str]:
-    """The distinct non-empty spellings, in order, at most two."""
+    """The distinct non-empty spellings, in order, at most :data:`MAX_SPELLINGS`."""
     distinct: dict[str, str] = {}
     for name in names:
         if name:
             distinct.setdefault(_spelling_key(name), name)
-    return list(distinct.values())[:2]
+    return list(distinct.values())[:MAX_SPELLINGS]
 
 
 def _locate(record: Mapping[str, Any], sources: _Sources, lookup: _Lookup) -> LiveLibResult | None:
@@ -730,8 +911,20 @@ def _locate(record: Mapping[str, Any], sources: _Sources, lookup: _Lookup) -> Li
     return _kept_livelib(results, _first_author(record))
 
 
-def look_up(record: dict[str, Any], sources: _Sources) -> _Lookup:
-    """Ask the sources about one book; :class:`_BudgetExhausted` stops it."""
+def look_up(record: dict[str, Any], sources: _Sources, proposed: Sequence[str] = ()) -> _Lookup:
+    """Ask the sources about one book; :class:`_BudgetExhausted` stops it.
+
+    ``proposed`` holds the accepted model-proposed spellings of the book's
+    author, tried after the LiveLib, stored and Wikidata ones.
+
+    The spellings are tried in order until one lists a catalogue edition that
+    can pass the guards (:func:`eligible_titles`): a spelling that lists only
+    a retelling, or an edition dated before the work, does not stop the
+    search. The spelling that stopped it is the author name, and the model
+    sees its eligible titles with the LiveLib result. When none stops it, the
+    author name is the first spelling and the model sees the LiveLib result
+    alone, if any.
+    """
     lookup = _Lookup(record=record)
     author = _first_author(record)
     stored = stored_author_name(record)
@@ -743,30 +936,88 @@ def look_up(record: dict[str, Any], sources: _Sources) -> _Lookup:
             lookup.wikidata_name = _wikidata_name(sources, author)
         except _SourceUnavailable:
             lookup.unanswered.add(SOURCE_WIKIDATA)
-    names = _spellings(published, stored, lookup.wikidata_name)
+    known = {_spelling_key(name) for name in (published, stored, lookup.wikidata_name) if name}
+    names = _spellings(published, stored, lookup.wikidata_name, *proposed)
     russian_title = russian_main_title(located.title) if located is not None else ""
-    entries: list[EditionEntry] = []
+    livelib = [_livelib_entry(located)] if located is not None else []
+
+    def listed(entries: Sequence[EditionEntry], name: str) -> list[TitleGroup]:
+        # Only editions that can pass the guards are numbered: the model never
+        # picks one the guards would then reject while an eligible one is listed.
+        return eligible_titles(
+            [*entries, *livelib], author_name=name, latin_author=author, first_year=first_published_year(record)
+        )
+
     for name in names:
-        entries = _catalogue_entries(sources, lookup, name, russian_title)
-        if entries:
-            lookup.author_name = name
-            break
-    if not lookup.author_name and names:
-        lookup.author_name = names[0]
-    if located is not None:
-        entries.append(_livelib_entry(located))
-    # Only editions that can pass the guards are numbered: the model never
-    # picks one the guards would then reject while an eligible one is listed.
-    lookup.groups = eligible_titles(
-        entries,
-        author_name=lookup.author_name,
-        latin_author=author,
-        first_year=first_published_year(record),
-    )
+        groups = listed(_catalogue_entries(sources, lookup, name, russian_title), name)
+        if any(entry.source in CATALOGUE_SOURCES for group in groups for entry in group.entries):
+            lookup.author_name, lookup.groups = name, groups
+            lookup.proposed_found = _spelling_key(name) not in known
+            return lookup
+    lookup.author_name = names[0] if names else ""
+    lookup.groups = listed([], lookup.author_name)
     return lookup
 
 
 # ── The pass ─────────────────────────────────────────────────────────────
+
+
+def _propose_spellings(
+    proposer: AuthorSpellingProposer | None,
+    chunk: Sequence[Mapping[str, Any]],
+    proposals: dict[str, list[str]],
+    *,
+    deadline: float,
+    monotonic: Callable[[], float],
+    report: CompletionReport,
+) -> None:
+    """Ask once for the chunk's distinct first authors in Latin script not yet asked in this pass.
+
+    An author with a stored name is asked too: on a book still open that name
+    was never confirmed by a catalogue (a Wikidata label, say), and it is
+    tried first anyway.
+
+    Only the Latin names go to ``proposer``; a name in another script is
+    never sent. The call always leaves :data:`SPELLING_RESERVE_SECONDS` of
+    the budget for the batch's lookups and match: it is started only with at
+    least :data:`MIN_SPELLING_SECONDS` beyond that reserve, and its timeout
+    is clamped so the reserve stays. Each
+    asked author gets the accepted spellings in ``proposals``, possibly none;
+    no answer, an exception or a malformed answer leaves every one of them
+    without a proposal, and the pass goes on as without a proposer.
+    """
+    authors = list(
+        dict.fromkeys(
+            author
+            for record in chunk
+            if (author := _first_author(record)) and author not in proposals and written_in(author, "LATIN")
+        )
+    )
+    if proposer is None or not authors:
+        return
+    available = deadline - monotonic() - SPELLING_RESERVE_SECONDS
+    if available < MIN_SPELLING_SECONDS:
+        return
+    for author in authors:
+        proposals[author] = []
+    try:
+        answer = proposer.propose(authors, timeout=min(SPELLING_CALL_TIMEOUT_SECONDS, available))
+    except Exception:
+        # A proposal is a help, never a condition: no failure of it stops the pass.
+        answer = None
+    # An answer that names none of the authors asked (empty, or every name
+    # changed) is no answer; an empty list for an author echoed is one.
+    if not isinstance(answer, Mapping) or not any(author in answer for author in authors):
+        report.author_spelling_unavailable += 1
+        return
+    for author in authors:
+        given = answer.get(author)
+        values = given if isinstance(given, list) else []
+        offered = [value for value in values if isinstance(value, str) and value.strip()][:MAX_PROPOSED_SPELLINGS]
+        accepted = accepted_spellings(offered, author)
+        proposals[author] = accepted
+        report.author_spellings_proposed += len(accepted)
+        report.author_spellings_rejected += sum(1 for value in offered if not accepted_spellings([value], author))
 
 
 def _ask_matcher(
@@ -790,9 +1041,10 @@ def _mark_attempt(record: dict[str, Any], today: date, report: CompletionReport)
 def _name_to_store(lookup: _Lookup, edition: Mapping[str, Any] | None) -> str:
     """The Cyrillic name this book teaches, or empty.
 
-    A Wikidata name is kept whenever it was learned. A LiveLib spelling is
-    kept only when the book ends ``confirmed`` with it as the author name,
-    or ``unconfirmed`` on the LiveLib result it came from.
+    A Wikidata name is kept whenever it was learned. A LiveLib or
+    model-proposed spelling is kept only when the book ends ``confirmed``
+    with it as the author name; a LiveLib one also when the book ends
+    ``unconfirmed`` on the LiveLib result it came from.
     """
     status = edition["status"] if edition is not None else None
     if status == STATUS_CONFIRMED:
@@ -888,7 +1140,10 @@ def _decide_chunk(
         1 for lookup in asked if answer is None or _candidate_id(lookup.record) not in answer
     )
     for lookup in lookups:
-        _store(lookup, _decide_book(lookup, answer, sources, today), today, report)
+        edition = _decide_book(lookup, answer, sources, today)
+        confirmed = edition is not None and edition["status"] == STATUS_CONFIRMED
+        report.found_by_proposed_spelling += int(confirmed and lookup.proposed_found)
+        _store(lookup, edition, today, report)
 
 
 def complete_russian_editions(
@@ -897,12 +1152,13 @@ def complete_russian_editions(
     fetcher: SourceFetcher | None,
     matcher: SameWorkMatcher | None,
     today: date,
+    proposer: AuthorSpellingProposer | None = None,
     budget_seconds: float = STAGE_BUDGET_SECONDS,
     max_books: int = MAX_BOOKS,
     max_livelib_searches: int = MAX_LIVELIB_SEARCHES,
     enabled_sources: Sequence[str] = SOURCES,
-    monotonic: Callable[[], float] = time.monotonic,
-    sleeper: Callable[[float], None] = time.sleep,
+    monotonic: Callable[[], float] = elapsed_time.monotonic,
+    sleeper: Callable[[float], None] = elapsed_time.sleep,
     progress: Callable[[int, int], None] | None = None,
 ) -> CompletionReport:
     """Learn Russian editions for ``records`` (already ordered) in place and report what happened.
@@ -910,6 +1166,8 @@ def complete_russian_editions(
     ``progress``, when given, is told the books tried so far and the editions
     confirmed so far after each book is looked up and after each batch is
     decided. It only observes: it changes nothing the pass does.
+    ``proposer``, when given, is asked for author spellings once per batch
+    (:func:`_propose_spellings`); without it only the sources give names.
     """
     report = CompletionReport()
     deadline = monotonic() + budget_seconds
@@ -930,6 +1188,7 @@ def complete_russian_editions(
     ceilings = {SOURCE_LIVELIB: max_livelib_searches}
     sources = _Sources(fetcher, enabled_sources, report, deadline, monotonic, sleeper, today, ceilings)
     tried = 0
+    proposals: dict[str, list[str]] = {}
 
     def tell() -> None:
         if progress is not None:
@@ -938,10 +1197,11 @@ def complete_russian_editions(
     for start in range(0, len(todo), MATCH_BATCH_SIZE):
         chunk = todo[start : start + MATCH_BATCH_SIZE]
         lookups: list[_Lookup] = []
+        _propose_spellings(proposer, chunk, proposals, deadline=deadline, monotonic=monotonic, report=report)
         try:
             for record in chunk:
                 _mark_attempt(record, today, report)
-                lookups.append(look_up(record, sources))
+                lookups.append(look_up(record, sources, proposals.get(_first_author(record), [])))
                 tried += 1
                 tell()
         except _BudgetExhausted:
@@ -958,14 +1218,18 @@ def complete_russian_editions(
 
 
 class LiveSourceFetcher:
-    """Production fetcher: one plain request per call with the honest client name.
+    """Production fetcher: one plain request per call with the honest client name, through the Web Door (#1394).
 
     The State Library goes through the existing session, token and POST of
     :func:`autoscout.russian_editions.rsl_live_search_response`; ``target``
-    is then its query. Every other source gets a GET of ``target``.
+    is then its query. Every other source gets a GET of ``target``
+    (:func:`autoscout.russian_editions.door_response`): the door keeps its
+    Host Policy entry's pause, and its wait comes out of *timeout*.
     HTTP 401, 403 and 429 are blocks; every other failure is a failure,
     including any transport error from any source (a reset, a timeout, an
-    incomplete read): it never ends the pass.
+    incomplete read), a request the door refuses and a door wait that does not
+    fit in *timeout*: it never ends the pass. A failure with nothing sent to the
+    source says so (``SourceAnswer.sent``): the pass does not count it as a request made.
     """
 
     def fetch(self, source: str, target: str, *, timeout: float) -> SourceAnswer:
@@ -975,21 +1239,29 @@ class LiveSourceFetcher:
             return SourceAnswer(OUTCOME_FAILED)
 
     def _fetch(self, source: str, target: str, *, timeout: float) -> SourceAnswer:
+        from autoscout.russian_editions import door_response
+        from autoscout.russian_editions import nothing_sent
+
         if source == SOURCE_RSL:
+            from autoscout.russian_editions import UnsentReason
             from autoscout.russian_editions import rsl_live_search_response
 
             text, reason = rsl_live_search_response({"timeout_seconds": timeout, "user_agent": CLIENT_NAME}, target)
+            if isinstance(reason, UnsentReason):
+                return SourceAnswer(OUTCOME_FAILED, sent=False)
             if reason:
                 return SourceAnswer(OUTCOME_BLOCKED if "blocked" in reason.lower() else OUTCOME_FAILED)
             return SourceAnswer(OUTCOME_ANSWERED, text)
         request = Request(target, headers={"User-Agent": CLIENT_NAME, "Accept": "text/html,application/json"})
         try:
-            with urlopen(request, timeout=timeout) as response:
+            with door_response(request, timeout) as response:
                 body = response.read(MAX_RESPONSE_BYTES)
                 charset = response.headers.get_content_charset() or "utf-8"
         except HTTPError as error:
             return SourceAnswer(OUTCOME_BLOCKED if error.code in {401, 403, 429} else OUTCOME_FAILED)
-        except (URLError, TimeoutError, OSError, ValueError):
+        except URLError as error:
+            return SourceAnswer(OUTCOME_FAILED, sent=not nothing_sent(error))
+        except (TimeoutError, OSError, ValueError):
             return SourceAnswer(OUTCOME_FAILED)
         return SourceAnswer(OUTCOME_ANSWERED, body.decode(charset, errors="replace"))
 
@@ -1053,6 +1325,60 @@ class CodexSameWorkMatcher:
             if result.status is not ModelCallStatus.ANSWERED:
                 return None
         return validate_match_response(result.payload, counts)
+
+
+class CodexAuthorSpellingProposer:
+    """Production spelling proposer (#1300): one batched model call, no web search, built as :class:`CodexSameWorkMatcher`.
+
+    The model is given the Latin author names alone: no title, description,
+    candidate id or editorial field. A timeout, a spawn failure, a non-zero
+    exit, and an unparsable or schema-invalid response each answer ``None``:
+    no exception escapes and no process output or path is stored or printed.
+    """
+
+    def __init__(
+        self,
+        timeout_seconds: float = SPELLING_CALL_TIMEOUT_SECONDS,
+        *,
+        runner: Callable[..., Any] | None = None,
+        model: str | None = None,
+        reasoning_effort: str | None = None,
+    ) -> None:
+        from autoscout.description_adjudication import _bounded_reasoning_effort
+        from autoscout.original_edition_completion import _pinned_model_and_effort
+
+        self._timeout_seconds = float(timeout_seconds)
+        self._runner = runner or _run_codex_subprocess
+        self._client = description_model_client()
+        pinned_model, pinned_effort = _pinned_model_and_effort()
+        self._model = str(pinned_model if model is None else model).strip()
+        self._reasoning_effort = _bounded_reasoning_effort(
+            pinned_effort if reasoning_effort is None else reasoning_effort
+        )
+
+    def propose(self, authors: Sequence[str], *, timeout: float) -> dict[str, list[str]] | None:
+        payload = [str(author) for author in authors]
+        with tempfile.TemporaryDirectory(prefix="autoscout-russian-spelling-") as temporary:
+            isolated = Path(temporary)
+            response_path = isolated / MATCH_RESPONSE_FILENAME
+            (isolated / SPELLING_AUTHORS_FILENAME).write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+            schema_path = isolated / MATCH_SCHEMA_FILENAME
+            schema_path.write_text(json.dumps(SPELLING_RESPONSE_SCHEMA), encoding="utf-8")
+            request = ModelRequest(
+                prompt=SPELLING_PROMPT,
+                response_path=response_path,
+                model=self._model,
+                reasoning_effort=self._reasoning_effort,
+                working_dir=isolated,
+                output_schema_path=schema_path,
+                isolated=True,
+                input_files=(SPELLING_AUTHORS_FILENAME,),
+                purpose="russian_edition_author_spelling",
+            )
+            result = self._client.run(request, timeout=min(float(timeout), self._timeout_seconds), runner=self._runner)
+            if result.status is not ModelCallStatus.ANSWERED:
+                return None
+        return validate_spelling_response(result.payload, set(payload))
 
 
 # ── State files ──────────────────────────────────────────────────────────
@@ -1149,6 +1475,7 @@ def run_russian_edition_completion(
     scope: str = SCOPE_UNDECIDED,
     fetcher: SourceFetcher | None = None,
     matcher: SameWorkMatcher | None = None,
+    proposer: AuthorSpellingProposer | None = None,
     dry_run: bool = False,
     publish_lock: Callable[[], Any] | None = None,
     weekly_run_check: Callable[[], bool] | None = None,
@@ -1156,8 +1483,8 @@ def run_russian_edition_completion(
     max_books: int = MAX_BOOKS,
     max_livelib_searches: int = MAX_LIVELIB_SEARCHES,
     enabled_sources: Sequence[str] = SOURCES,
-    monotonic: Callable[[], float] = time.monotonic,
-    sleeper: Callable[[float], None] = time.sleep,
+    monotonic: Callable[[], float] = elapsed_time.monotonic,
+    sleeper: Callable[[float], None] = elapsed_time.sleep,
     state_store: StateStore | None = None,
     progress: Callable[[int, int], None] | None = None,
 ) -> dict[str, Any]:
@@ -1172,7 +1499,7 @@ def run_russian_edition_completion(
     ``weekly_run_check`` is asked under the lock immediately before the
     first write; when it answers true nothing is written and the result is
     ``{"status": "refused", "reason": "weekly_run_in_progress"}``.
-    ``progress`` is passed to :func:`complete_russian_editions`.
+    ``proposer`` and ``progress`` are passed to :func:`complete_russian_editions`.
     """
     if scope not in {SCOPE_CURRENT, SCOPE_UNDECIDED}:
         raise ValueError(f"unknown scope: {scope}")
@@ -1195,6 +1522,7 @@ def run_russian_edition_completion(
         selected,
         fetcher=fetcher,
         matcher=matcher,
+        proposer=proposer,
         today=today,
         budget_seconds=budget_seconds,
         max_books=max_books,
@@ -1239,6 +1567,31 @@ def run_russian_edition_completion(
 # ── The weekly stage ─────────────────────────────────────────────────────
 
 
+def _kept_alive_call(
+    call: Callable[[], Any], keepalive: Callable[[], None], tick_seconds: float, thread_name_prefix: str
+) -> Any:
+    """``call()`` on a worker, waited on in slices of ``tick_seconds`` with ``keepalive`` between them.
+
+    The answer and any exception are the call's own.
+    """
+    from autoscout.bounded_workers import DaemonThreadPool
+
+    pool = DaemonThreadPool(1, thread_name_prefix=thread_name_prefix)
+    try:
+        future = pool.submit(call)
+        while not future.done():
+            try:
+                future.result(timeout=tick_seconds)
+            except TimeoutError:
+                # An expired slice, or the worker's own TimeoutError: done() tells them apart.
+                if future.done():
+                    break
+                keepalive()
+        return future.result()
+    finally:
+        pool.shutdown(wait=False)
+
+
 class _KeptAliveMatcher:
     """A matcher whose call runs on a worker while the caller keeps the progress snapshot fresh.
 
@@ -1259,27 +1612,41 @@ class _KeptAliveMatcher:
         self._tick_seconds = tick_seconds
 
     def match(self, items: Sequence[Mapping[str, Any]], *, timeout: float) -> dict[str, int | None] | None:
-        from autoscout.bounded_workers import DaemonThreadPool
+        answer: dict[str, int | None] | None = _kept_alive_call(
+            lambda: self._matcher.match(items, timeout=timeout),
+            self._keepalive,
+            self._tick_seconds,
+            "autoscout-russian-edition-match-",
+        )
+        return answer
 
-        pool = DaemonThreadPool(1, thread_name_prefix="autoscout-russian-edition-match-")
-        try:
-            future = pool.submit(self._matcher.match, items, timeout=timeout)
-            while not future.done():
-                try:
-                    future.result(timeout=self._tick_seconds)
-                except TimeoutError:
-                    # An expired slice, or the worker's own TimeoutError: done() tells them apart.
-                    if future.done():
-                        break
-                    self._keepalive()
-            answer: dict[str, int | None] | None = future.result()
-            return answer
-        finally:
-            pool.shutdown(wait=False)
+
+class _KeptAliveProposer:
+    """A spelling proposer kept alive as :class:`_KeptAliveMatcher` keeps a matcher: its call can take a minute."""
+
+    def __init__(
+        self,
+        proposer: AuthorSpellingProposer,
+        keepalive: Callable[[], None],
+        *,
+        tick_seconds: float = KEEPALIVE_TICK_SECONDS,
+    ) -> None:
+        self._proposer = proposer
+        self._keepalive = keepalive
+        self._tick_seconds = tick_seconds
+
+    def propose(self, authors: Sequence[str], *, timeout: float) -> dict[str, list[str]] | None:
+        answer: dict[str, list[str]] | None = _kept_alive_call(
+            lambda: self._proposer.propose(authors, timeout=timeout),
+            self._keepalive,
+            self._tick_seconds,
+            "autoscout-russian-edition-spelling-",
+        )
+        return answer
 
 
 class ProductionRussianEditionCompletionStage:
-    """The live weekly stage: every undecided book, the live sources, the Codex matcher, the heartbeat.
+    """The live weekly stage: every undecided book, the live sources, the Codex matcher and spelling proposer, the heartbeat.
 
     Built as :class:`autoscout.original_edition_completion.ProductionOriginalEditionCompletionStage`.
     The weekly workflow starts it only when the weekly config's switch is on
@@ -1297,12 +1664,14 @@ class ProductionRussianEditionCompletionStage:
         self,
         fetcher_factory: Callable[[], SourceFetcher | None] = LiveSourceFetcher,
         matcher_factory: Callable[[], SameWorkMatcher | None] = CodexSameWorkMatcher,
+        proposer_factory: Callable[[], AuthorSpellingProposer | None] = CodexAuthorSpellingProposer,
         *,
-        monotonic: Callable[[], float] = time.monotonic,
-        sleeper: Callable[[float], None] = time.sleep,
+        monotonic: Callable[[], float] = elapsed_time.monotonic,
+        sleeper: Callable[[float], None] = elapsed_time.sleep,
     ) -> None:
         self._fetcher_factory = fetcher_factory
         self._matcher_factory = matcher_factory
+        self._proposer_factory = proposer_factory
         self._monotonic = monotonic
         self._sleeper = sleeper
         self._config_path: Path | None = None
@@ -1394,6 +1763,7 @@ class ProductionRussianEditionCompletionStage:
 
         publish(running=True)
         matcher = self._matcher_factory()
+        proposer = self._proposer_factory()
         result = run_russian_edition_completion(
             output_dir,
             state_dir,
@@ -1401,6 +1771,7 @@ class ProductionRussianEditionCompletionStage:
             scope=SCOPE_UNDECIDED,
             fetcher=self._fetcher_factory(),
             matcher=None if matcher is None else _KeptAliveMatcher(matcher, keepalive),
+            proposer=None if proposer is None else _KeptAliveProposer(proposer, keepalive),
             publish_lock=publish_lock,
             budget_seconds=budget,
             max_books=MAX_BOOKS if settings.max_books is None else settings.max_books,

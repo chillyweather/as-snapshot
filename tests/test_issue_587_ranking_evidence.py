@@ -14,6 +14,7 @@ from autoscout.http_decoding import MAX_RESPONSE_BYTES
 from autoscout.source_probe import SourceCandidateLedgerError
 from autoscout.source_probe import read_source_candidate_ledger
 from autoscout.source_probe import run_source_candidate_probe
+from tests.door_fakes import DoorSeam
 
 SOURCE_URL = "https://example.test/aladin-ranking"
 
@@ -92,14 +93,15 @@ def _probe(
     opener: Any | None = None,
     ledger: Path | None = None,
 ) -> tuple[dict[str, Any], int]:
-    return run_source_candidate_probe(
-        [SOURCE_URL],
-        contract_families=["ranking-table"],
-        contract_metadata=[metadata or _ranking_metadata()],
-        ledger_path=ledger or tmp_path / "ledger.json",
-        feasibility_dir=tmp_path / "drafts",
-        opener=opener or FakeTransport(html),
-    )
+    with pytest.MonkeyPatch.context() as patch:
+        DoorSeam(patch).opener(opener or FakeTransport(html))
+        return run_source_candidate_probe(
+            [SOURCE_URL],
+            contract_families=["ranking-table"],
+            contract_metadata=[metadata or _ranking_metadata()],
+            ledger_path=ledger or tmp_path / "ledger.json",
+            feasibility_dir=tmp_path / "drafts",
+        )
 
 
 def test_rejected_ranking_probe_reports_independent_calendar_and_identifier_evidence(tmp_path: Path) -> None:
@@ -261,10 +263,10 @@ def test_excluded_content_cannot_supply_period_diagnostics(tmp_path: Path) -> No
 
 
 def test_probe_source_candidate_cli_emits_week_ordinal_diagnostics(
-    tmp_path: Path, monkeypatch: Any, capsys: Any
+    door_seam: DoorSeam, tmp_path: Path, monkeypatch: Any, capsys: Any
 ) -> None:
     html = "<html><body><h1>알라딘 베스트셀러 2026년 8월 3주</h1><div class='item'><span class='title'>Title</span></div></body></html>".encode()
-    monkeypatch.setattr("autoscout.source_probe.urlopen", FakeTransport(html))
+    door_seam.opener(FakeTransport(html))
 
     code = main(
         [
@@ -312,7 +314,9 @@ def test_probe_source_candidate_cli_emits_week_ordinal_diagnostics(
     }
 
 
-def test_ranking_declaration_diagnostics_round_trip_through_v3_ledger_history(tmp_path: Path) -> None:
+def test_ranking_declaration_diagnostics_round_trip_through_v3_ledger_history(
+    door_seam: DoorSeam, tmp_path: Path
+) -> None:
     ledger = tmp_path / "ledger.json"
     first_report, first_code = _probe(tmp_path, _probe_html(), ledger=ledger)
     expected = first_report["candidates"][0]["ranking_declaration_diagnostics"]
@@ -328,6 +332,7 @@ def test_ranking_declaration_diagnostics_round_trip_through_v3_ledger_history(tm
     assert second_code == 1
     assert second_report["candidates"][0]["reason_code"] == "already_evaluated"
 
+    door_seam.opener(FakeTransport(_probe_html()))
     third_report, third_code = run_source_candidate_probe(
         [SOURCE_URL],
         contract_families=["ranking-table"],
@@ -335,7 +340,6 @@ def test_ranking_declaration_diagnostics_round_trip_through_v3_ledger_history(tm
         ledger_path=ledger,
         feasibility_dir=tmp_path / "drafts",
         re_probe=True,
-        opener=FakeTransport(_probe_html()),
     )
     assert third_code == 1
     assert third_report["candidates"][0]["ranking_declaration_diagnostics"] == expected
@@ -551,7 +555,7 @@ def test_diagnostics_have_deterministic_period_identifier_and_class_bounds(tmp_p
     assert diagnostics == report["candidates"][0]["ranking_declaration_diagnostics"]
 
 
-def test_sanitizer_rejects_old_observed_width_pattern_before_network(tmp_path: Path) -> None:
+def test_sanitizer_rejects_old_observed_width_pattern_before_network(door_seam: DoorSeam, tmp_path: Path) -> None:
     ledger = tmp_path / "ledger.json"
     html = b'<html><body><span class="foo">2026.8.1~2026.8.7</span></body></html>'
     _probe(tmp_path, html, ledger=ledger)
@@ -563,7 +567,8 @@ def test_sanitizer_rejects_old_observed_width_pattern_before_network(tmp_path: P
     original = ledger.read_bytes()
 
     with pytest.raises(SourceCandidateLedgerError, match="ranking_declaration_diagnostics"):
-        run_source_candidate_probe([SOURCE_URL], ledger_path=ledger, opener=NoNetwork())
+        door_seam.opener(NoNetwork())
+        run_source_candidate_probe([SOURCE_URL], ledger_path=ledger)
     assert ledger.read_bytes() == original
 
 
@@ -575,7 +580,9 @@ def test_request_failure_without_html_has_no_diagnostics(tmp_path: Path) -> None
     assert "ranking_declaration_diagnostics" not in report["candidates"][0]
 
 
-def test_declaration_diagnostics_are_omitted_for_accept_generic_and_truncated_results(tmp_path: Path) -> None:
+def test_declaration_diagnostics_are_omitted_for_accept_generic_and_truncated_results(
+    door_seam: DoorSeam, tmp_path: Path
+) -> None:
     accepted_metadata = _ranking_metadata()
     accepted_metadata.update(
         {
@@ -596,12 +603,12 @@ def test_declaration_diagnostics_are_omitted_for_accept_generic_and_truncated_re
     assert "ranking_declaration_diagnostics" not in accepted_report["candidates"][0]
 
     generic_html = b"<html><body><h1>Current list</h1><ul><li><a href='/book'>Book</a><span>By: Author</span></li></ul></body></html>"
+    door_seam.opener(FakeTransport(generic_html))
     generic_report, generic_code = run_source_candidate_probe(
         [SOURCE_URL],
         contract_families=["generic"],
         ledger_path=tmp_path / "generic.json",
         feasibility_dir=tmp_path / "generic-drafts",
-        opener=FakeTransport(generic_html),
     )
     assert generic_code == 0
     assert "ranking_declaration_diagnostics" not in generic_report["candidates"][0]
@@ -628,7 +635,9 @@ def test_declaration_diagnostics_are_omitted_for_accept_generic_and_truncated_re
         "duplicate",
     ],
 )
-def test_malformed_v3_diagnostics_are_rejected_before_network(tmp_path: Path, mutation: str) -> None:
+def test_malformed_v3_diagnostics_are_rejected_before_network(
+    door_seam: DoorSeam, tmp_path: Path, mutation: str
+) -> None:
     ledger = tmp_path / "ledger.json"
     _probe(tmp_path, _probe_html(), ledger=ledger)
     data = json.loads(ledger.read_text(encoding="utf-8"))
@@ -655,7 +664,8 @@ def test_malformed_v3_diagnostics_are_rejected_before_network(tmp_path: Path, mu
     original = ledger.read_bytes()
 
     with pytest.raises(SourceCandidateLedgerError, match="ranking_declaration_diagnostics"):
-        run_source_candidate_probe([SOURCE_URL], ledger_path=ledger, opener=NoNetwork())
+        door_seam.opener(NoNetwork())
+        run_source_candidate_probe([SOURCE_URL], ledger_path=ledger)
     assert ledger.read_bytes() == original
 
 

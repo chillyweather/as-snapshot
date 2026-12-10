@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from functools import cache
 from pathlib import Path
 from typing import Any
 
@@ -173,16 +174,25 @@ def _observations() -> list[dict[str, Any]]:
     return rows
 
 
+@cache
+def _observations_report() -> dict[str, Any]:
+    """The benchmark of ``_observations()``, built once per process (#1341).
+
+    The tests that only read it share it; the determinism test builds its own two.
+    """
+    return benchmark.build_benchmark(_observations())
+
+
 class BenchmarkTests:
     def test_runs_are_split_at_the_fixed_date(self) -> None:
-        slices = benchmark.build_benchmark(_observations())["slices"]
+        slices = _observations_report()["slices"]
 
         assert benchmark.HELD_OUT_FROM == "2026-11-01"
         assert (slices["all"]["runs"], slices["development"]["runs"], slices["held_out"]["runs"]) == (4, 2, 2)
         assert slices["held_out"]["positives"] == 4 and slices["held_out"]["rejects"] == 12
 
     def test_the_verdict_is_judged_on_the_held_out_runs(self) -> None:
-        report = benchmark.build_benchmark(_observations())
+        report = _observations_report()
         held_out = report["slices"]["held_out"]["scorers"]
         development = report["slices"]["development"]["scorers"]
 
@@ -228,7 +238,7 @@ class BenchmarkTests:
         slices = report["slices"]
         assert [slices[name]["runs_after_activation"] for name in ("all", "development", "held_out")] == [1, 0, 1]
         assert benchmark.render_benchmark(report).count("are after activation") == 2
-        assert "after activation" not in benchmark.render_benchmark(benchmark.build_benchmark(_observations()))
+        assert "after activation" not in benchmark.render_benchmark(_observations_report())
 
     def test_no_observations_give_an_empty_report_with_no_verdict(self) -> None:
         report = benchmark.build_benchmark([])
@@ -239,7 +249,7 @@ class BenchmarkTests:
         assert "fit-v2 fit only: no_data" in benchmark.render_benchmark(report)
 
     def test_the_rendered_report_names_the_verdict_and_every_slice(self) -> None:
-        text = benchmark.render_benchmark(benchmark.build_benchmark(_observations()))
+        text = benchmark.render_benchmark(_observations_report())
 
         assert "- fit-v2 fit only: pass (paired_lower_bound_above_zero)" in text
         assert "## Held-out runs (2026-11-01 and later)" in text

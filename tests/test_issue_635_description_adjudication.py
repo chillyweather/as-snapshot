@@ -15,6 +15,7 @@ import pytest
 from state_store_support import read_state
 from state_store_support import seed_state
 from state_store_support import state_snapshot
+from virtual_pacing import fetcher_on_virtual_clock
 
 from autoscout.__main__ import main
 from autoscout.description_adjudication import ADJUDICATION_RESPONSE_SCHEMA
@@ -42,7 +43,7 @@ class _UnreachableTransport:
 
 
 def _offline_fetcher() -> BoundedHTTPFetcher:
-    return BoundedHTTPFetcher(transport=_UnreachableTransport())  # type: ignore[arg-type]
+    return fetcher_on_virtual_clock(_UnreachableTransport())
 
 
 def _record(candidate_id: str, identity_key: str, title: str) -> dict[str, Any]:

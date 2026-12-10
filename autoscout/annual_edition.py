@@ -152,6 +152,19 @@ def is_annual_source(source: Mapping[str, Any]) -> bool:
     )
 
 
+def annual_cadence_error(source: Mapping[str, Any]) -> str:
+    """Return an error when an annual source does not spell ``refresh_cadence`` exactly ``annual``, or ``""``.
+
+    ``is_annual_source`` reads the cadence case-insensitively, but the source
+    contract battery and the add-source preview (Issue #1293) both apply this
+    one exact spelling, so a source the preview accepts cannot fail the
+    confirmed run's battery on it.
+    """
+    if is_annual_source(source) and source.get("refresh_cadence") != ANNUAL_CADENCE:
+        return f"an annual source must declare refresh_cadence exactly {ANNUAL_CADENCE!r}"
+    return ""
+
+
 def _is_int(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
 

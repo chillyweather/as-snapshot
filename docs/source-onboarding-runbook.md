@@ -22,6 +22,7 @@ Governing rules that this runbook applies but does not restate in full:
 - **ADR 0012** - a recurring ranking whose page prints no date proves freshness by row movement
 - **ADR 0013** - a ranking row may declare that it legitimately carries no author
   without adding a bespoke collector.
+- **ADR 0025** - ranking rows may declare their contributor roles and title suffixes
 - `docs/operator/sources.md` - Source Proposal evaluation
   criteria and the overall weekly workflow.
 - `reqs/07-learning-loop-and-source-lifecycle.en.md` - probation lifecycle and
@@ -65,7 +66,7 @@ Every accepted candidate also gets one deterministic feasibility draft under `da
 The draft is created only for accepted candidates, never overwrites an existing draft, and contains grounded bounded metadata plus an incomplete editorial-rationale section that needs editor or agent judgment.
 A retained accepted capture includes `source_page` and `collection_mode` and can be used as a bounded replay page fixture.
 The optional `--contract-family` declaration is the feasibility and collection contract, not the External Signal family.
-Use the canonical values `ranking-table`, `bookinfo-weekly-json`, `ipc-top40-csv`, `perlentaucher-daily-digest`, `kirkus-coming-soon`, `audible-chart`, `amazon-charts`, `audiobook-ranking`, `exact-book-list`, `award-list`, and `generic`.
+Use the canonical values `ranking-table`, `bookinfo-weekly-json`, `ipc-top40-csv`, `json-book-list`, `perlentaucher-daily-digest`, `kirkus-coming-soon`, `audible-chart`, `amazon-charts`, `audiobook-ranking`, `exact-book-list`, `award-list`, and `generic`.
 An omitted declaration uses the generic evaluator exactly as before.
 The declaration is retained in the probe report, accepted capture, feasibility draft, and Source Candidate Ledger.
 A prior verdict under another explicit contract family is not reused silently, and the operator must use a new ledger path.
@@ -77,6 +78,28 @@ Without a detail route, `ranking_evidence_url: "source_page"` remains required.
 The ranking-table evaluator does not fetch detail pages during source-candidate probing.
 The ranking-table evaluator may use unlinked rows and the configured page URL as both source URL and evidence URL when no detail route is declared.
 The generic linked exact-list rule remains the default for sources without a declared ranking-table contract.
+
+`--entry-scope-selector` (config `entry_scope_selector`) names where the list's entries are: `.class-token` parts joined by `>`, at least two of them.
+The last part selects the entry containers, which must be direct children of the scope, the element the rest of the path selects; entries are read only there, so a menu, filter or footer outside the scope is never an entry.
+The path normally matches one scope.
+It may match several scopes when the element the selector's first part matches is the only such element on the page, so every scope descends from that one declared root through the declared chain, each part a direct child of the one before (Issue #1311).
+`.featured-book-review-sec > .container > .divider-bottom > .featured-review` reads the cards of every row under the one `.featured-book-review-sec`, each row in its own `.container`, as one list in document order; a row wrapped in any other element on the way is not in the chain, and its cards are not entries.
+Two elements that match the first part, or several scopes of a two-part selector (its first part is the scope itself), are refused with `entry_scope_ambiguous`.
+Every scope must be visible and outside page chrome (`entry_scope_hidden`, `entry_scope_chrome`), and the empty and no-candidate checks look at the scopes together, so one empty row beside full ones does not refuse the page.
+The probe, ranking-row grounding, exact-list grounding (live and replayed), a page run and the replay fixture read the same scopes.
+The confirmed `./scripts/add-source` writes the declared `entry_scope_selector` into the new portfolio entry of every exact book list, with or without a page run (Issue #1314).
+Each entry row is one entry for exact-list grounding: a book grounds only in its own row, so a card without an author line never borrows the previous card's author, and the replay fixture draws one row per entry (Issue #1311).
+When a row's byline carries an author marker ("by …", in a marker run or an author-marked element), every primary author of a grounded row must be named in the byline's primary part, cut where the probe cuts it: at the first `;`, dash or parenthesis, and at a "with" before a contributor's name. So in "by Rosa Montero ; translated by Lindsey Ford" only Rosa Montero grounds as an author, and in "by Kai Bird with Susan Goldmark" only Kai Bird does (Issue #1316). For grounding, the primary part also ends at a standalone "with" before a word with a capital letter, so in "by Kai Bird with Cher" Cher does not ground; the probe's own author reading is unchanged, so "By: Made With Care" still names no author there. The enclosing byline's cut is authoritative: a contributor's own link inside it, even one marked as an author link or reading "by Lindsey Ford", does not make that contributor a primary author. The card's whole byline line is cut first: its visible text in reading order, inline links included, from where the byline starts. So after the plain text "by Rosa Montero ; translated", an author-marked link of its own reading "by Lindsey Ford" falls after the cut and never grounds her as an author, however the link itself is marked. A row without a marked byline grounds its authors in the row's text as before.
+
+An exact book list that spreads over `?page=N` pages declares its page run to the probe with all four flags: `--list-page-query-param`, `--list-page-max-pages`, `--list-page-request-delay-seconds` and `--list-page-book-link-pattern`, and with `--list-page-expected-books` when the list states how many books it has (Issues #1306 and #1316; the fields are described under [an exact list over several pages](#an-exact-list-over-several-pages-1306)).
+Pass no `--contract-family`, or `--contract-family exact-book-list`; any other family, and an incomplete or out-of-bounds declaration, is refused with exit code 2 before any request, and nothing is written to the ledger.
+The probe waits the declared delay before every request after the first, including between its HEAD and its GET.
+It takes the host before its HEAD and holds it to the stop page, as a weekly page run does, and every request of the run, page 1's HEAD and GET included, follows no redirect: a redirect on page 1 rejects the candidate with `list_page_wrong_target` and its target is never requested (Issue #1316). A probe of a source without a page run is unchanged.
+After page 1 is accepted it reads page 2, 3 and so on until the stop page, and retains every page under `list_pages`, with how the run ended under `list_page_run_end`, in the kept capture.
+Every later page, the stop page included, must show the heading page 1 was accepted with (the declared `expected_page_heading`, or else the detected heading); a page that does not rejects the candidate with `list_page_identity`.
+A run that reaches its cap, a page that fails, a page that repeats out of order or a second page that does not page rejects the candidate with a `list_page_*` reason code.
+A later page the site refuses with HTTP 401, 403 or 429 adds `list_page_failure` (its page number and status) and `client_refusal` with `refused_on_first_request: false` to the JSON report; neither enters the ledger.
+A replay fixture generated from that capture keeps every page and the run's end.
 
 ### Choosing between `exact-book-list`, `ranking-table`, and `award-list` (#577)
 
@@ -121,6 +144,14 @@ The additional headings apply to the first `--url` of a probe, so probe such a p
 `--award-category-label-element strong` is for a page that labels its lists with a bold paragraph and not with a heading element, as in `<p><strong>Nominowani w 2026 roku</strong></p>` (#795).
 The category heading is then the paragraph whose whole text is that one element, and the category ends at the next such paragraph or at the next heading.
 It cannot be combined with `--award-row-selector p`.
+A page whose year is set in images, which has no category heading, and whose rows keep title and author in separate elements declares three things instead (#1279).
+`--award-year-phrase "新書大賞{year}"` is the prize's name with `{year}` in it; the year is read only from that phrase in the visible text, full-width digits included, and every occurrence must state the declared year.
+It replaces `--award-year-selector`.
+`--award-rows-container .award-area` names the one element that holds the rows and replaces `--award-category-heading`.
+`--award-row-fields '{"title": "h4", "author": "h5, .name"}'` names the element of each row that holds its title and the one that holds its author, and replaces `--award-row-format`; exactly one of each must have visible text in every row.
+Such rows are unranked.
+An article that sets each book as its own heading, `<h2><em>Title</em> by Author</h2>` with prose after it, declares `--award-rows-container` with `--award-row-selector h2` (or `h3`) and `--award-row-format "{title} by {author}"` (#1338).
+A heading is a row only as a direct child of the container, so a tagline in the article header is not one, and only the heading's own text is read; a heading row whose end tag the page omits ends at the first start tag that is not phrasing content (a heading, a paragraph, a `div`, a `search`, a custom element) or at the container's end, since a heading holds phrasing content only; a heading row without a rows container is refused.
 The decision and its limits are in [ADR 0019](adr/0019-bounded-annual-award-list.md).
 
 ### Explicit BookInfo supplier JSON contract
@@ -189,6 +220,26 @@ The bundle keeps the complete CSV body with its digest; of the publisher page it
 Replay retains the complete forty-row bundle and selects at most three representative extraction/helper entries.
 Source Proposal, feasibility, probation, full validation, offline preview and separate editor confirmation still apply.
 
+### JSON book list contract (#1337)
+
+Declare `contract_family: "json-book-list"` for a list published as static JSON files that a page renders in the browser, such as NPR Books We Love.
+The source `url` is the page a reader opens; it is never requested, and it is every book's evidence URL, because the files name no page of their own for a book.
+The declaration names, all on the host of `url`:
+- `json_book_list_index_url`, a JSON array of book records;
+- optionally `json_book_list_detail_url`, a JSON object of detail records keyed by the index field `json_book_list_join_key`, requested `json_book_list_request_delay_seconds` (1 to 60) after the index;
+- `json_book_list_fields`, the file and field of the title, the author, the tags and the ISBN-13, as `{"title": "index.title", "author": "index.author", "tags": "index.tags", "isbn13": "detail.isbn13"}`; the tags are read from the index, and a prose or media field (`text`, `reviewers`, `image`, `links`, ...) cannot be declared;
+- `json_book_list_include_tags`, every one of which a book must carry, and `json_book_list_exclude_tags`, any one of which leaves it out, each compared exactly as the file spells it;
+- `json_book_list_min_records` and `json_book_list_min_books`, the fewest records the index and the fewest books after the filter may hold;
+- optionally `json_book_list_max_response_bytes`, the bound of one response, up to 1,000,000 bytes (default 750,000).
+
+The probe flags are the same names with `--` and dashes; the tags are repeatable `--json-book-list-include-tag` and `--json-book-list-exclude-tag`, and the fields are one JSON object.
+The probe requests only the declared files.
+Code filters, joins and counts; no model chooses a book.
+A body that is not JSON, a wrong shape, a missing declared field, a detail file without the record of a book that qualifies, an invalid or repeated ISBN-13, and a short index or filtered list each fail the source by name (`json_book_list_not_json`, `json_book_list_shape`, `json_book_list_missing_field`, `json_book_list_detail_join`, `json_book_list_isbn`, `json_book_list_short`).
+The capture keeps only the declared fields of every index record and of the detail records of the qualifying books, with each file's digest and size; review prose, reviewers, images and links never reach a capture, a fixture or state.
+The weekly extraction of the capture is built by code from its validated rows, one mention per book, and no model is asked.
+The primary authors are the author field cut as a marked byline is cut (at a semicolon, dash, parenthesis or a "with" before a name), with "edited by" dropped, then split at commas, "and" and "&".
+
 ### Explicit Perlentaucher daily digest contract
 
 The editor approved this source on 12 October 2026 (#809), with the fiction split made by the extraction model.
@@ -236,9 +287,9 @@ Source Proposal, feasibility, probation, full validation, offline preview and se
 ### Explicit Kirkus coming-soon listing contract
 
 The operator approved this source on 13 October 2026 (#816), with the capitalised title Kirkus prints accepted as the source's title.
-Declare `contract_family: "kirkus-coming-soon"` only for `https://www.kirkusreviews.com/discover-books/nonfiction`, with `kirkus_max_listing_pages` (1 to 40), `kirkus_max_detail_pages` (1 to 60), `kirkus_request_delay_seconds` (20 to 120), `kirkus_max_collection_age_days` (1 to 14), `kirkus_max_review_age_days` (1 to 366), and a nonempty `kirkus_genre_labels` list.
+Declare `contract_family: "kirkus-coming-soon"` only for `https://www.kirkusreviews.com/discover-books/nonfiction`, with `kirkus_max_listing_pages` (1 to 40), `kirkus_max_detail_pages` (1 to 60), `kirkus_request_delay_seconds` (20 to 120), `kirkus_max_collection_age_days` (1 to 14), `kirkus_max_review_age_days` (1 to 366), and a nonempty `kirkus_genre_labels` list. The optional `kirkus_excluded_genre_labels` lists the labels left out by design (#1261), compared without regard to case like `kirkus_genre_labels`; a label may not be in both lists.
 
-The site's `robots.txt` asks for 20 seconds between requests, so this source is collected by its own pass and not inside the capture stage.
+The source declares 20 seconds between requests (`robots.txt`, read on 2026-12-08, asks 10, which the Kirkus Host Policy entry keeps), so this source is collected by its own pass and not inside the capture stage. Its requests go through the Web Door; one the door refuses fails the pass as `kirkus_web_door_refused` (#1389).
 `./scripts/run-weekly` starts the pass once a day, before it checks the sources; `./scripts/collect-kirkus` runs the same pass by hand.
 The capture stage and `./scripts/check-sources` read the result of the last pass and request nothing from Kirkus.
 A missing result, or one older than `kirkus_max_collection_age_days`, fails this source alone with a named reason, and the run continues.
@@ -272,6 +323,7 @@ A row is rejected and counted, never completed from elsewhere, when:
 
 A rejected review page is not opened again.
 A card whose genre label is not in `kirkus_genre_labels` is not given to the extractor; this is the rule that keeps children's, young-adult and fiction labels out.
+Such a book is counted as `undeclared_genre_label`, a shortfall the review names, unless its label is in `kirkus_excluded_genre_labels`: then it is `excluded_genre_label`, counted like `paid_review` and `self_published` and never a shortfall nor named in the caveat, and its review page is not opened (the card prints the label). The weekly portfolio excludes `GRAPHIC NOVELS & COMICS`.
 A review posted more than `kirkus_max_review_age_days` before the pass is not given to the extractor either.
 Each row is bound to the date its review was posted, which is its `source_week`.
 
@@ -298,14 +350,17 @@ per-source feasibility doc `docs/issue-<N>-<market>-source-feasibility.md`
 (pattern: `docs/issue-299-uk-source-feasibility.md`):
 
 - [ ] **HTTP status**: 200 without an unrelated redirect. Prefer HEAD for
-      feasibility only. A HEAD response of **405 or 501** may fall back to one
-      plain GET. An explicitly declared ranking-table GET source may also opt
+      feasibility only. The HEAD follows no redirect: a 3xx rejects as
+      `head_redirect`, naming its target by scheme, host and path only, with no GET sent, so probe that
+      target instead (#1338). A HEAD response of **403, 405 or 501** may fall back to
+      one plain GET: an edge that refuses HEAD says nothing about GET (#1338,
+      Smithsonian's Cloudflare refuses HEAD for every client). An explicitly declared ranking-table GET source may also opt
       into HEAD 404 with `ranking_head_404_get_fallback: true` (#776, editor
-      authorized); the default still refuses HEAD 404. That GET must be 200
-      without an unrelated redirect and its raw
+      authorized); the default still refuses HEAD 404. No probe GET follows a
+      redirect: a 3xx is its own answer and rejects as `get_redirect` (#1338); it must be 200 and its raw
       bounded response must contain the expected heading, exact bounded ranks,
       visible titles/authors, and direct book links. There is no fallback for
-      403, 429, CAPTCHA/bot walls, or any other 5xx. This feasibility probe does
+      429, CAPTCHA/bot walls, or any other 5xx, and a GET refused in turn rejects. This feasibility probe does
       not require the ordinary weekly collector to issue a speculative HEAD.
       `autoscout/source_feasibility.py` provides the pure, tested policy seam;
       it evaluates captured evidence without adding network calls to collection.
@@ -399,6 +454,10 @@ via `weekly_portfolio` and add only per-mode overlay fields, merged by
       `lifecycle_status: "probation"`, `lifecycle_note`, `notes`.
 When an exact-book-list page shows more than one list, for example an award page that keeps the rest of the longlist below the shortlist, declare `entry_section_heading` with the exact heading of the list to collect.
 The page must then carry exactly one `<section>` with that heading, and a book linked anywhere else on the page is refused as an entry of this source.
+When an agent-extracted page without a contract family lists several categories side by side, declare `page_category_allowlist` with the exact headings whose books the source collects (#1205).
+Code then checks every extracted book against the captured page; see [page categories](operator/page-categories.md).
+The scaffold writes only exact lists and contract families, so the field is added to the portfolio entry by hand.
+`hidden_card_categories` and `hidden_card_exceptions` hide the cards stored before such a declaration; the same file describes them.
 An annual source (`check_frequency: "annual"`) also declares `annual_edition`, which the annual source audit judges (#680):
 `edition_year` (the edition configured now; equal to `award_year` when both are set), `landing_url` (the official https page where a new edition is announced; the configured `url` for a stable landing page), `release_window` (`opens` and `closes` as `MM-DD`, when the edition labelled Y first publishes its first stage, with `calendar_year_offset` of -1, 0 or 1 when that happens in Y-1 or Y+1), `stages` (in order, from `longlist`, `semifinalists`, `shortlist`, `finalists`, `nominees`, `winner`, `list`) and `tracked_stage` (the stage the source is configured to show).
 Optionally add `edition_marker` and `next_edition_url` (each containing `{year}`) and `stage_markers` (stage to visible text), only when the page or a past edition establishes them.
@@ -406,6 +465,20 @@ The audit looks for `edition_marker` anywhere in the page's visible text, the ti
 A `stage_markers` entry must equal one visible heading of the page.
 `url_stability` must begin with `stable` (the configured URL carries each new edition) or `year-specific` (the next edition has another URL); config load refuses anything else on a source that declares `annual_edition`.
 Widen a window that rests on a single past announcement rather than guess a narrow one.
+`./scripts/add-source` takes the object as one JSON value, `--annual-edition '{"edition_year": 2026, "landing_url": "https://example.test/award/", "release_window": {"opens": "02-01", "closes": "03-31"}, "stages": ["list"], "tracked_stage": "list"}'`, and writes it verbatim into the new portfolio entry (#1293).
+The object is part of the previewed payload, so changing it changes the confirmation token.
+It belongs to the portfolio entry alone: the replay fixtures add-source generates do not carry it.
+The preview refuses, before confirmation:
+- an award list that is not annual (`award_list_not_annual`);
+- an annual cadence spelled other than exactly `annual`, or a `check_frequency` and `refresh_cadence` that disagree (`annual_cadence_invalid`);
+- an annual cadence without the flag (`annual_edition_required`);
+- the flag on a source that is not annual (`annual_edition_not_annual`);
+- a `url_stability` on an annual source that starts with neither `stable` nor `year-specific` (`annual_url_stability_invalid`);
+- a malformed object or an `edition_year` that disagrees with `award_year` (`annual_edition_invalid`).
+An annual list of the year's best books, or of the next year's most anticipated books, also declares `list_kind`: `best-of` or `anticipated` (#1304).
+The list year is `annual_edition.edition_year`, so the key is allowed only beside an `annual_edition`, and the configuration loader refuses any other value.
+The review resolves it by source name, so a retired edition keeps its `list_kind` and the books it reported stay marked.
+`./scripts/add-source` does not take the key; add it to the portfolio entry by hand.
 A newly onboarded annual or monthly source is first collected on the next Sunday run (#1057).
 When a stable page shows no list between two editions, for example an award homepage that moves on to the next call for entries, declare `between_editions_page_heading` and `between_editions_reason` beside `expected_page_heading`.
 A run that finds that heading and not the expected one records the source as skipped with the reason `between editions: …` and requests no extraction.
@@ -415,10 +488,12 @@ For a ranking-table source, set `contract_family: "ranking-table"`, `metadata_ra
 For an award-list source, set `contract_family: "award-list"`, `award_year`, `award_category_heading`, `award_row_selector`, `award_row_format`, `award_expected_row_count`, an annual `check_frequency`, and `award_author_conjunction` when rows join coauthors with a word.
 Add `award_additional_category_headings` when the page lists more than one qualifying category, and `award_row_title_element` when rows set the title in emphasis markup.
 Add `award_category_label_element` when the page labels a category with a bold paragraph and not with a heading element.
+A page that states its year only inside the prize's name, has no category heading, or keeps title and author in separate elements declares `award_year_phrase`, `award_rows_container` and `award_row_fields` instead of `award_year_selector`, `award_category_heading` and `award_row_format` (#1279).
 Set neither `metadata_exact_book_list` nor `metadata_ranking_table`, and declare no `ranking_*` field, no `adult_nonfiction_exclusions`, and no `expected_sort_label`: the configuration loader refuses them.
 When the next edition is published, change `award_year`, the row count, and the URL or heading together; until then a page that states a newer year is refused rather than collected under the old one.
 An older ranking table that is read without row selectors and prints its week in a source note, such as `Source: Circana BookScan, for the week ended Sep. 19, 2026`, declares `source_week_max_age_days`.
 The week is then read from the note by code and aged against the run date, and a week older than the limit fails page-shape validation with both dates in the reason.
+Grounding compares a mention's `source_week` with the note as text, so a week the extractor gives as the ISO date of the note's own week, such as `2026-09-19`, is first replaced with the note's printed text, such as `Sep. 19, 2026`; any other value, and any value on a note that prints an ISO date itself, is grounded as given (Issue #1065).
 Set the limit to the publication lag plus one cadence; for a weekly chart posted about a week after its week ends, that is 14.
 The replay page fixture must carry a `reference_date`.
 When a bounded row legitimately carries no author, for example an anonymous, collective, or institutional title, declare `ranking_author_optional: true`.
@@ -426,6 +501,15 @@ That declaration still requires `ranking_author_selector`, so an absent author m
 A row that does carry author text is grounded exactly as before, and a missing title, identifier, or detail link still rejects the page.
 An author-less mention from a non-English source omits `author_transliteration_note`, because there is no author to transliterate.
 Prefer an exact `ranking_expected_raw_row_count` with this declaration, so a selector that silently stops matching cannot pass as a page of author-less rows.
+When the author field prints contributor roles, declare `ranking_author_role_format` and the whole role words in `ranking_author_roles`, `ranking_author_ignored_roles`, and `ranking_author_excluded_roles` (Issue #1277, ADR 0025).
+Use `trailing-word` for `황현필 저/ 김명주 역` and `lenticular-bracket` for `林 真理子【著】`.
+Names with an author role become the author value, names with an ignored role are left out, and a row with an excluded role, such as a translator's, is dropped before its detail page is fetched while it still counts as a raw row and must still state its rank, title, and identifier or detail link.
+A list whose every row is excluded is reported by a weekly run as a failed empty extraction, whether by role or by title.
+The lists must be disjoint and cover every role the page prints: the probe rejects a row with a role in no list and names its rank and role, and a weekly run leaves such a row out and names it by title as incomplete coverage.
+When titles end with a series name, declare it in `ranking_title_suffixes`; a suffix is removed only at the end of a title, after whitespace, and the title exclusions still match the title as printed.
+The probe flags are `--ranking-author-role-format`, `--ranking-author-role`, `--ranking-author-ignored-role`, `--ranking-author-excluded-role`, and `--ranking-title-suffix`; all but the format are repeatable and apply to the first URL of the call, as `--ranking-exclusion-term` does.
+These declarations cannot be combined with a `POST` request, `ranking_response_html_field`, `ranking_identity_url_template`, `entry_scope_selector`, or a `ranking_reporting_date_selector` that uses a class name of the clean rows (ADR 0025); the configuration, scaffold, and probe checks refuse the combination and name the field.
+Offline `add-source` copies the declarations from the retained probe evidence.
 A source may additionally declare `ranking_accept_incomplete: true` only with an exact bound alone and only when the editor has authorized partial coverage (Issue #668): a short but non-empty capture is then collected with a visible incomplete-ranking warning carrying the observed and expected row counts plus missing/duplicate-rank diagnostics, instead of rejecting the valid rows. Over-count and empty captures still fail, and wrong-page, identity, evidence, detail-route, and all other gates are unchanged.
 When the ranking page prints no date at all, declare `ranking_reporting_period_undated: true` instead of the reporting-period pattern, the date format, and the maximum age, and declare none of those three.
 An undated recurring ranking proves currency by row movement: the bounded rows are fingerprinted each run, an unchanged fingerprint is reported as a frozen list, and the source publishes no mentions for that run.
@@ -438,6 +522,9 @@ A detail route with `category` never filters by title terms.
 When ISBN or category is on each linked product page, declare `ranking_detail_link_selector`, `ranking_detail_url_pattern`, `ranking_detail_scope_selector`, `ranking_detail_fields`, the matching identifier or category declarations, and positive `ranking_detail_max_pages`.
 The `ranking_detail_max_pages` declaration must not exceed the hard ceiling of 200 pages.
 A route may declare `ranking_detail_max_failed_pages`, a count below `ranking_detail_max_pages`, for how many rows may lose their detail page without failing the source; the skipped rows are named as incomplete coverage, and without the declaration every detail page must be read (Issue #1163).
+A route whose pages take longer than 3 seconds each may declare `ranking_detail_page_allowance_seconds`, an integer from 4 to 15, which replaces the 3 seconds of capture time each declared page earns (Issue #1281, `docs/weekly-runtime-budget.md`).
+`ranking_detail_max_pages` times the allowance must not exceed 600 seconds, and a declaration the confirmed run would refuse stops the preview.
+Measure it on the run server, and pass it to add-source with the other metadata, because the probe fetches no detail page and has no option for it.
 A detail route that supplies ISBN makes the list-page identifier declarations optional, but every ranking mention still requires a nonblank ISBN.
 A detail route that supplies category requires a nonblank `eligible_candidate_category`, `ranking_detail_category_selector`, `ranking_detail_category_pattern`, and a non-empty exact `ranking_detail_category_allowlist`.
 The raw category from the detail page is checked only against `ranking_detail_category_allowlist`.
@@ -453,6 +540,67 @@ When a page prints one list date outside its category heading, declare `ranking_
 It must resolve to exactly one visible element outside site chrome containing exactly one date; the reporting-period pattern reads that element, and the date-format and maximum-age checks apply to that date.
 Missing, hidden, duplicated, malformed, future, or stale date evidence fails closed, with no heading fallback.
 Without this declaration, the existing two-date reporting-period-in-heading contract applies unchanged.
+
+### An exact list over several pages (#1306)
+
+An exact book list whose books are spread over numbered pages, such as an annual best-of list read with `?page=2`, `?page=3` and so on, declares its page run with four fields, and may declare a fifth, the number of books the list publishes.
+This is an operator declaration on the default collector: AutoScout never follows a "next" link.
+
+- `list_page_query_param`: the query parameter that numbers the pages, for example `page`. Page 1 is the configured `url` unchanged; page n is the `url` with the parameter set to n. A configured `url` that already carries the parameter is refused.
+- `list_page_max_pages`: the cap on pages read, the stop page included, an integer from 3 to 20.
+- `list_page_request_delay_seconds`: the wait before every request after the first, an integer from 1 to 60.
+- `list_page_book_link_pattern`: a regular expression matched against the path of a same-host link that names a book, for example `^/book-reviews/`. It decides when the run ends; it does not filter what the model extracts. When the source declares `entry_section_heading`, only the links inside that section count, the same section grounding reads, so a sidebar beside the list never ends the run.
+  It also decides which links of an entry are book-level for the probe, its samples and the replay fixture: only same-host links whose path matches it, so a genre link beside the title no longer leaves an entry with two book links (`entry_shape`, Issue #1311). A source without the declaration keeps the probe's own link classification.
+  A run whose source declares `entry_scope_selector` counts the book links of the declared entry rows by the probe's own rule as well, so a "Read more" link under the book path is never a new book. A run declares `entry_section_heading` or `entry_scope_selector`, not both.
+  Only visible links count, by the rules exact-list grounding applies: a link inside an element marked `hidden`, `aria-hidden="true"` or styled `display:none` or `visibility:hidden` is never a book of the list.
+  A link is one book however its path ends: `/book/` and `/book` are the same link for the stop rule, the new links of every page, the count of listed books and coverage.
+  It also decides what exact-list grounding accepts as a book, live and in replay: a row whose evidence URL is not a book-level link by the pattern, such as a genre link titled `NONFICTION`, is not grounded (Issue #1316).
+- `list_page_expected_books` (optional): the number of books the list publishes, a positive integer. A run, live or replayed, that links fewer distinct books than this fails the source by name with `list_page_run_short`, so a numbered page that answers with the heading but no cards cannot end a 100-book list at 18 (Issue #1316). Declare it for every list that states its size; a list that legitimately grows or shrinks during its season leaves it out.
+
+A run also needs a nonblank `expected_page_heading`, whichever way the exact-book-list family is selected: every page is judged by it.
+
+Every page, the stop page included, must pass the source's page-shape check (`expected_page_heading` and any other declared markers) before its links are read, so a page that answers 200 with an error page fails the source instead of ending the list.
+Every page, page 1 included, must answer on its own URL: a configured `url` that resolves to a numbered page or another query fails the source with `list_page_wrong_target`.
+Each page is one request that follows no redirect: a page that answers with a redirect fails the source with `list_page_wrong_target` too, and the redirect's target is never requested, so no unpaced second request reaches the host (Issue #1316).
+When page 1 shows the declared `between_editions_page_heading`, the source is skipped with its between-editions reason and no further page is requested.
+The run ends at the first page that adds no new book link: a page with no book link, or a page that wraps around to page 1's books. That page is not kept.
+A second page that adds nothing, a later page that repeats another page, any page that fails, is refused, times out or lacks the configured heading, a run that reaches its cap without the stop page, and a run that links fewer books than its declared `list_page_expected_books` each fail the whole source by name. A partial run is never kept.
+The run holds its host for all its pages (Issue #1316). It starts once another collector's request to the host, such as one of the Kirkus Coming Soon pass the weekly run starts beside capture, has finished and the larger of the two declared delays has passed since. While it runs, its own pages keep only its own delay, so it fits its capture allowance as it does alone, and every other collector's request to the host waits until the run has ended or failed, then the larger delay from the run's last request. Interleaved with the pass, every page would also wait the pass's request and delay, and a 13-request run would outgrow its 270-second allowance. The handoff, the wait for the pass's request in flight and the larger delay after it, is bounded: at most one request allowance (10 seconds) plus the larger declared delay, 30 seconds beside the Kirkus pass, and never past capture's own deadline. The source's allowance starts once the run holds the host, so the handoff is not taken out of the time its pages and delays were given; capture's deadline stays the hard limit. A run that cannot have its host within that bound, or before capture's deadline, sends no request and fails the source by name with `list_page_host_busy`. A collector waiting for the host keeps its own time budget and stop signal: the Kirkus pass waits at most as long as one attempt of the run is allowed (270 seconds, 550 for a retry, never more than capture has left) plus its own 20-second delay, and a pass whose budget runs out while it waits ends with `kirkus_time_budget`, keeping what it read for the next pass. Outside a page run, requests to one host from different collectors are sent one at a time, each the larger delay after the other's. The run, its pages and the Kirkus pass keep all this through the Web Door (`web_door.lease` and `web_door.admit`, #1389), which also keeps the host's Host Policy minimum; a request of the run the door refuses fails the source by name with `list_page_web_door_refused`. A file request outside a page run that the door refuses, such as a JSON book list's, fails the source with `web_door_refused`. Two separate processes, such as a weekly run and a hand-started `./scripts/collect-kirkus`, are not paced against each other.
+Set the cap at least one above the number of pages the list has, so the stop page fits.
+
+The capture keeps page 1 where a single-page capture keeps it, pages 2 onwards under `list_pages`, each with its `page_number`, `source_page` and `html`, and `list_page_run_end`: the `stop_page` that ended the run and its `stop_kind`, `empty` or `wrap`.
+The Codex capture and the live agent-extraction capture (`capture_live_response_file`) keep the run the same way.
+A capture of a declared run is read only when its pages run from page 1 up to the page before `stop_page` with none missing; a capture that lost its last pages, or does not record how the run ended, is refused.
+A replayed capture or fixture is checked page by page as the live run checks it: page 1 must be the configured `url`, every page must have stayed on its own URL, every page must pass the page-shape check, and every page must list a book link no earlier page listed, so another list's page filed under a page URL, or an earlier page copied under a later page's URL, is refused.
+A capture or fixture without `list_pages` is read as before, and a source that declares a run refuses one.
+Each page is extracted on its own, so no page is cut by the model's input or output limit; a page the model answers with no mention fails the extraction. The mentions are merged in page order, keeping the first mention of each evidence URL, and each row keeps the number of the page it was read from.
+Every mention carries the configured `url` as its `source_url`, whatever page it came from: a row that names one of the run's numbered page URLs is given the configured `url`, and a row naming any other URL, a different query included, is dropped. Each row is grounded against the page it was read from first, then against any other page that links its evidence URL; a row that names no page (an older merged artifact) tries each page that links its evidence URL.
+
+After the merge, the grounded mentions are compared with the book links of each page (the links no earlier page listed).
+A fresh extraction that leaves a page with no grounded book, for example a page whose only answer repeats a book of an earlier page, fails with `list_page_without_grounded_book`: the Codex extraction retries it, and the live model backend fails the source.
+A page answer that stores copied text (a forbidden field such as `article_body`) is an invalid, retryable Codex output with `forbidden_copied_text`, as the artifact gate classes it.
+The check reads the merged rows the artifact gate reads (`entries` before `mentions`), and the merged artifact keeps only that key.
+Fewer grounded books than the pages link is reported as incomplete coverage: the source run reads `incomplete collection: N of the M books the list pages link yielded no grounded mention`, and the weekly completion and the review name the source with the shortfall. A list that legitimately leaves books out, such as children's books on a mixed list, is reported the same way and is not failed.
+
+The run is paid for in the capture budget: each page after the first costs one request allowance (10 seconds) plus the declared delay. `(list_page_max_pages - 1) × (10 + delay)` must not exceed 600 seconds; config load and the add-source preview refuse a declaration over it.
+The declaration applies only to an exact book list (`metadata_exact_book_list: true`, no other `contract_family`), and cannot be combined with `page_category_allowlist`. Config load refuses an incomplete declaration, a cap or delay out of bounds, and any other family.
+Pass the four fields, and `list_page_expected_books` when the list states its size, to `./scripts/add-source` with the same `--list-page-*` flags the probe takes (`--list-page-expected-books` for the count); the probe refuses a run short of the declared count with `list_page_run_short`.
+The add-source preview checks that the retained probe evidence holds the whole declared run before it issues a confirmation token; evidence probed without the flags, or holding a cut run, fails the preview with `list_page_run_evidence_incomplete`, the next action `reprobe_list_page_run`, and `reprobe_arguments`: the `./scripts/add-source probe` command with `--re-probe`, `--keep-captures <capture-directory>` and the same `--list-page-*` flags and values.
+When the probe identified the list by `--visible-title-selector` instead of an h1–h6 heading, the confirmed run writes that `visible_title_selector` into the source beside the four fields, so every live page is judged by the same element.
+The replay fixture keeps every page of the run, each minimised as page 1 is: drawn again from its qualifying entries (title, primary author and book link) under the accepted heading, with no review prose, description or page chrome. The minimised run must still read as the declared run (page identity, run end, a new book link on every page), or the fixture is refused.
+Page 1 keeps only its few samples, so the fixture of a run that declares `list_page_expected_books` records under `list_page_run_end` the distinct book links page 1 listed before it was minimised (`minimised_first_page_book_links`): URLs only, each as page 1 linked it, resolved and without its fragment, never a title or other text. The declared `list_page_book_link_pattern` judges each recorded link's own path, so a pattern that asks for the trailing slash the site links with, such as `^/book-reviews/[^/]+/[^/]+/$`, accepts it; links are compared with each other by `link_key` only, so `/book/` and `/book` are one book (Issue #1316). Replay counts the distinct books across page 1's recorded links and the later pages as the fixture holds them, so a book of page 1 that a later page lists again is counted once, as the full capture counts it, and a later page that lists only page 1's books is refused as it would have been. The evidence the fixture is built from is checked against the count with its own page 1 first. A capture whose recorded links are not page 1's distinct book links, or miss one its page 1 still links, is refused.
+
+For example, a list of 13 pages read 10 seconds apart:
+
+```json
+"metadata_exact_book_list": true,
+"expected_page_heading": "Best Nonfiction Books of the Year",
+"list_page_query_param": "page",
+"list_page_max_pages": 14,
+"list_page_request_delay_seconds": 10,
+"list_page_book_link_pattern": "^/book-reviews/",
+"list_page_expected_books": 100
+```
 
 ### Missing author verification by ISBN
 
@@ -513,6 +661,7 @@ A single-page ranking also contains its identifier in the row.
 A detail-route ranking contains exactly one declared same-domain detail link in each row and stores the matching detail captures in a deterministic `detail_pages` list.
 The top-level capture `source_page` is the configured ranking-list URL.
 An award-list page capture contains the page heading, the text stating the award year, each declared category heading with its row lines, and a `reference_date`.
+A live run reduces the page to this before it writes any capture or builds the model input (#1338); a declared visible marker the page shows outside the rows stays as its own text only, declared table headers outside them as one header row of those headers alone, and a reduced page that fails the page validation is refused by name before anything is written.
 A declared title element stays in each row line.
 A declared category label stays a bold paragraph.
 Every award-list mention uses the configured page as both `source_url` and `evidence_url`, and carries no `source_week`.
@@ -820,6 +969,7 @@ Apply one proposal at a time, only after the operator confirms it:
 
 1. **Feasibility.** For a new URL, probe it with the command in the proposal's first `proposal.validation` line and keep the evidence (section 1). A URL "to be located from the landing page" is found by hand on that page first.
 2. **Record handling.** `rename-in-place` edits the existing record. `retire-old-and-add-new` keeps the old record retired (`source-lifecycle retire`, with a reason naming the issue) and adds a new one, because a frozen model-qualification benchmark case names the old source and stays valid only while that source is configured. `update-in-place` keeps the name. Removing the benchmark case instead, as #762 and #826 did, lowers the benchmark floor and is a separate operator decision.
+   A source that declares `list_kind` is proposed as `retire-old-and-add-new` too: the review resolves a Year-End List by source name, so the previous edition stays as a retired record with its own `annual_edition` and `list_kind`, and the books it reported keep their Year-End List (#1304).
 3. **Replay fixtures first.** Refresh every fixture file the proposal lists for the overlays, then the helper-metadata sidecar and its sha256 (section 4).
 4. **Source contract.** Update every page-shape field and the `annual_edition` block the proposal lists, the three overlays, and the display label in `autoscout/html_review.py`; rerun the audit with `--source "<new name>"` against the kept evidence.
 5. **Full suite.** `./scripts/check` (section 5), including any test the proposal names as spelling out the old source.

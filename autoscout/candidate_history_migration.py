@@ -14,6 +14,7 @@ from collections import Counter
 from pathlib import Path
 from typing import Any
 
+from autoscout.book_numbers import number_books
 from autoscout.candidate_identity import candidate_id_for
 from autoscout.candidate_identity import effective_candidate_id
 from autoscout.candidate_identity import record_durable_id_merge
@@ -21,12 +22,16 @@ from autoscout.candidate_identity import seed_alias_table_from_migration
 from autoscout.candidate_identity import stored_candidate_id_for_alias
 from autoscout.candidate_identity import validate_alias_table
 from autoscout.editor_decisions import DECISION_LOG_FIELD
+from autoscout.editor_decisions import RETURN_DATE_FIELD
+from autoscout.editor_decisions import WATCH_STATUS
 from autoscout.editor_decisions import merge_decision_logs
+from autoscout.editor_decisions import record_return_date
 from autoscout.identity import AUTHOR_LIST_SEPARATOR
 from autoscout.identity import _match_shared_author_pair
 from autoscout.identity import normalize_author_display
 from autoscout.identity import normalized_contributor_set
 from autoscout.identity import normalized_identity_key
+from autoscout.identity import normalized_title
 from autoscout.identity import pick_canonical_mention
 from autoscout.pipeline import _explicit_coauthor_bridge_mention
 from autoscout.state_store import Collection
@@ -109,16 +114,30 @@ def _editor_note_value(value: Any) -> str:
     return note if note.strip() else ""
 
 
+def _editor_decision(record: dict[str, Any]) -> dict[str, str]:
+    """The decision one record shows; the return date of a maybe_watch decision only when it has one (#1203)."""
+    decision = {"status": _text(record.get("editor_status")), "note": _editor_note_value(record.get("editor_note"))}
+    return_date = record_return_date(record)
+    if return_date is not None:
+        decision["return_date"] = return_date
+    return decision
+
+
 def _editor_metadata(records: list[dict[str, Any]]) -> tuple[list[str], list[str], list[dict[str, str]]]:
     statuses = [_text(record.get("editor_status")) for record in records if _text(record.get("editor_status"))]
     notes = [_editor_note_value(record.get("editor_note")) for record in records]
     notes = [note for note in notes if note]
     decisions = [
-        {"status": _text(record.get("editor_status")), "note": _editor_note_value(record.get("editor_note"))}
+        _editor_decision(record)
         for record in records
         if _text(record.get("editor_status")) or _editor_note_value(record.get("editor_note"))
     ]
     return list(dict.fromkeys(statuses)), list(dict.fromkeys(notes)), decisions
+
+
+def _return_dates(records: list[dict[str, Any]]) -> list[str]:
+    """The distinct return dates the records show, in input order; an undated record adds none."""
+    return list(dict.fromkeys(date for date in map(record_return_date, records) if date is not None))
 
 
 def _editor_conflicts(records: list[dict[str, Any]]) -> list[str]:
@@ -127,6 +146,10 @@ def _editor_conflicts(records: list[dict[str, Any]]) -> list[str]:
     conflicts: list[str] = []
     if len(statuses) > 1:
         conflicts.append("multiple_editor_statuses")
+    # Two different return dates are two decisions about when to look again
+    # (#1203); a dated and an undated record are not, as with a note and none.
+    if len(_return_dates(records)) > 1:
+        conflicts.append("multiple_return_dates")
     # A note without a status cannot be safely associated with an editor decision
     # after records merge, so it remains a hard apply conflict.
     if any(
@@ -154,7 +177,11 @@ def _expected_member_binding(value: Any) -> dict[str, Any]:
         raise ValueError("durable merge approval members need primary author lists")
     if not isinstance(status, str) or not isinstance(note, str):
         raise ValueError("durable merge approval members need editor status and note strings")
-    return {
+    # An approval written before #1203 has no return date; it binds an undated record.
+    return_date = value.get(RETURN_DATE_FIELD, "")
+    if not isinstance(return_date, str):
+        raise ValueError("durable merge approval members need a return date string")
+    binding = {
         "candidate_id": candidate_id.strip(),
         "identity_key": identity_key,
         "title": title,
@@ -162,6 +189,9 @@ def _expected_member_binding(value: Any) -> dict[str, Any]:
         "editor_status": _text(status),
         "editor_note": _editor_note_value(note),
     }
+    if _text(return_date):
+        binding[RETURN_DATE_FIELD] = _text(return_date)
+    return binding
 
 
 def _live_member_binding(record: dict[str, Any]) -> dict[str, Any] | None:
@@ -180,7 +210,7 @@ def _live_member_binding(record: dict[str, Any]) -> dict[str, Any] | None:
         return None
     if not isinstance(note, str) and note is not None:
         return None
-    return {
+    binding = {
         "candidate_id": candidate_id,
         "identity_key": identity_key,
         "title": title,
@@ -188,6 +218,10 @@ def _live_member_binding(record: dict[str, Any]) -> dict[str, Any] | None:
         "editor_status": _text(status),
         "editor_note": _editor_note_value(note if isinstance(note, str) else ""),
     }
+    return_date = record_return_date(record)
+    if return_date is not None:
+        binding[RETURN_DATE_FIELD] = return_date
+    return binding
 
 
 def validate_durable_merge_approval(value: Any) -> dict[str, Any]:
@@ -397,6 +431,7 @@ def build_durable_id_merge_plan(
         base["reason"] = "approved IDs are absent from current history"
         base["editor_decisions"] = []
         base["editor_status_conflicts"] = []
+        base["editor_return_date_conflicts"] = []
         base["unsafe_editor_metadata"] = ["stale_approval"]
         base["guard"] = {"passed": False, "normalized_title": "", "shared_authors": []}
         return base
@@ -409,6 +444,7 @@ def build_durable_id_merge_plan(
         base["editor_decisions"] = s_decisions
         base["preserved_editor_notes"] = list(s_notes)
         base["editor_status_conflicts"] = []
+        base["editor_return_date_conflicts"] = []
         base["unsafe_editor_metadata"] = []
         base["guard"] = {"passed": False, "normalized_title": "", "shared_authors": []}
         if (
@@ -431,6 +467,8 @@ def build_durable_id_merge_plan(
     base["preserved_editor_notes"] = list(_notes)
     conflicts = _editor_conflicts(members)
     base["editor_status_conflicts"] = [status for status in _statuses if len(_statuses) > 1]
+    return_dates = _return_dates(members)
+    base["editor_return_date_conflicts"] = return_dates if len(return_dates) > 1 else []
     base["unsafe_editor_metadata"] = list(conflicts)
     if not guard["passed"]:
         base["status"] = "invalid"
@@ -550,10 +588,21 @@ def _union_groups(records: list[dict[str, Any]], rekeyable_indices: list[int]) -
         if left_root != right_root:
             parent[right_root] = left_root
 
-    for position, left in enumerate(rekeyable_indices):
-        for right in rekeyable_indices[position + 1 :]:
-            if _match_shared_author_pair(_raw_mention(records[left]), _raw_mention(records[right])):
-                union(left, right)
+    # A pair matches only with the same nonblank normalized work title, so
+    # only records filed under one title are compared; comparing every pair
+    # was quadratic in the history (#1341). The groups are the connected
+    # components, whatever the order of the unions.
+    mentions = {index: _raw_mention(records[index]) for index in rekeyable_indices}
+    by_title: dict[str, list[int]] = {}
+    for index in rekeyable_indices:
+        title = normalized_title(mentions[index])
+        if title:
+            by_title.setdefault(title, []).append(index)
+    for same_title in by_title.values():
+        for position, left in enumerate(same_title):
+            for right in same_title[position + 1 :]:
+                if _match_shared_author_pair(mentions[left], mentions[right]):
+                    union(left, right)
 
     groups: dict[int, list[int]] = {}
     for index in rekeyable_indices:
@@ -577,6 +626,7 @@ def _merge_group(records: list[dict[str, Any]], indices: list[int]) -> tuple[dic
             "last_seen_date",
             "editor_status",
             "editor_note",
+            RETURN_DATE_FIELD,
             DECISION_LOG_FIELD,
         }:
             continue
@@ -647,6 +697,7 @@ def _merge_group(records: list[dict[str, Any]], indices: list[int]) -> tuple[dic
     projected["primary_authors"] = union_authors
     projected["identity_key"] = recomputed_key
     statuses, notes, decisions = _editor_metadata(members)
+    return_dates = _return_dates(members)
     if len(members) == 1:
         # Issue #661 P2: unrelated singletons keep their stored editor fields
         # verbatim, including empty strings versus missing keys. Only a real
@@ -661,6 +712,12 @@ def _merge_group(records: list[dict[str, Any]], indices: list[int]) -> tuple[dic
             projected["editor_note"] = "\n\n".join(notes)
         else:
             projected.pop("editor_note", None)
+        # The return date follows the surviving decision like its note (#1203):
+        # it is kept only beside maybe_watch, and two different dates block apply.
+        if return_dates and projected.get("editor_status") == WATCH_STATUS:
+            projected[RETURN_DATE_FIELD] = return_dates[0]
+        else:
+            projected.pop(RETURN_DATE_FIELD, None)
 
     conflict_codes = _editor_conflicts(members)
     detail_members = []
@@ -676,6 +733,7 @@ def _merge_group(records: list[dict[str, Any]], indices: list[int]) -> tuple[dic
                 "raw_authors": copy.deepcopy(record.get("primary_authors", [])),
                 "editor_status": _text(record.get("editor_status")),
                 "editor_note": _editor_note_value(record.get("editor_note")),
+                "editor_return_date": record_return_date(record) or "",
                 "first_seen_date": record.get("first_seen_date", ""),
                 "last_seen_date": record.get("last_seen_date", ""),
                 "independent_signal_count": int(record.get("independent_signal_count", 0) or 0),
@@ -701,6 +759,7 @@ def _merge_group(records: list[dict[str, Any]], indices: list[int]) -> tuple[dic
         "editor_decisions": decisions,
         "preserved_editor_notes": copy.deepcopy(notes),
         "editor_status_conflicts": statuses if len(statuses) > 1 else [],
+        "editor_return_date_conflicts": return_dates if len(return_dates) > 1 else [],
         "editor_note_conflicts": [
             "editor_note_without_status" for code in conflict_codes if code == "editor_note_without_status"
         ],
@@ -822,6 +881,7 @@ def _apply_durable_merge_approvals(
             "editor_decisions": copy.deepcopy(plan.get("editor_decisions", [])),
             "preserved_editor_notes": copy.deepcopy(plan.get("preserved_editor_notes", [])),
             "editor_status_conflicts": copy.deepcopy(plan.get("editor_status_conflicts", [])),
+            "editor_return_date_conflicts": copy.deepcopy(plan.get("editor_return_date_conflicts", [])),
             "unsafe_editor_metadata": copy.deepcopy(plan.get("unsafe_editor_metadata", [])),
             "guard": copy.deepcopy(plan.get("guard", {})),
             "survivor_rationale": plan.get("survivor_rationale", plan.get("reason", "")),
@@ -1053,6 +1113,7 @@ def build_candidate_history_migration_plan(
                     "raw_authors": copy.deepcopy(record.get("primary_authors", [])),
                     "editor_status": _text(record.get("editor_status")),
                     "editor_note": _editor_note_value(record.get("editor_note")),
+                    "editor_return_date": record_return_date(record) or "",
                     "first_seen_date": record.get("first_seen_date", ""),
                     "last_seen_date": record.get("last_seen_date", ""),
                     "independent_signal_count": int(record.get("independent_signal_count", 0) or 0),
@@ -1063,11 +1124,12 @@ def build_candidate_history_migration_plan(
                 }
             ],
             "editor_decisions": (
-                [{"status": _text(record.get("editor_status")), "note": _editor_note_value(record.get("editor_note"))}]
+                [_editor_decision(record)]
                 if _text(record.get("editor_status")) or _text(record.get("editor_note"))
                 else []
             ),
             "editor_status_conflicts": [],
+            "editor_return_date_conflicts": [],
             "editor_note_conflicts": [],
             "unsafe_editor_metadata": [],
             "source_evidence_count_before": len(record.get("source_evidence", []))
@@ -1305,7 +1367,8 @@ def render_candidate_history_migration_report(report: dict[str, Any]) -> str:
             lines.append(
                 f"- Member `{member['stored_key']}` -> `{member['recomputed_key']}`; "
                 f"authors `{_stable_value(member['raw_authors'])}`; status `{member['editor_status']}`; "
-                f"note `{member['editor_note']}`; first `{member['first_seen_date']}`; "
+                f"note `{member['editor_note']}`; return date `{member.get('editor_return_date', '')}`; "
+                f"first `{member['first_seen_date']}`; "
                 f"last `{member['last_seen_date']}`; signals `{member['independent_signal_count']}`; "
                 f"families `{_stable_value(member['independent_signal_families'])}`; "
                 f"External Signal/source evidence `{member['source_evidence_count']}`."
@@ -1349,7 +1412,8 @@ def render_candidate_history_migration_report(report: dict[str, Any]) -> str:
                     f"  - Affected IDs `{_stable_value(merge.get('affected_candidate_ids', []))}`; "
                     f"keys `{_stable_value(merge.get('affected_identity_keys', []))}`.",
                     f"  - Preserved editor decisions `{_stable_value(merge.get('editor_decisions', []))}`; "
-                    f"conflicts `{_stable_value(merge.get('editor_status_conflicts', []))}`.",
+                    f"conflicts `{_stable_value(merge.get('editor_status_conflicts', []))}`; "
+                    f"return-date conflicts `{_stable_value(merge.get('editor_return_date_conflicts', []))}`.",
                     f"  - Guard `{_stable_value(merge.get('guard', {}))}`; rationale `{merge.get('survivor_rationale', '')}`.",
                 ]
             )
@@ -1405,6 +1469,8 @@ def migrate_candidate_history(
         if report["apply_blocked"] and apply:
             raise ValueError("apply blocked by unsafe editor metadata conflicts")
         if apply:
+            # A record the migration gave a new durable ID gets its permanent number (#1246).
+            number_books(report["alias_table"], report["projected_history"])
             for collection, value in (
                 (Collection.CANDIDATE_IDENTITY_ALIASES, report["alias_table"]),
                 (Collection.CANDIDATE_HISTORY, report["projected_history"]),

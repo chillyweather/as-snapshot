@@ -42,6 +42,7 @@ from autoscout.source_page_identity import validate_ranking_contract_metadata
 from autoscout.source_probe import probe_source_candidates
 from autoscout.source_scaffold import ScaffoldError
 from autoscout.source_scaffold import normalize_operator_metadata
+from tests.door_fakes import DoorSeam
 
 URL = "https://example.test/2026-book-awards-shortlist/"
 SOURCE_NAME = "Synthetic Book Awards 2026 General Nonfiction Shortlist"
@@ -262,7 +263,13 @@ _RANKING_METADATA: dict[str, Any] = {
 @pytest.mark.parametrize("identifier", [{}, {"ranking_identifier_selector": ".row-isbn"}])
 def test_the_scaffold_and_the_validator_agree_on_the_ranking_identifier(identifier: dict[str, Any]) -> None:
     """A ranking table still needs an identifier, and both paths say so."""
-    metadata = {**_OPERATOR_METADATA, "check_frequency": "weekly", **_RANKING_METADATA, **identifier}
+    metadata = {
+        **_OPERATOR_METADATA,
+        "check_frequency": "weekly",
+        "refresh_cadence": "weekly",
+        **_RANKING_METADATA,
+        **identifier,
+    }
     validator_error = validate_ranking_contract_metadata({**metadata, "metadata_ranking_table": True})
     if identifier:
         assert validator_error == ""
@@ -1170,10 +1177,11 @@ def _response(html: str) -> Any:
 
 
 def test_the_probe_accepts_an_award_list_and_retains_a_replayable_capture(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+    door_seam: DoorSeam, tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr("autoscout.source_probe.date", _ProbeDate)
     declaration = {key: value for key, value in AWARD_DECLARATION.items() if key != "contract_family"}
+    door_seam.opener(lambda _request, **_kwargs: _response(_html()))
     code = probe_source_candidates(
         [URL],
         [SOURCE_NAME],
@@ -1183,7 +1191,6 @@ def test_the_probe_accepts_an_award_list_and_retains_a_replayable_capture(
         keep_captures=tmp_path / "captures",
         ledger_path=tmp_path / "ledger.json",
         feasibility_dir=tmp_path / "drafts",
-        opener=lambda _request, **_kwargs: _response(_html()),
     )
     report = json.loads(capsys.readouterr().out)
     assert code == 0, report
@@ -1205,14 +1212,14 @@ def test_the_probe_accepts_an_award_list_and_retains_a_replayable_capture(
 
 
 def test_the_probe_refuses_an_incomplete_award_declaration_before_network(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    door_seam: DoorSeam, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
+    door_seam.opener(lambda *_args, **_kwargs: pytest.fail("network must not be called"))
     code = probe_source_candidates(
         [URL],
         contract_families=["award-list"],
         contract_metadata=[{"award_year": 2026}],
         ledger_path=tmp_path / "ledger.json",
-        opener=lambda *_args, **_kwargs: pytest.fail("network must not be called"),
     )
     report = json.loads(capsys.readouterr().out)
     assert code == 2

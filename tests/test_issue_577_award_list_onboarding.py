@@ -31,6 +31,15 @@ DECLARATION: dict[str, Any] = {
     "award_expected_row_count": 4,
     "award_author_conjunction": "and",
 }
+# Every annual source declares its edition (Issue #680); add-source refuses
+# one without it before confirmation (Issue #1293).
+ANNUAL_EDITION: dict[str, Any] = {
+    "edition_year": 2026,
+    "landing_url": "https://example.test/book-awards/",
+    "release_window": {"opens": "08-01", "closes": "09-30"},
+    "stages": ["shortlist", "winner"],
+    "tracked_stage": "shortlist",
+}
 ROWS = (
     ("The Long Coast", "Mara Ellison", "Длинный берег", "Мара Эллисон"),
     ("Salt and Iron", "Daniel Mercer / Ines Okoro", "Соль и железо", "Дэниел Мерсер и Инес Окоро"),
@@ -188,6 +197,8 @@ def _award_case(tmp_path: Path) -> dict[str, Any]:
         "4",
         "--award-author-conjunction",
         "and",
+        "--annual-edition",
+        json.dumps(ANNUAL_EDITION),
         "--proposals-file",
         str(repo / "runs" / "current-weekly-pilot-russian" / "source-proposals.json"),
         "--portfolio-config",
@@ -226,6 +237,7 @@ def test_confirmed_award_list_onboarding_configures_and_replays_the_source(
     source = json.loads(case["portfolio"].read_text(encoding="utf-8"))["sources"][-1]
     assert {field: source[field] for field in DECLARATION} == DECLARATION
     assert source["check_frequency"] == "annual"
+    assert source["annual_edition"] == ANNUAL_EDITION
     assert "metadata_exact_book_list" not in source
     assert "metadata_ranking_table" not in source
     assert not any(field.startswith("ranking_") or field == "adult_nonfiction_exclusions" for field in source)

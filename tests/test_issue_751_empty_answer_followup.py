@@ -28,6 +28,9 @@ from autoscout.codex_recovery import ExtractionStatus
 from autoscout.codex_recovery import is_unreasoned_empty_answer
 from autoscout.codex_recovery import subprocess as recovery_subprocess
 
+# These tests run the Codex CLI path from the default pin (#1065).
+pytestmark = pytest.mark.usefixtures("pin_on_codex_cli")
+
 SESSION_ID = "01a10716-3e83-73f2-a07a-aa339f8a38bf"
 EMPTY = {"source_name": "Source", "entries": []}
 ROWS = {"source_name": "Source", "entries": [{"title": "Sobrevivir en el Medievo"}]}

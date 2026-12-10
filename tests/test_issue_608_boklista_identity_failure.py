@@ -8,8 +8,8 @@ from typing import Any
 
 from boklista_test_support import boklista_post_ranking_contract
 
-import autoscout.source_collectors as source_collectors
 from autoscout.source_collection import SourceCollection
+from tests.door_fakes import DoorSeam
 
 BOKLISTA_URL = "https://example.test/wp-admin/admin-ajax.php"
 BOKLISTA_IDENTITY_URL = "https://example.test/book-list/2026-33-generell-litteratur-voksne/"
@@ -66,7 +66,9 @@ def _ranking_response() -> bytes:
     return json.dumps({"html": html, "last": True, "sel_year": 2026, "sel_week": 33}).encode()
 
 
-def test_boklista_identity_failure_does_not_abort_a_healthy_sibling(monkeypatch: Any, tmp_path: Path) -> None:
+def test_boklista_identity_failure_does_not_abort_a_healthy_sibling(
+    door_seam: DoorSeam, monkeypatch: Any, tmp_path: Path
+) -> None:
     recorded = tmp_path / "sibling-mentions.json"
     recorded.write_text(
         json.dumps(
@@ -109,7 +111,7 @@ def test_boklista_identity_failure_does_not_abort_a_healthy_sibling(monkeypatch:
         calls.append((method, request.full_url))
         return responses[method]
 
-    monkeypatch.setattr(source_collectors, "urlopen", opener)
+    door_seam.opener(opener)
 
     result = SourceCollection(tmp_path / "config.json", tmp_path / "output", "2026-08-25").collect(
         [BOKLISTA_SOURCE, sibling]

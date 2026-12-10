@@ -5,11 +5,11 @@ from __future__ import annotations
 import hashlib
 import json
 import subprocess
-import sys
 from pathlib import Path
 from typing import Any
 
 import pytest
+from cli_support import run_cli
 from state_store_support import seed_state
 from state_store_support import state_databases
 from state_store_support import sync_state
@@ -137,7 +137,7 @@ def _run(
     return code, json.loads(capsys.readouterr().out)
 
 
-def _run_launcher(
+def _monthly_arguments(
     tmp_path: Path,
     month: str,
     *,
@@ -145,28 +145,41 @@ def _run_launcher(
     output_dir: Path | None = None,
     ledger: Path | None = None,
     source_proposals: Path | None = None,
-) -> tuple[int, dict[str, Any]]:
+) -> list[str]:
+    return [
+        "--operation-month",
+        month,
+        "--portfolio",
+        str(portfolio or tmp_path / "portfolio.json"),
+        "--ledger",
+        str(ledger or tmp_path / "ledger.json"),
+        "--source-proposals",
+        str(source_proposals or tmp_path / "source-proposals.json"),
+        "--output-dir",
+        str(output_dir or tmp_path / "monthly"),
+    ]
+
+
+def _run_launcher(tmp_path: Path, month: str, **paths: Path) -> tuple[int, dict[str, Any]]:
+    """Run the month through the real ``scripts/add-source monthly`` launcher, in a process of its own."""
     root = Path(__file__).resolve().parents[1]
     result = subprocess.run(
-        [
-            str(root / "scripts/add-source"),
-            "monthly",
-            "--operation-month",
-            month,
-            "--portfolio",
-            str(portfolio or tmp_path / "portfolio.json"),
-            "--ledger",
-            str(ledger or tmp_path / "ledger.json"),
-            "--source-proposals",
-            str(source_proposals or tmp_path / "source-proposals.json"),
-            "--output-dir",
-            str(output_dir or tmp_path / "monthly"),
-        ],
+        [str(root / "scripts/add-source"), "monthly", *_monthly_arguments(tmp_path, month, **paths)],
         cwd=root,
         capture_output=True,
         text=True,
         check=False,
     )
+    return result.returncode, json.loads(result.stdout)
+
+
+def _run_command(tmp_path: Path, month: str, **paths: Path) -> tuple[int, dict[str, Any]]:
+    """Run the month through the command the launcher executes, in this process (#1341).
+
+    For tests about what the command publishes; the launcher's own tests keep a real process.
+    """
+    root = Path(__file__).resolve().parents[1]
+    result = run_cli("monthly-source-discovery", *_monthly_arguments(tmp_path, month, **paths), cwd=root)
     return result.returncode, json.loads(result.stdout)
 
 
@@ -434,9 +447,9 @@ def test_monthly_history_does_not_change_later_digest_or_report(tmp_path: Path) 
     seed_state(tmp_path, source_proposals=[])
     clean = tmp_path / "clean"
     history_run = tmp_path / "history-run"
-    assert _run_launcher(tmp_path, "2026-08", output_dir=clean)[0] == 0
-    assert _run_launcher(tmp_path, "2026-07", output_dir=history_run)[0] == 0
-    assert _run_launcher(tmp_path, "2026-08", output_dir=history_run)[0] == 0
+    assert _run_command(tmp_path, "2026-08", output_dir=clean)[0] == 0
+    assert _run_command(tmp_path, "2026-07", output_dir=history_run)[0] == 0
+    assert _run_command(tmp_path, "2026-08", output_dir=history_run)[0] == 0
     clean_report = json.loads((clean / "reports/2026-08/monthly-source-discovery.json").read_text())
     history_report = json.loads((history_run / "reports/2026-08/monthly-source-discovery.json").read_text())
     assert clean_report == history_report
@@ -447,7 +460,7 @@ def test_monthly_history_does_not_change_later_digest_or_report(tmp_path: Path) 
     july_path = history_run / "reports/2026-07/monthly-source-discovery.json"
     july_before = july_path.read_bytes()
     july_model = json.loads(july_before)
-    assert _run_launcher(tmp_path, "2026-07", output_dir=history_run)[0] == 0
+    assert _run_command(tmp_path, "2026-07", output_dir=history_run)[0] == 0
     assert july_path.read_bytes() == july_before
     assert json.loads(july_path.read_text())["operation_identity"] == july_model["operation_identity"]
 
@@ -540,7 +553,7 @@ def test_same_month_ledger_semantic_change_replaces_pair_and_one_history_entry(t
     _write_json(proposals, [])
     sync_state(proposals.parent)
     _ledger(ledger, [])
-    code, original = _run_launcher(tmp_path, "2026-08", portfolio=portfolio, ledger=ledger, source_proposals=proposals)
+    code, original = _run_command(tmp_path, "2026-08", portfolio=portfolio, ledger=ledger, source_proposals=proposals)
     assert code == 0
     report_path = _report_path(tmp_path, "2026-08")
     markdown_path = _markdown_path(tmp_path, "2026-08")
@@ -549,7 +562,7 @@ def test_same_month_ledger_semantic_change_replaces_pair_and_one_history_entry(t
 
     accepted_url = SOURCE_GAP_SEED_CATALOG[0].url
     _ledger(ledger, [_ledger_entry(accepted_url, "accept")])
-    code, changed = _run_launcher(tmp_path, "2026-08", portfolio=portfolio, ledger=ledger, source_proposals=proposals)
+    code, changed = _run_command(tmp_path, "2026-08", portfolio=portfolio, ledger=ledger, source_proposals=proposals)
     assert code == 0
     assert changed["evidence_digest"] != original["evidence_digest"]
     assert changed["operation_identity"] != original["operation_identity"]
@@ -560,7 +573,7 @@ def test_same_month_ledger_semantic_change_replaces_pair_and_one_history_entry(t
     assert history["entries"][0]["operation_identity"] == changed["operation_identity"]
 
     retry_before = dict(after)
-    code, retry = _run_launcher(tmp_path, "2026-08", portfolio=portfolio, ledger=ledger, source_proposals=proposals)
+    code, retry = _run_command(tmp_path, "2026-08", portfolio=portfolio, ledger=ledger, source_proposals=proposals)
     assert code == 0
     assert retry == changed
     assert {path: path.read_bytes() for path in retry_before} == retry_before
@@ -571,7 +584,7 @@ def test_same_month_irrelevant_input_does_not_rewrite_publication(tmp_path: Path
     proposals = tmp_path / "source-proposals.json"
     _write_json(proposals, [])
     sync_state(proposals.parent)
-    code, original = _run_launcher(tmp_path, "2026-08", source_proposals=proposals)
+    code, original = _run_command(tmp_path, "2026-08", source_proposals=proposals)
     assert code == 0
     paths = (
         _report_path(tmp_path, "2026-08"),
@@ -593,7 +606,7 @@ def test_same_month_irrelevant_input_does_not_rewrite_publication(tmp_path: Path
         ],
     )
     sync_state(proposals.parent)
-    code, retry = _run_launcher(tmp_path, "2026-08", source_proposals=proposals)
+    code, retry = _run_command(tmp_path, "2026-08", source_proposals=proposals)
     assert code == 0
     assert retry == original
     assert {path: path.read_bytes() for path in paths} == before
@@ -784,7 +797,7 @@ def test_matching_accepted_proposal_requires_nonblank_id_before_publication(tmp_
     )
     sync_state(proposals.parent)
 
-    code, result = _run_launcher(tmp_path, "2026-08", portfolio=portfolio, source_proposals=proposals)
+    code, result = _run_command(tmp_path, "2026-08", portfolio=portfolio, source_proposals=proposals)
 
     assert code == 2
     assert result["status"] == "input_error"
@@ -956,13 +969,7 @@ def test_default_monthly_output_is_ignored_by_git() -> None:
 
 def test_public_monthly_help_removes_legacy_and_family_flags() -> None:
     root = Path(__file__).resolve().parents[1]
-    result = subprocess.run(
-        [sys.executable, "-m", "autoscout", "monthly-source-discovery", "--help"],
-        cwd=root,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    result = run_cli("monthly-source-discovery", "--help", cwd=root)
     assert result.returncode == 0
     for flag in ("--history", "--history-file", "--proposals", "--signal-family", "--probe"):
         assert flag not in result.stdout
@@ -1036,12 +1043,12 @@ def test_public_monthly_commands_reject_protected_output_roots_without_writes(
         "--output-dir",
         str(output_dir),
     ]
-    command = (
-        [str(root / "scripts/add-source"), "monthly", *common_arguments]
-        if command_kind == "script"
-        else [sys.executable, "-m", "autoscout", "monthly-source-discovery", *common_arguments]
-    )
-    result = subprocess.run(command, cwd=root, capture_output=True, text=True, check=False)
+    if command_kind == "script":
+        command = [str(root / "scripts/add-source"), "monthly", *common_arguments]
+        result = subprocess.run(command, cwd=root, capture_output=True, text=True, check=False)
+    else:
+        # The module command runs in this process (#1341); the script case keeps the real launcher process.
+        result = run_cli("monthly-source-discovery", *common_arguments, cwd=root)
 
     assert result.returncode == 2
     report = json.loads(result.stdout)

@@ -1,4 +1,5 @@
 import contextlib
+import html
 import io
 import json
 import os
@@ -13,14 +14,21 @@ from datetime import timedelta
 from pathlib import Path
 from urllib.parse import urlsplit
 
+import pytest
 from state_store_support import read_state
 
 import autoscout.cli.weekly as cli
 import autoscout.source_collectors as source_collectors
 from autoscout.config import resolve_weekly_portfolio
+from autoscout.json_book_list import DECLARATION_FIELDS as JSON_BOOK_LIST_FIELDS
+from autoscout.list_page_run import LIST_PAGE_RUN_FIELDS
+from autoscout.list_page_run import list_page_run_declared
+from autoscout.ranking_detail_route import ranking_detail_route_declared
+from autoscout.source_metadata import RANKING_TABLE_FIELDS
 from autoscout.source_page_identity import parse_visible_page_identity
 from autoscout.source_page_identity import ranking_page_identity
 from autoscout.source_page_identity import ranking_row_bounds
+from tests.door_fakes import DoorSeam
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 LIVE_CONFIG = REPO_ROOT / "configs" / "current-weekly-live.json"
@@ -443,6 +451,30 @@ class CurrentWeeklyLiveConfigTests(unittest.TestCase):
                         "real_extraction_transport": "deterministic-test",
                         "model": "test-model",
                     }
+                if list_page_run_declared(source):
+                    # #1306: a declared page run is extracted page by page, and each
+                    # page answers with the retained rows it lists (#1303).
+                    rows = re.findall(
+                        r'<a href="([^"]+)">([^<]+)</a><span class="author">([^<]+)</span>', str(page_data["html"])
+                    )
+                    mentions = [
+                        {
+                            "title": html.unescape(title),
+                            "primary_authors": [html.unescape(author)],
+                            "source_url": source["url"],
+                            "evidence_url": html.unescape(url),
+                            "signal_type": source.get("signal_family") or source["family"],
+                            "signal_strength": source["expected_signal_strength"],
+                            "evidence_note": "Metadata-only offline proof.",
+                            "candidate_category": source.get("eligible_candidate_category", "adult nonfiction"),
+                            **helper_metadata(source, html.unescape(title)),
+                        }
+                        for url, title, author in rows
+                    ]
+                    return {"mentions": mentions}, {
+                        "real_extraction_transport": "deterministic-test",
+                        "model": "test-model",
+                    }
                 if source.get("metadata_exact_book_list") is True:
                     mention = {
                         "title": _exact_test_book(source)["title"],
@@ -533,6 +565,17 @@ class CurrentWeeklyLiveConfigTests(unittest.TestCase):
         def fake_fetch(config_path, output_dir, source, *, reference_date=None):
             link = source_link(source)
             heading = source.get("expected_page_heading", "")
+            if list_page_run_declared(source):
+                # #1306: the live fetch reads the whole declared run; serve the retained one (#1303).
+                return load_rehearsal_fixture(source, "source_page_fixture_file"), {"source_url": source["url"]}
+            if source.get("contract_family") == "json-book-list":
+                from autoscout.json_book_list import page_data as json_book_list_page_data
+
+                # #1337: the run reads the declared JSON files; serve the retained, prose-free bundle as read today.
+                self.assertIsNotNone(reference_date)
+                bundle = load_rehearsal_fixture(source, "source_page_fixture_file")["json_book_list_evidence"]
+                bundle["reference_date"] = reference_date.isoformat()
+                return json_book_list_page_data(bundle, source), {"live_fetch": True}
             if source.get("contract_family") == "bookinfo-weekly-json":
                 from autoscout.bookinfo_ranking import capture
                 from autoscout.bookinfo_ranking import page_data as bookinfo_page_data
@@ -799,6 +842,11 @@ class CurrentWeeklyLiveConfigTests(unittest.TestCase):
                 # The extraction names this author; the page must too (#850).
                 markers += "<span> AutoScout Test </span>"
             body = f'{markers}<a href="{link}">{title}</a>'
+            if source.get("page_category_allowlist"):
+                # The proof entry is a row under a declared page category (#1205).
+                body = "".join(f"<h3>{category}</h3>" for category in source["page_category_allowlist"]) + (
+                    f'<ul><li><h4>AutoScout Test</h4><a href="{link}">{title}</a></li></ul>'
+                )
             section_heading = source.get("entry_section_heading")
             if section_heading:
                 # A declared entry section bounds the list, so the proof entry
@@ -819,7 +867,7 @@ class CurrentWeeklyLiveConfigTests(unittest.TestCase):
             transport = DeterministicTransport()
             original_transport = source_collectors.REAL_AGENT_EXTRACTION_TRANSPORT
             original_fetch = source_collectors.fetch_agent_source_page
-            original_urlopen = source_collectors.urlopen
+            door = pytest.MonkeyPatch()
             original_secret = os.environ.get("AUTOSCOUT_AGENT_EXTRACTION_API_KEY")
 
             nonfiction_rss = (REPO_ROOT / "data/current-weekly-pilot/nonfiction-fr-rss.xml").read_text(encoding="utf-8")
@@ -883,13 +931,13 @@ class CurrentWeeklyLiveConfigTests(unittest.TestCase):
                 os.environ["AUTOSCOUT_AGENT_EXTRACTION_API_KEY"] = "secret-value"
                 source_collectors.REAL_AGENT_EXTRACTION_TRANSPORT = transport
                 source_collectors.fetch_agent_source_page = fake_fetch
-                source_collectors.urlopen = fake_urlopen
+                DoorSeam(door).opener(fake_urlopen)
 
                 cli.run_mvp(temp_live_config, live_output, state_dir=tmp_path / "live-state")
             finally:
                 source_collectors.REAL_AGENT_EXTRACTION_TRANSPORT = original_transport
                 source_collectors.fetch_agent_source_page = original_fetch
-                source_collectors.urlopen = original_urlopen
+                door.undo()
                 if original_secret is None:
                     os.environ.pop("AUTOSCOUT_AGENT_EXTRACTION_API_KEY", None)
                 else:
@@ -900,10 +948,19 @@ class CurrentWeeklyLiveConfigTests(unittest.TestCase):
                 for source in live_config["sources"]
                 if source.get("extraction_method") == "agent-extraction-live" and source["active"] is True
             ]
-            self.assertEqual(len(transport.calls), len(agent_live_sources))
+
+            def extraction_calls(source):
+                # #1337: a JSON book list is extracted by code, with no model call.
+                if source.get("contract_family") == "json-book-list":
+                    return 0
+                # #1306: a declared page run is extracted once per page of the run.
+                if not list_page_run_declared(source):
+                    return 1
+                return 1 + len(load_rehearsal_fixture(source, "source_page_fixture_file")["list_pages"])
+
             self.assertEqual(
                 [call["source_name"] for call in transport.calls],
-                [source["name"] for source in agent_live_sources],
+                [source["name"] for source in agent_live_sources for _ in range(extraction_calls(source))],
             )
             self.assertTrue(all(call["api_key"] == "secret-value" for call in transport.calls))
             undated_sources = [source for source in live_config["sources"] if is_undated_ranking_source(source)]
@@ -949,6 +1006,10 @@ class CurrentWeeklyLiveConfigTests(unittest.TestCase):
                 elif run["source_name"] == PW_ISSUE_SOURCE_NAME:
                     self.assertEqual(run["collection_mode"], "live")
                     self.assertEqual(run["debug_metadata"]["collector_kind"], "pw-issue-pdf")
+                elif run.get("contract_family") == "json-book-list":
+                    # #1337: a JSON book list is extracted by code; no model runs, so the run is plain live.
+                    self.assertEqual(run["collection_mode"], "live")
+                    self.assertEqual(run["debug_metadata"]["extraction_backend"], "code")
                 else:
                     self.assertEqual(run["collection_mode"], "real-live")
                     self.assertEqual(run["debug_metadata"]["real_extraction_transport"], "deterministic-test")
@@ -1007,14 +1068,16 @@ class CurrentWeeklyLiveConfigTests(unittest.TestCase):
                 self.assertTrue(page_capture.exists(), page_capture)
                 self.assertTrue(extraction_capture.exists(), extraction_capture)
                 captured_page = json.loads(page_capture.read_text(encoding="utf-8"))
-                self.assertEqual(captured_page["collection_mode"], "real-live")
+                # #1337: a JSON book list is extracted by code, so its captures are plain live.
+                captured_mode = "live" if source.get("contract_family") == "json-book-list" else "real-live"
+                self.assertEqual(captured_page["collection_mode"], captured_mode)
                 if is_bounded_ranking_source(source):
                     self.assertEqual(captured_page["reference_date"], live_config["run_date"])
                 captured_extraction = json.loads(extraction_capture.read_text(encoding="utf-8"))
-                self.assertEqual(captured_extraction["collection_mode"], "real-live")
+                self.assertEqual(captured_extraction["collection_mode"], captured_mode)
                 if is_undated_ranking_source(source):
                     self.assertEqual(captured_page["reference_date"], live_config["run_date"])
-                    if source["name"] == BOKLISTA_SOURCE_NAME:
+                    if not ranking_detail_route_declared(source):
                         self.assertNotIn("detail_pages", captured_page)
                     else:
                         detail_pages = captured_page.get("detail_pages")
@@ -1092,34 +1155,9 @@ class CurrentWeeklyLiveConfigTests(unittest.TestCase):
                                 key: source[key]
                                 for key in (
                                     "contract_family",
-                                    "metadata_ranking_table",
-                                    "ranking_row_selector",
-                                    "ranking_rank_source",
-                                    "ranking_rank_selector",
-                                    "ranking_title_selector",
-                                    "ranking_author_selector",
-                                    "ranking_identifier_selector",
-                                    "ranking_identifier_attribute",
-                                    "ranking_identifier_pattern",
-                                    "ranking_category_marker",
-                                    "ranking_request_method",
-                                    "ranking_request_body",
-                                    "ranking_request_page_field",
-                                    "ranking_request_max_pages",
-                                    "ranking_response_html_field",
-                                    "ranking_response_last_page_field",
-                                    "ranking_identity_url_template",
-                                    "ranking_identity_fields",
-                                    "ranking_reporting_period_pattern",
-                                    "ranking_reporting_period_date_format",
-                                    "ranking_reporting_period_max_age_days",
-                                    "ranking_reporting_period_undated",
-                                    "ranking_expected_raw_row_count",
-                                    "ranking_min_raw_row_count",
-                                    "ranking_max_raw_row_count",
-                                    "ranking_evidence_url",
+                                    # Derived, so a new ranking field reaches the replay without a list to keep.
+                                    *RANKING_TABLE_FIELDS,
                                     "ranking_expected_path",
-                                    "adult_nonfiction_exclusions",
                                     "visible_title_selector",
                                     "entry_scope_selector",
                                     "ranking_source_statement",
@@ -1128,21 +1166,6 @@ class CurrentWeeklyLiveConfigTests(unittest.TestCase):
                                     "max_response_bytes",
                                     "expected_page_heading",
                                     "language",
-                                    "ranking_author_optional",
-                                    "ranking_author_evidence_json",
-                                    "ranking_reporting_date_selector",
-                                    "ranking_head_404_get_fallback",
-                                    "ranking_detail_link_selector",
-                                    "ranking_detail_url_pattern",
-                                    "ranking_detail_scope_selector",
-                                    "ranking_detail_fields",
-                                    "ranking_detail_identifier_selector",
-                                    "ranking_detail_identifier_attribute",
-                                    "ranking_detail_identifier_pattern",
-                                    "ranking_detail_category_selector",
-                                    "ranking_detail_category_pattern",
-                                    "ranking_detail_category_allowlist",
-                                    "ranking_detail_max_pages",
                                 )
                                 if key in source
                             }
@@ -1182,6 +1205,40 @@ class CurrentWeeklyLiveConfigTests(unittest.TestCase):
                                 "language": source["language"],
                             }
                             if source.get("audible_explicit_chart") is True
+                            else {}
+                        ),
+                        # #1337: a captured JSON book list is read back only under its declaration.
+                        **(
+                            {
+                                key: source[key]
+                                for key in (
+                                    "contract_family",
+                                    *JSON_BOOK_LIST_FIELDS,
+                                    "eligible_candidate_category",
+                                    "expected_signal_strength",
+                                    "expected_page_heading",
+                                )
+                                if key in source
+                            }
+                            if source.get("contract_family") == "json-book-list"
+                            else {}
+                        ),
+                        # #1306: a captured page run is read back only under its run declaration.
+                        **(
+                            {
+                                key: source[key]
+                                for key in (
+                                    "metadata_exact_book_list",
+                                    *LIST_PAGE_RUN_FIELDS,
+                                    "entry_scope_selector",
+                                    "visible_title_selector",
+                                    "eligible_candidate_category",
+                                    "expected_signal_strength",
+                                    "expected_page_heading",
+                                )
+                                if key in source
+                            }
+                            if list_page_run_declared(source)
                             else {}
                         ),
                     }

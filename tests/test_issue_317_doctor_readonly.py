@@ -31,6 +31,7 @@ from pathlib import Path
 from state_store_support import state_databases
 
 from autoscout.__main__ import main as cli_main
+from autoscout.codex_model_pin import CodexModelPin
 from autoscout.doctor import EXIT_BLOCKED
 from autoscout.doctor import EXIT_HEALTHY
 from autoscout.doctor import EXIT_RECOVERABLE
@@ -85,6 +86,12 @@ def _fake_codex_probe_ok() -> dict:
 
 def _fake_codex_probe_missing() -> dict:
     return {"codex_available": False, "error": "codex_not_on_path"}
+
+
+def _codex_cli_pins() -> dict[str, CodexModelPin]:
+    """Every stage on the Codex CLI: the configuration in which a resume needs Codex (#1245)."""
+    pin = CodexModelPin("gpt-5.6-luna", "medium")
+    return {"extraction": pin, "description": pin, "adjudication": pin}
 
 
 # ── Redaction contract ────────────────────────────────────────────────────
@@ -381,6 +388,7 @@ class ToolIncompatibleTests(unittest.TestCase):
             seams = DoctorSeams(
                 today=lambda: date(2026, 1, 1),
                 repo_inspect=_fake_repo_inspect({"status": "ok", "branch": "main"}),
+                model_pins=_codex_cli_pins,
                 codex_probe=_fake_codex_probe_missing,
                 guard_status=lambda: {"guard_exists": False},
             )
@@ -413,6 +421,7 @@ class ToolIncompatibleTests(unittest.TestCase):
             seams = DoctorSeams(
                 today=lambda: date(2026, 1, 1),
                 repo_inspect=_fake_repo_inspect({"status": "ok", "branch": "main"}),
+                model_pins=_codex_cli_pins,
                 codex_probe=_fake_codex_probe_ok,
                 codex_compat_probe=lambda: {
                     "codex_compatible": False,
@@ -450,6 +459,7 @@ class ToolIncompatibleTests(unittest.TestCase):
             seams = DoctorSeams(
                 today=lambda: date(2026, 1, 1),
                 repo_inspect=_fake_repo_inspect({"status": "ok", "branch": "main"}),
+                model_pins=_codex_cli_pins,
                 codex_probe=_fake_codex_probe_ok,
                 codex_compat_probe=lambda: {"codex_compatible": True},
                 guard_status=lambda: {"guard_exists": False},
@@ -477,6 +487,7 @@ class ToolIncompatibleTests(unittest.TestCase):
             seams = DoctorSeams(
                 today=lambda: date(2026, 1, 1),
                 repo_inspect=_fake_repo_inspect({"status": "ok", "branch": "main"}),
+                model_pins=_codex_cli_pins,
                 codex_probe=_fake_codex_probe_missing,
                 guard_status=lambda: {"guard_exists": False},
             )
@@ -520,6 +531,7 @@ class ToolIncompatibleTests(unittest.TestCase):
             seams = DoctorSeams(
                 today=lambda: date(2026, 1, 1),
                 repo_inspect=_fake_repo_inspect({"status": "ok", "branch": "main"}),
+                model_pins=_codex_cli_pins,
                 codex_probe=lambda: {"codex_available": False, "error": "codex_os_error"},
                 guard_status=lambda: {"guard_exists": False},
             )
@@ -607,6 +619,7 @@ class ResumableOperationTests(unittest.TestCase):
         return DoctorSeams(
             today=lambda: date(2026, 7, 13),
             repo_inspect=_fake_repo_inspect({"status": "ok", "branch": "main"}),
+            model_pins=_codex_cli_pins,
             codex_probe=_fake_codex_probe_ok,
             codex_compat_probe=lambda: {"codex_compatible": True},
             guard_status=lambda: {"guard_exists": False},
@@ -793,6 +806,7 @@ class RetryInheritedFinalizeTests(unittest.TestCase):
             seams=DoctorSeams(
                 today=lambda: date(2026, 7, 13),
                 repo_inspect=_fake_repo_inspect({"status": "ok", "branch": "main"}),
+                model_pins=_codex_cli_pins,
                 codex_probe=_fake_codex_probe_ok,
                 codex_compat_probe=lambda: {"codex_compatible": True},
                 guard_status=lambda: {"guard_exists": False},
@@ -943,6 +957,7 @@ class StaleTerminalTests(unittest.TestCase):
             seams = DoctorSeams(
                 today=lambda: date(2026, 7, 13),
                 repo_inspect=_fake_repo_inspect({"status": "ok", "branch": "main"}),
+                model_pins=_codex_cli_pins,
                 codex_probe=_fake_codex_probe_ok,
                 codex_compat_probe=lambda: {"codex_compatible": True},
                 guard_status=lambda: {"guard_exists": False},

@@ -37,6 +37,7 @@ For a two-page mention, `evidence_url` identifies the requested same-domain deta
 The linked URL must pass the configured same-domain and route-pattern checks.
 
 URL comparisons use the repository's canonical URL identity policy, so equivalent URL spellings are accepted only when their canonical identities match.
+Detail URLs also compare their query, because a retailer may name its books only there (#1270).
 
 Capture producers write the requested row-linked URL consistently as each detail item's `source_page`, `detail_url`, and `resolved_url`.
 
@@ -75,6 +76,13 @@ One more failure fails the source with that failure's own reason, and a skip of 
 A block, a rate limit, a bot-protection challenge (its header on any status, or its markers in an error body), a TLS or name-lookup failure, any other unlisted error, and an exhausted capture allowance are never skipped.
 Validation accepts exactly the declared skips: each names one surviving row once with its own rank and title, and every other row still carries its matching page.
 A route that does not declare the field keeps the fail-closed rule above.
+
+Issue #1281 amends the timeout transport for a route that declares `ranking_detail_page_allowance_seconds`, an integer from 4 to 15.
+Each declared page then earns that many seconds of the source's capture allowance and of the capture stage budget instead of 3.
+The socket timeout of one request, the single retry, and the fail-closed rule at the source's deadline are unchanged.
+The declared pages times that allowance must not exceed 600 seconds, the most a 200-page route costs at 3 seconds.
+A source of another contract must not declare the field.
+A route that does not declare the field keeps the 3 seconds.
 
 Captures and replay pages store a deterministic `detail_pages` list.
 

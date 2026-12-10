@@ -24,6 +24,9 @@ from autoscout.toolchain_preflight import CODEX_HEALTHY
 from autoscout.toolchain_preflight import build_stage_zero_result
 from autoscout.toolchain_preflight import probe_codex_toolchain
 
+# These tests run the Codex CLI path from the default pin (#1065).
+pytestmark = pytest.mark.usefixtures("pin_on_codex_cli")
+
 FEATURE_TABLE = (
     "apply_patch_freeform                     removed            false\n"
     "apply_patch_preserve_line_endings        under development  false\n"

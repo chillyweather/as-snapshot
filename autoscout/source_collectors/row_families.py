@@ -19,6 +19,7 @@ from typing import Any
 
 from autoscout import bookinfo_ranking as bookinfo
 from autoscout import ipc_top40_ranking as ipc_top40
+from autoscout import json_book_list
 from autoscout import kirkus_listing as kirkus
 from autoscout import perlentaucher_digest as perlentaucher
 from autoscout.source_collectors.base import contract_family
@@ -29,7 +30,8 @@ class RowCapture:
     """What one live capture of a row family may use.
 
     *fetch* makes one bounded GET and returns its body, status and resolved
-    URL. *scan* hands a page to a consumer slice by slice under a byte ceiling
+    URL; its byte bound is the family's ``response_bytes`` when it declares
+    one. *scan* hands a page to a consumer slice by slice under a byte ceiling
     and keeps none of it.
     """
 
@@ -48,6 +50,19 @@ class RowFamily:
     position. *omitted_fields* are removed from the mention shape before
     *shape* is applied. *missing_status_error* is empty for a family that
     makes no request during a run.
+
+    *extraction_entries*, when set, is the family's whole extraction: code
+    builds the mentions of a capture from its validated rows and no model is
+    asked (Issue #1337). *response_bytes*, when set, bounds each response of
+    the family's live capture in place of the shared page bound. Without
+    *follows_redirects* each live request is the only one sent: a redirect is
+    answered as its status, never followed to a file the family did not name.
+    *artifact_violation*, beside *extraction_entries*, is the family's one
+    rule for accepting an extraction of a capture, on every path that
+    accepts one (``extraction_completeness.code_extraction_violation``).
+    With *json_bodies* a response that parses as JSON is judged by its status
+    and structure only, never by the HTML block-page phrases, which a list's
+    own review text may contain.
     """
 
     error: type[ValueError]
@@ -62,6 +77,11 @@ class RowFamily:
     shape: Callable[[Mapping[str, Any]], dict[str, Any]]
     required_fields: tuple[str, ...]
     capture_rules: Callable[[str], list[str]]
+    extraction_entries: Callable[[Mapping[str, Any], Mapping[str, Any]], list[dict[str, Any]]] | None = None
+    response_bytes: Callable[[Mapping[str, Any]], int] | None = None
+    follows_redirects: bool = True
+    json_bodies: bool = False
+    artifact_violation: Callable[..., str] | None = None
 
 
 def _candidate_category(source: Mapping[str, Any]) -> Any:
@@ -84,6 +104,14 @@ def _ipc_top40_capture(capture: RowCapture) -> tuple[dict[str, Any], dict[str, A
     return ipc_top40.page_data(bundle, capture.source), {
         "live_fetch": True,
         "ipc_top40_published_date": bundle["published_date"],
+    }
+
+
+def _json_book_list_capture(capture: RowCapture) -> tuple[dict[str, Any], dict[str, Any]]:
+    bundle = json_book_list.capture(capture.source, capture.reference_date, capture.fetch)
+    return json_book_list.page_data(bundle, capture.source), {
+        "live_fetch": True,
+        "json_book_list_index_records": bundle["index"]["record_count"],
     }
 
 
@@ -301,9 +329,57 @@ PERLENTAUCHER = RowFamily(
     ],
 )
 
+JSON_BOOK_LIST = RowFamily(
+    error=json_book_list.JsonBookListError,
+    capture=_json_book_list_capture,
+    model_text=lambda page_data, source: json_book_list.model_text(
+        page_data.get(json_book_list.EVIDENCE_FIELD, {}), source
+    ),
+    budget_error="JSON book list rows exceed model input budget",
+    missing_status_error="JSON book list response lacks an HTTP status",
+    prompt_rows_label="book list rows",
+    lead_rules={
+        0: "Use only the validated JSON book list rows and obey source_metadata constraints.",
+        1: "Read the validated rows in the text field; never browse.",
+        4: "Evidence URL must exactly match the configured source page, the source_page of the capture.",
+    },
+    rules=(
+        "Use the validated rows in page_data.text, not HTML. Code has already filtered every row by its "
+        "declared tags: return every row.",
+        "Copy title, primary_authors and isbn exactly from the row; never correct, complete, "
+        "translate, reorder or merge them.",
+        "Use the configured source page as source_url and as evidence_url.",
+        "Use the configured signal_type and signal_strength and a metadata-only evidence note; the rows carry "
+        "no description, so return no content_description.",
+    ),
+    omitted_fields=("content_description", "autobiographical_subject_context", "publisher", "publication_year"),
+    shape=lambda source: {
+        "isbn": "Captured ISBN-13",
+        "candidate_category": json_book_list.candidate_category(source),
+        "signal_type": json_book_list.signal_type(source),
+        "signal_strength": json_book_list.signal_strength(source),
+        "source_url": "The configured source page",
+        "evidence_url": "The configured source page",
+    },
+    required_fields=("isbn", "candidate_category"),
+    capture_rules=lambda capture_file: [
+        f"Extract only from the saved capture file {capture_file}; its text field is the complete list "
+        "of rows to return, one row per book. Its json_book_list_evidence field is the reduced file evidence "
+        "behind those rows: never list, count or copy rows from it. Its html field is empty.",
+        "Return exactly one mention per isbn; never browse or follow links.",
+    ],
+    extraction_entries=json_book_list.extraction_entries,
+    artifact_violation=json_book_list.artifact_violation,
+    response_bytes=json_book_list.max_response_bytes,
+    # Each declared file is requested once, the declared delay apart (Issue #1337).
+    follows_redirects=False,
+    json_bodies=True,
+)
+
 ROW_FAMILIES: dict[str, RowFamily] = {
     "bookinfo-weekly-json": BOOKINFO,
     "ipc-top40-csv": IPC_TOP40,
+    "json-book-list": JSON_BOOK_LIST,
     "kirkus-coming-soon": KIRKUS,
     "perlentaucher-daily-digest": PERLENTAUCHER,
 }

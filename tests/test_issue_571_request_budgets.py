@@ -12,6 +12,7 @@ import pytest
 from autoscout.grounded_description import OUTCOME_GROUNDED
 from autoscout.grounded_description import OUTCOME_SINGLE_SOURCE
 from autoscout.grounded_description import REASON_CANDIDATE_BUDGET_EXHAUSTED
+from autoscout.grounded_description import REASON_HOST_WAIT_EXCEEDS_BUDGET
 from autoscout.grounded_description import REASON_SEARCH_OR_FETCH_FAILURE
 from autoscout.grounded_description import BoundedHTTPError
 from autoscout.grounded_description import BoundedHTTPFetcher
@@ -19,8 +20,13 @@ from autoscout.grounded_description import CandidateRequestBudget
 from autoscout.grounded_description import GroundedDescriptionStage
 from autoscout.grounded_description import HTTPDiscoveryProvider
 from autoscout.grounded_description import HTTPResponse
+from autoscout.grounded_description import StandardLibraryHTTPTransport
 from autoscout.grounded_description import SynthesisResult
 from autoscout.vendor_rate_limit import VendorRateLimiter
+from tests.door_fakes import DoorTransport
+from tests.door_fakes import install
+from tests.door_fakes import page_response
+from tests.pacing_clock import PacingClock
 
 CANDIDATE = {
     "candidate_id": "budget book|budget author",
@@ -111,7 +117,7 @@ class Synthesizer:
 def _stage(
     clock: FakeClock,
     discovery_transport: DiscoveryTransport,
-    fetch_transport: FetchTransport,
+    fetch_transport: FetchTransport | None,
     *,
     min_host_interval_seconds: float = 0.0,
 ) -> GroundedDescriptionStage:
@@ -122,7 +128,6 @@ def _stage(
     )
     fetch = BoundedHTTPFetcher(
         transport=fetch_transport,
-        monotonic=clock.monotonic,
         sleeper=lambda seconds: setattr(clock, "now", clock.now + seconds),
         min_host_interval_seconds=min_host_interval_seconds,
     )
@@ -155,13 +160,14 @@ def test_candidate_request_budget_deadline_is_read_only_but_counters_still_incre
     assert budget.discovery_requests == 0
 
 
-def test_exhausted_fetch_budget_does_not_wait_or_make_a_fourth_request() -> None:
+def test_exhausted_fetch_budget_does_not_wait_or_make_a_fourth_request(
+    monkeypatch: pytest.MonkeyPatch, pacing_clock: PacingClock
+) -> None:
     clock = FakeClock()
-    transport = FetchTransport(clock)
+    # The host pause is the Web Door's (#1392): the fetcher's own transport, over the door's seam.
+    transport = install(monkeypatch, DoorTransport(default=REAL_PAGE))
     sleeps: list[float] = []
     fetcher = BoundedHTTPFetcher(
-        transport=transport,
-        monotonic=clock.monotonic,
         sleeper=lambda seconds: (sleeps.append(seconds), setattr(clock, "now", clock.now + seconds)),
         min_host_interval_seconds=10.0,
         challenge_attempts=1,
@@ -525,23 +531,35 @@ def test_stage_admission_reserves_discovery_and_candidate_envelopes() -> None:
     assert not short_discovery.calls
 
 
-def test_host_rate_limit_wait_does_not_start_when_deadline_cannot_hold_it() -> None:
+def test_host_rate_limit_wait_does_not_start_when_deadline_cannot_hold_it(
+    monkeypatch: pytest.MonkeyPatch, pacing_clock: PacingClock
+) -> None:
     clock = FakeClock()
     discovery_transport = DiscoveryTransport(clock)
-    fetch_transport = FetchTransport(clock, challenge_first=True)
-    original_request = fetch_transport.request
 
-    def leave_only_one_second(url: str, **kwargs: Any) -> HTTPResponse:
-        response = original_request(url, **kwargs)
-        if len(fetch_transport.calls) == 1:
-            clock.now = 89.0
-        return response
+    class ChallengeFirst(DoorTransport):
+        """The door's seam: a bot check for the first request, which leaves the candidate one second."""
 
-    fetch_transport.request = leave_only_one_second  # type: ignore[method-assign]
+        def __call__(self, request: Any, timeout: float, handlers: Any = ()) -> Any:
+            first = not self.requests
+            response = super().__call__(request, timeout, handlers)
+            if first:
+                clock.now = 89.0
+                return page_response(request.full_url, CHALLENGE_PAGE)
+            return response
+
+    # The host pause is the Web Door's (#1392): the fetcher's own transport, over the door's seam.
+    fetch_transport = install(monkeypatch, ChallengeFirst(default=REAL_PAGE))
+    # A transport with no ceiling on its host waits (#1392), so the wait is refused for the time left alone.
+    transport = StandardLibraryHTTPTransport(
+        delay_seconds=100.0,
+        max_host_wait_seconds=float("inf"),
+        sleeper=lambda seconds: setattr(clock, "now", clock.now + seconds),
+    )
     artifact = _stage(
         clock,
         discovery_transport,
-        fetch_transport,
+        transport,
         min_host_interval_seconds=100.0,
     ).run(
         [CANDIDATE],
@@ -550,9 +568,18 @@ def test_host_rate_limit_wait_does_not_start_when_deadline_cannot_hold_it() -> N
         force_candidates=True,
     )
 
-    assert len(fetch_transport.calls) == 1
+    # The retry of the challenged page would wait 100 s with one second left: it is not
+    # sent and is named, and the candidate goes on to its next pages (#1392). Before the
+    # Web Door the candidate ended there as candidate_budget_exhausted after one request.
+    challenged = fetch_transport.requests[0]
+    assert fetch_transport.requests.count(challenged) == 1
     assert clock.now == 89.0
-    assert artifact.outcomes[0].reason_code == REASON_CANDIDATE_BUDGET_EXHAUSTED
+    outcome = artifact.outcomes[0]
+    # The candidate did not run out of time: its other pages grounded the description.
+    assert (outcome.outcome, outcome.reason_code) == (OUTCOME_GROUNDED, "")
+    assert [(item.canonical_url, item.reason_code) for item in outcome.rejected_source_reasons] == [
+        (challenged, REASON_HOST_WAIT_EXCEEDS_BUDGET)
+    ]
 
 
 def test_deadline_expiry_between_challenge_attempts_makes_no_second_request() -> None:

@@ -11,12 +11,14 @@ from typing import Any
 from autoscout.capture_bounds import CaptureWriteError
 from autoscout.helper_metadata import HelperMetadataError
 from autoscout.helper_metadata import load_helper_metadata
+from autoscout.page_category_allowlist import debug_metadata as page_category_debug
 from autoscout.partial_list import partial_list_marker
 from autoscout.ranking_freshness import FINGERPRINT_DEBUG_FIELD
 from autoscout.ranking_freshness import ranking_row_fingerprint
 from autoscout.ranking_freshness import ranking_undated_declared
 from autoscout.source_collectors.agent_backends import configured_extraction_response
 from autoscout.source_collectors.agent_mentions import agent_extraction_mentions_from_response
+from autoscout.source_collectors.agent_mentions import list_page_run_coverage_marker
 from autoscout.source_collectors.base import CollectorResult
 from autoscout.source_collectors.base import FreshnessReference
 from autoscout.source_collectors.base import _collector_error
@@ -27,6 +29,7 @@ from autoscout.source_collectors.base import capture_normalized_mentions
 from autoscout.source_collectors.base import collectors_pkg
 from autoscout.source_collectors.base import record_seen_index_items
 from autoscout.source_collectors.base import resolve_config_path
+from autoscout.source_collectors.base import retained_award_page
 from autoscout.source_collectors.base import seen_index_capture_has_no_rows
 from autoscout.source_collectors.base import validate_extraction_page_identity
 from autoscout.source_page_identity import ranking_rows
@@ -128,6 +131,16 @@ class AgentExtractionCollector:
                 },
             )
 
+        # Issue #1306: a page of a declared run that a live extraction left without a grounded book fails
+        # the source; books no grounded mention names are reported by name (#873).
+        shortfall = list_page_run_coverage_marker(
+            page_data,
+            source,
+            mentions,
+            collector_kind="agent-extraction",
+            debug_metadata=debug_metadata,
+            fail_bare_page=self.variant == "live",
+        )
         debug_metadata.update(record_seen_index_items(config_path, source, page_data, mentions, len(dropped), run_date))
         if source.get("capture_normalized_mentions_file"):
             capture_normalized_mentions(config_path, output_dir, source, mentions)
@@ -139,6 +152,8 @@ class AgentExtractionCollector:
                 "dropped_mention_count": len(dropped),
                 "drop_reasons": dropped,
                 **partial_list_marker(source, kept=len(mentions), dropped=len(dropped), gate_dropped=0),
+                **page_category_debug(str(page_data.get("html", "")), source, kept=len(mentions), dropped=dropped),
+                **shortfall,
             }
         )
         return CollectorResult(
@@ -205,6 +220,7 @@ def live_agent_extraction_inputs(
         run_date=run_date,
         freshness_reference=freshness_reference,
     )
+    page_data = retained_award_page(source, page_data, collector_kind="agent-extraction")
     if "kirkus_dropped_rows" in page_debug:
         # The Kirkus fetch already merged every coverage record, including a failed pass of the run date
         # that the page itself cannot show; the page's own record would overwrite that caveat (#873).

@@ -5,7 +5,6 @@ from datetime import date
 from pathlib import Path
 from urllib.request import Request
 
-import autoscout.source_collectors as collectors_module
 from autoscout.codex_workflow import finalize_codex_run
 from autoscout.codex_workflow import prepare_codex_extraction
 from autoscout.config import load_validated_config
@@ -15,6 +14,7 @@ from autoscout.source_collectors import COLLECTOR_REGISTRY
 from autoscout.weekly_workflow import _bind_worklist_to_operation
 from autoscout.weekly_workflow import _capture_is_current
 from autoscout.weekly_workflow import _operation_id
+from tests.door_fakes import DoorSeam
 from tests.fixtures import copy_fixture
 
 RUN_DATE = "2026-07-17"
@@ -140,7 +140,9 @@ def test_live_fixture_replay_persists_only_processed_guids_and_is_incremental(tm
     assert set(state) == {"source", "updated_at", "seen_guids"}
 
 
-def test_live_collection_fetches_rss_then_review_pages_at_the_http_boundary(tmp_path: Path, monkeypatch) -> None:
+def test_live_collection_fetches_rss_then_review_pages_at_the_http_boundary(
+    door_seam: DoorSeam, tmp_path: Path, monkeypatch
+) -> None:
     rss = (Path(__file__).parent / "fixtures/nonfiction-fr/rss-mixed.xml").read_text(encoding="utf-8")
     page_fixture = json.loads(
         (Path(__file__).parent / "fixtures/nonfiction-fr/review-pages-mixed.json").read_text(encoding="utf-8")
@@ -153,7 +155,7 @@ def test_live_collection_fetches_rss_then_review_pages_at_the_http_boundary(tmp_
             return _Response(url, rss)
         return _Response(url, page_fixture[url]["html"])
 
-    monkeypatch.setattr(collectors_module, "urlopen", fake_urlopen)
+    door_seam.opener(fake_urlopen)
     config_path = tmp_path / "config.json"
     config_path.write_text("{}", encoding="utf-8")
     source = _source(

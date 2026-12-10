@@ -348,13 +348,25 @@ def test_the_real_portfolio_on_2026_11_13() -> None:
     (#996) were rolled over to 2026 by hand, so none of them is due. The one
     finding is the Andrew Carnegie Medals: the 2027 longlist would have been
     published in October 2026, and only its official page can say whether it
-    was (ALA put the medals on hiatus after the 2026 edition).
+    was (ALA put the medals on hiatus after the 2026 edition). NPR Books We
+    Love 2026 (#1337) and Smithsonian Ten Best Science Books 2026 (#1338) are
+    configured for editions whose windows had not opened on this date, so the
+    audit asks to confirm their years.
     """
     verdicts = audit_annual_sources(_portfolio_sources(), today=TODAY)
     flagged = {v.source_name: v.reason for v in verdicts if v.needs_attention}
 
-    assert len(verdicts) == 15
-    assert flagged == {"Andrew Carnegie Medals for Excellence - Nonfiction 2026": REASON_NEWER_EDITION_EXPECTED}
+    # #1272: Shinsho Taisho 2026 joins; its 2027 edition is not due before February.
+    # #1303: Kirkus Best Nonfiction 2026 joins; its 2027 edition is not due before November 2027.
+    # #1337: NPR Books We Love 2026 joins. On this fixed date its 2026 release window (from 15 November)
+    # has not opened, so the audit asks the operator to confirm the configured edition year.
+    # #1338: Smithsonian Ten Best Science Books 2026 joins; its window also opens on 15 November.
+    assert len(verdicts) == 19
+    assert flagged == {
+        "Andrew Carnegie Medals for Excellence - Nonfiction 2026": REASON_NEWER_EDITION_EXPECTED,
+        "NPR Books We Love 2026": REASON_EDITION_YEAR_AHEAD,
+        "Smithsonian Ten Best Science Books 2026": REASON_EDITION_YEAR_AHEAD,
+    }
 
 
 def test_the_real_portfolio_passes_its_stable_landing_pages_as_current() -> None:

@@ -13,7 +13,10 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
+from autoscout.book_numbers import number_books
 from autoscout.candidate_identity import empty_alias_table
+from autoscout.pending_editor_rows import PendingRowsRewrittenAfterPublishing
+from autoscout.pending_editor_rows import pending_rows_after_consuming
 from autoscout.ranking_freshness import RankingFreshnessLedger
 from autoscout.state_store import Collection
 from autoscout.state_store import StateStore
@@ -86,6 +89,7 @@ def save_state(
     source_proposals: list[dict[str, Any]] | None = None,
     candidate_visibility: list[dict[str, Any]] | None = None,
     candidate_identity_aliases: dict[str, Any] | None = None,
+    read_pending: list[dict[str, Any]] | None = None,
 ) -> None:
     """Save a weekly run's state in one State Store transaction (see ``save_run_state``)."""
     if state_dir is None:
@@ -99,6 +103,7 @@ def save_state(
         source_proposals,
         candidate_visibility=candidate_visibility,
         candidate_identity_aliases=candidate_identity_aliases,
+        read_pending=read_pending,
     )
 
 
@@ -111,15 +116,34 @@ def save_run_state(
     source_proposals: list[dict[str, Any]] | None = None,
     candidate_visibility: list[dict[str, Any]] | None = None,
     candidate_identity_aliases: dict[str, Any] | None = None,
+    read_pending: list[dict[str, Any]] | None = None,
 ) -> None:
     """Save a weekly run's state in one State Store transaction.
 
-    Consumed editor rows are appended to the archive and the pending rows are
-    emptied. Visibility and the alias table are kept as stored when not given.
+    Consumed editor rows are appended to the archive. *read_pending* are the
+    pending rows the run read (by default the consumed rows); they are taken
+    off the pending rows, and a row staged after the run read them stays
+    pending for the next run (#1214). Visibility and the alias table are kept
+    as stored when not given.
     """
     if store is None:
         return
     with store.transaction():
+        # Checked before any write: rewritten pending rows refuse the whole
+        # save. The pipeline checked them before publishing its report; this
+        # is the final guard, reached after the report files were written.
+        remaining_pending = pending_rows_after_consuming(
+            store,
+            consumed_feedback if read_pending is None else read_pending,
+            PendingRowsRewrittenAfterPublishing,
+        )
+        # A book this run added to Candidate History gets its permanent number (#1246).
+        alias_table = (
+            candidate_identity_aliases
+            if candidate_identity_aliases is not None
+            else store.read(Collection.CANDIDATE_IDENTITY_ALIASES)
+        )
+        numbered = number_books(alias_table, candidate_history)
         store.replace(Collection.CANDIDATE_HISTORY, candidate_history)
         store.replace(Collection.EXCLUDED_CANDIDATE_HISTORY, excluded_candidate_history)
         store.replace(Collection.LATEST_SCOUTING_CANDIDATES, scouting_candidates)
@@ -133,6 +157,6 @@ def save_run_state(
             archive = store.read(Collection.ARCHIVED_EDITOR_ROWS)
             archive.extend(consumed_feedback)
             store.replace(Collection.ARCHIVED_EDITOR_ROWS, archive)
-        store.replace(Collection.PENDING_EDITOR_ROWS, [])
-        if candidate_identity_aliases is not None:
-            store.replace(Collection.CANDIDATE_IDENTITY_ALIASES, candidate_identity_aliases)
+        store.replace(Collection.PENDING_EDITOR_ROWS, remaining_pending)
+        if candidate_identity_aliases is not None or numbered:
+            store.replace(Collection.CANDIDATE_IDENTITY_ALIASES, alias_table)

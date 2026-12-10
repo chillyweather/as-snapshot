@@ -12,8 +12,11 @@ enforces (the operator documentation records them in full):
   (:func:`book_page_url`). The site's own search is never used.
 * Only «Idioma original» and the page count are read and kept, with the
   page URL as their source. No other page text is kept, logged or passed on.
-* At most one request per second (:data:`MIN_REQUEST_INTERVAL_SECONDS` is
-  wider than that).
+* At most one request per second: the lookup keeps the ``todostuslibros``
+  entry's delay of the Host Policy (``configs/host-policy.json``), wider
+  than that, from the end of one request to the next
+  (:func:`request_interval_seconds`), and every request goes through the Web
+  Door, which keeps the same delay and checks the entry's allowed paths.
 * A few dozen lookups a week and one first load of a few hundred titles:
   the ledger (:class:`PortalLedger`) caps the weekly lookups at
   :data:`WEEKLY_CEILING` over the last :data:`WEEKLY_WINDOW_DAYS` days and the
@@ -36,7 +39,6 @@ from __future__ import annotations
 
 import html
 import re
-import time
 import unicodedata
 from collections.abc import Callable
 from collections.abc import Collection
@@ -44,12 +46,17 @@ from collections.abc import Iterator
 from collections.abc import Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
+from dataclasses import field
 from datetime import date
 from datetime import timedelta
 from pathlib import Path
 from typing import Any
 from typing import Protocol
 
+from autoscout import elapsed_time
+from autoscout.host_policy import committed_policy
+from autoscout.isbn_completion import PageRefused
+from autoscout.isbn_completion import count_refusal
 from autoscout.isbn_completion import isbn13
 from autoscout.json_io import read_json
 from autoscout.json_io import write_json
@@ -78,12 +85,13 @@ WEEKLY_WINDOW_DAYS = 7
 # "One first load of a few hundred titles", counted over all time.
 FIRST_LOAD_CEILING = 500
 
-# CEGAL allows one request per second; the spacing keeps a margin.
-MIN_REQUEST_INTERVAL_SECONDS = 1.5
 REQUEST_TIMEOUT_SECONDS = 20.0
 MAX_RESPONSE_BYTES = 2_000_000
 # A portal that failed this many times in a row is not asked again in the pass.
 FAILURE_LIMIT = 3
+# A portal the Web Door refused this many times in a row is not asked again in the pass (#1392):
+# a refusal costs no time and no ceiling, so without this a refused host would be tried for every book.
+REFUSAL_LIMIT = 3
 
 _LABEL_MAX_LENGTH = 40
 _MAX_PAGE_COUNT = 20_000
@@ -421,6 +429,17 @@ class PortalLedger:
             self._write(state, today)
             return True
 
+    def release(self, isbn: str, mode: str, today: date) -> None:
+        """Give back a request of ``mode`` for ``isbn`` reserved ``today`` that was never sent (#1392)."""
+        entry = {"date": today.isoformat(), "mode": mode, "isbn": isbn13(isbn)}
+        with self._locked():
+            state = self._read()
+            for index in range(len(state.requests) - 1, -1, -1):
+                if state.requests[index] == entry:
+                    del state.requests[index]
+                    self._write(state, today)
+                    return
+
     def record(self, answer: PortalAnswer, today: date) -> None:
         """Keep the answer for its ISBN."""
         with self._locked():
@@ -451,9 +470,16 @@ class PortalFetch(Protocol):
         ...
 
 
-class LivePortalFetch:
-    """GET a book page with the bounded standard-library transport, never following another host.
+def request_interval_seconds() -> float:
+    """The spacing between two portal requests: the Host Policy entry's delay, never under CEGAL's one second."""
+    entry = committed_policy().entry_for_host(PORTAL_HOST)
+    return max(1.0, entry.min_delay_seconds if entry is not None else 0.0)
 
+
+class LivePortalFetch:
+    """GET a book page through the Web Door with the bounded standard-library transport, never following another host.
+
+    A page the door refuses raises :class:`~autoscout.isbn_completion.PageRefused`.
     The body is returned to the parser only; nothing here keeps or logs it.
     """
 
@@ -465,6 +491,8 @@ class LivePortalFetch:
     def __call__(self, url: str, *, timeout: float) -> tuple[int, str]:
         from urllib.error import HTTPError
 
+        from autoscout.grounded_description import WebDoorSkippedPage
+
         try:
             response = self._transport.request(
                 url,
@@ -472,6 +500,8 @@ class LivePortalFetch:
                 max_response_bytes=MAX_RESPONSE_BYTES,
                 allowed_hosts={PORTAL_HOST},
             )
+        except WebDoorSkippedPage as skipped:
+            raise PageRefused.of(skipped) from None
         except HTTPError as exc:
             status = int(exc.code or 0)
             exc.close()
@@ -496,6 +526,10 @@ class PortalStats:
     ceiling_reached: int = 0
     not_asked: int = 0
     ledger_unavailable: bool = False
+    # Requests the Web Door refused, by reason and Host Policy entry (#1392).
+    refused: dict[str, int] = field(default_factory=dict)
+    # Lookups not asked because the door refused the portal REFUSAL_LIMIT times in a row (#1392).
+    refused_stop: int = 0
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -508,6 +542,8 @@ class PortalStats:
             "ceiling_reached": self.ceiling_reached,
             "not_asked": self.not_asked,
             "ledger_unavailable": self.ledger_unavailable,
+            "refused": dict(sorted(self.refused.items())),
+            "refused_stop": self.refused_stop,
         }
 
 
@@ -526,9 +562,9 @@ class PortalLookup:
         *,
         mode: str,
         today: date,
-        monotonic: Callable[[], float] = time.monotonic,
-        sleeper: Callable[[float], None] = time.sleep,
-        interval_seconds: float = MIN_REQUEST_INTERVAL_SECONDS,
+        monotonic: Callable[[], float] = elapsed_time.monotonic,
+        sleeper: Callable[[float], None] = elapsed_time.sleep,
+        interval_seconds: float | None = None,
     ) -> None:
         if mode not in MODES:
             raise ValueError(f"unknown portal mode: {mode}")
@@ -539,9 +575,11 @@ class PortalLookup:
         self._fetch = fetch
         self._monotonic = monotonic
         self._sleeper = sleeper
-        self._interval = max(1.0, float(interval_seconds))
+        # The Host Policy's delay unless a caller gives its own, never under one second.
+        self._interval = max(1.0, float(request_interval_seconds() if interval_seconds is None else interval_seconds))
         self._last_request: float | None = None
         self._failures = 0
+        self._refusals = 0
         self._ceiling_reached = False
         self._answers: dict[str, PortalAnswer] | None = None
 
@@ -578,6 +616,9 @@ class PortalLookup:
         if self._failures >= FAILURE_LIMIT:
             self.stats.unavailable += 1
             return None
+        if self._refusals >= REFUSAL_LIMIT:
+            self.stats.refused_stop += 1
+            return None
         if self._ceiling_reached:
             self.stats.ceiling_reached += 1
             return None
@@ -591,10 +632,16 @@ class PortalLookup:
             self.stats.ledger_unavailable = True
             self._answers = None
             return None
-        self.stats.requests += 1
-        self._last_request = self._monotonic()
         timeout = min(REQUEST_TIMEOUT_SECONDS, max(0.1, deadline - self._monotonic()))
-        status, body = self._fetch(book_page_url(normalized), timeout=timeout)
+        try:
+            status, body = self._fetch(book_page_url(normalized), timeout=timeout)
+        except PageRefused as refusal:
+            self._refused(normalized, refusal)
+            return None
+        # The spacing counts from the end of the request, as the Web Door's pause does.
+        self._last_request = self._monotonic()
+        self.stats.requests += 1
+        self._refusals = 0
         answer: PortalAnswer | None = None
         if status == 404:
             answer = PortalAnswer(isbn=normalized, looked_up=self.today.isoformat(), has_page=False)
@@ -628,6 +675,26 @@ class PortalLookup:
             self.stats.no_page += 1
         return answer
 
+    def _refused(self, isbn: str, refusal: PageRefused) -> None:
+        """Name a lookup the Web Door refused: not a failure of the portal, and never an answer (#1392).
+
+        When nothing was sent the reservation is given back, so the ceilings
+        count only requests the portal received, and the portal's own pause is
+        not started: it counts from the end of the last request that was sent,
+        and ``_last_request`` is set only after one was.
+        """
+        count_refusal(self.stats.refused, refusal)
+        self._refusals += 1
+        if not refusal.nothing_sent:
+            self.stats.requests += 1
+            self._last_request = self._monotonic()
+            return
+        try:
+            self.ledger.release(isbn, self.mode, self.today)
+        except PortalLedgerError:
+            self.stats.ledger_unavailable = True
+            self._answers = None
+
     def _pace(self, deadline: float) -> None:
         if self._last_request is None:
             return
@@ -643,7 +710,6 @@ __all__ = [
     "BOOK_PAGE_URL",
     "FIRST_LOAD_CEILING",
     "LEDGER_FILENAME",
-    "MIN_REQUEST_INTERVAL_SECONDS",
     "MODE_FIRST_LOAD",
     "MODE_WEEKLY",
     "PORTAL_KEY",
@@ -663,4 +729,5 @@ __all__ = [
     "enabled",
     "language_code",
     "parse_book_page",
+    "request_interval_seconds",
 ]

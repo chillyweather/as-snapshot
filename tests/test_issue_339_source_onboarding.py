@@ -12,6 +12,8 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from built_once import copy_of_built
+from built_once import without_background_git_maintenance
 from state_store_support import seed_state
 from state_store_support import state_databases
 
@@ -119,11 +121,18 @@ def _git(repo: Path, *args: str) -> None:
 
 
 def _init_git(repo: Path) -> None:
-    _git(repo, "init", "-q")
-    _git(repo, "config", "user.name", "Test")
-    _git(repo, "config", "user.email", "test@example.test")
+    # The ``.git`` of ``git init`` and the two ``git config`` calls holds no
+    # path, so it is built once per process and copied (#1341).
+    copy_of_built(__name__ + "._init_git", _initialized_git, repo)
     _git(repo, "add", ".")
     _git(repo, "commit", "-qm", "initial")
+
+
+def _initialized_git(directory: Path) -> None:
+    _git(directory, "init", "-q")
+    without_background_git_maintenance(directory)
+    _git(directory, "config", "user.name", "Test")
+    _git(directory, "config", "user.email", "test@example.test")
 
 
 def _args(paths: dict[str, Path], *, include_run_date: bool = True) -> list[str]:

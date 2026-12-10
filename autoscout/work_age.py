@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import copy
 import json
+import re
 import time
 from collections.abc import Callable
 from collections.abc import Mapping
@@ -44,6 +45,8 @@ from autoscout.candidate_schema import CandidateIsbn
 from autoscout.isbn_completion import OPEN_LIBRARY_SEARCH_URL
 from autoscout.isbn_completion import BoundedPageGetter
 from autoscout.isbn_completion import PageGetter
+from autoscout.isbn_completion import PageRefused
+from autoscout.isbn_completion import count_refusal
 from autoscout.isbn_completion import isbn13
 from autoscout.json_io import read_json_or_default
 from autoscout.learned_field_completion import SCOPE_ALL
@@ -83,6 +86,17 @@ BASES = (BASIS_ORIGINAL_EDITION, BASIS_ISBN, BASIS_TITLE_AUTHOR)
 
 SOURCE_OPEN_LIBRARY = "open_library"
 
+# Probable-pair signals of two records whose found Work Ages name one
+# catalogue work (#1353). The second marks a pair that only the shared work
+# reports: no other probable-pair rule would list it, and the review keeps
+# its cards (``review_hiding.link_names_the_same_book``).
+SAME_CATALOGUE_WORK_SIGNAL = "same_catalogue_work"
+CATALOGUE_WORK_ONLY_SIGNAL = "catalogue_work_only"
+
+_WORKS_PATH = "/works/"
+# An Open Library work identifier as Open Library writes it, e.g. ``OL1968368W``.
+_WORK_ID = re.compile(r"OL[0-9]+W")
+
 WORK_AGE_KEYS = ("status", "first_publish_year", "edition_count", "basis", "source", "source_url", "lookup_date")
 
 # A book the catalogue does not know yet is asked again after this many days:
@@ -93,7 +107,7 @@ RETRY_AFTER_DAYS = 28
 STAGE_BUDGET_SECONDS = 600.0
 BACKFILL_BUDGET_SECONDS = 3600.0
 # Open Library asks unidentified clients for at most one request per second.
-# The getter keeps at least this spacing to openlibrary.org.
+# The getter declares this delay to the Web Door for openlibrary.org.
 MIN_REQUEST_INTERVAL_SECONDS = 2.0
 # After this many unavailable answers in a row the catalogue is taken to be
 # down or rate-limiting, and the pass stops asking it (as the library lookups
@@ -122,6 +136,19 @@ def _is_open_library_url(url: Any) -> bool:
     except ValueError:
         return False
     return parts.scheme == "https" and host == "openlibrary.org"
+
+
+def open_library_work_id(url: Any) -> str:
+    """The work identifier an Open Library work address names (``/works/OL<digits>W``), or ``""``.
+
+    Any other path after ``/works/`` (a search page, an edition identifier)
+    names no work.
+    """
+    if not isinstance(url, str) or not _is_open_library_url(url.strip()):
+        return ""
+    path = urlsplit(url.strip()).path.rstrip("/")
+    work_id = path.removeprefix(_WORKS_PATH)
+    return work_id if path.startswith(_WORKS_PATH) and _WORK_ID.fullmatch(work_id) else ""
 
 
 def build_work_age(
@@ -234,7 +261,7 @@ def match_work(docs: Sequence[Any], title: str, authors: Sequence[str]) -> tuple
         if not isinstance(doc, Mapping):
             continue
         key = doc.get("key")
-        if not isinstance(key, str) or not key.startswith("/works/"):
+        if not isinstance(key, str) or not key.startswith(_WORKS_PATH):
             continue
         titles = [doc.get("title"), *_edition_titles(doc)]
         if not title_and_author_agree(titles, doc.get("author_name"), title, authors):
@@ -300,7 +327,13 @@ def _docs(url: str, getter: PageGetter, deadline: float, monotonic: Callable[[],
     remaining = deadline - monotonic()
     if remaining <= 0:
         raise _BudgetExhausted
-    body = getter.get(url, timeout=remaining)
+    try:
+        body = getter.get(url, timeout=remaining)
+    except PageRefused as refusal:
+        if refusal.out_of_time:
+            # The host's wait did not fit in the time left: the budget ran out, as before #1392.
+            raise _BudgetExhausted from None
+        raise
     if body is None and monotonic() >= deadline:
         raise _BudgetExhausted
     try:
@@ -376,6 +409,9 @@ class CompletionReport:
     # Left unchecked because the catalogue stopped answering in this pass.
     skipped_catalogue_unavailable: int = 0
     budget_exhausted: int = 0
+    # Catalogue requests the Web Door refused or skipped, by reason and Host Policy entry (#1392);
+    # each is also one ``lookup_unavailable``.
+    refused: dict[str, int] = field(default_factory=dict)
     by_basis: dict[str, int] = field(default_factory=lambda: dict.fromkeys(BASES, 0))
     # Identity keys of the records this pass changed; only these are merged back.
     touched: set[str] = field(default_factory=set)
@@ -390,6 +426,7 @@ class CompletionReport:
             "lookup_unavailable": self.lookup_unavailable,
             "skipped_catalogue_unavailable": self.skipped_catalogue_unavailable,
             "budget_exhausted": self.budget_exhausted,
+            "refused": dict(sorted(self.refused.items())),
             "found_by_basis": dict(self.by_basis),
         }
 
@@ -440,6 +477,12 @@ def complete_work_age(
             report.budget_exhausted += 1
             block = None
         except _LookupUnavailable:
+            report.lookup_unavailable += 1
+            unavailable_in_a_row += 1
+            block = None
+        except PageRefused as refusal:
+            # The lookup failed by name (#1392): the record stays unchecked, as for no answer.
+            count_refusal(report.refused, refusal)
             report.lookup_unavailable += 1
             unavailable_in_a_row += 1
             block = None

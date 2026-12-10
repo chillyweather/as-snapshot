@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from collections.abc import Iterable
 from collections.abc import Mapping
 from collections.abc import Sequence
 from copy import deepcopy
@@ -18,14 +19,17 @@ from typing import Any
 
 from autoscout.autobiographical_context import AUTOBIOGRAPHICAL_NARRATIVE_CLASSIFICATIONS
 from autoscout.candidate_identity import KeyedHistory
+from autoscout.candidate_identity import aliased_candidate_id
 from autoscout.candidate_identity import assign_alias
 from autoscout.candidate_identity import assign_aliases
 from autoscout.candidate_identity import candidate_id_for
+from autoscout.candidate_identity import effective_candidate_id
 from autoscout.candidate_identity import empty_alias_table
 from autoscout.candidate_identity import ensure_alias_table
 from autoscout.candidate_identity import has_conflicting_aliases
 from autoscout.candidate_identity import resolve_candidate_id
 from autoscout.candidate_identity import resolve_history_match
+from autoscout.candidate_identity import resolve_linked_history_match
 from autoscout.candidate_schema import CandidateIsbn
 from autoscout.candidate_verification import apply_reentry_note
 from autoscout.candidate_verification import apply_russian_edition_verification
@@ -41,18 +45,23 @@ from autoscout.content_description import description_provenance_record
 from autoscout.content_description import has_nonfallback_description
 from autoscout.content_description import not_yet_published_date
 from autoscout.content_description import validate_content_description
+from autoscout.editor_decisions import apply_return_date
+from autoscout.editor_decisions import record_return_date
 from autoscout.editor_decisions import record_returned_decisions
 from autoscout.editor_feedback import EDITOR_STATUSES
-from autoscout.editorial_taste_profile import SOFT_PREFERENCE_RESULT_FIELDS
 from autoscout.editorial_taste_profile import active_hard_rules
 from autoscout.editorial_taste_profile import apply_soft_preferences
 from autoscout.editorial_taste_profile import editorial_taste_profile_effects
 from autoscout.editorial_taste_profile import hide_candidates_by_rules
-from autoscout.editorial_taste_profile import reapply_soft_preferences
+from autoscout.evidence_links import PerBookLinks
+from autoscout.evidence_links import note_other_reading
+from autoscout.evidence_links import preferred_reading
+from autoscout.evidence_links import source_list_urls as configured_list_urls
 from autoscout.exclusion_history import merge_exclusion_records
 from autoscout.feedback_dimensions import dimensions_from_record
 from autoscout.feedback_dimensions import dimensions_from_row
 from autoscout.feedback_finalization import attempt_finalization
+from autoscout.hidden_card_categories import category_hides
 from autoscout.identity import _match_isbn_pair
 from autoscout.identity import _match_shared_author_pair
 from autoscout.identity import mention_canonical_rank
@@ -62,6 +71,8 @@ from autoscout.identity import normalized_isbn
 from autoscout.identity import pick_canonical_mention
 from autoscout.json_io import read_json
 from autoscout.json_io import serialize_json
+from autoscout.pending_editor_rows import PendingRowsRewrittenBeforePublishing
+from autoscout.pending_editor_rows import pending_rows_after_consuming
 from autoscout.pipeline_identity import RunIdentity
 from autoscout.pipeline_identity import stamps_permit_short_circuit
 from autoscout.pipeline_path import PipelinePath
@@ -70,6 +81,9 @@ from autoscout.pm_publication import PM_RECHECK_DATE_FIELD
 from autoscout.pm_publication import cited_beyond_pm_deals
 from autoscout.pm_publication import is_pm_url
 from autoscout.pm_publication import pm_publication_recheck_date
+from autoscout.post_enrichment import hide_by_hard_rules
+from autoscout.post_enrichment import judge_soft_preferences
+from autoscout.post_enrichment import rescreen_visible_risk
 from autoscout.reporting import capture_ledger_from_workflow_log
 from autoscout.reporting import capture_source_outcome_counts
 from autoscout.reporting import major_warnings
@@ -125,7 +139,6 @@ from autoscout.scoring import signal_locator_text  # noqa: F401
 from autoscout.scoring import signal_strength_rank  # noqa: F401
 from autoscout.scoring import source_evidence  # noqa: F401
 from autoscout.scoring import work_identity_key  # noqa: F401
-from autoscout.scouting_candidates import VISIBLE_RISK_RESULT_FIELDS
 from autoscout.scouting_candidates import ScoutingCandidate
 from autoscout.scouting_candidates import append_source_evidence  # noqa: F401
 from autoscout.scouting_candidates import authoritative_exclusion_record
@@ -166,6 +179,7 @@ from autoscout.weekly_report import history_in_output_shards
 from autoscout.weekly_report import read_run_history
 from autoscout.weekly_report import write_run_history
 from autoscout.weekly_report_row import editor_row_from_candidate
+from autoscout.year_end_list import year_end_lists
 
 CandidateRecord = dict[str, Any] | ScoutingCandidate
 
@@ -387,8 +401,16 @@ def run_pipeline(
             return {
                 "pipeline_path": (PipelinePath.FEEDBACK_APPLIED if result == "applied" else PipelinePath.FEEDBACK_NOOP)
             }
+    refused: PendingRowsRewrittenBeforePublishing | None = None
     with report_store.transaction("pipeline"):
-        scouted = _run_pipeline(config_path, output_dir, state_dir, state_store, effective_date)
+        try:
+            scouted = _run_pipeline(config_path, output_dir, state_dir, state_store, effective_date)
+        except PendingRowsRewrittenBeforePublishing as error:
+            # No report file was written: the transaction closes as it opened,
+            # so the refused run does not block the next one (#1214).
+            refused = error
+    if refused is not None:
+        raise refused
     pipeline_path = PipelinePath.SCOUTED_WITH_FEEDBACK if pending_feedback_before_scout else PipelinePath.SCOUTED
     return {**(scouted or {}), "pipeline_path": pipeline_path}
 
@@ -423,6 +445,9 @@ def _run_pipeline(
     candidate_history_input = config.get("candidate_history", state["candidate_history"])
     candidate_history_input = _normalize_legacy_russian_history(candidate_history_input, run_date)
     excluded_history_input = config.get("excluded_candidate_history", state["excluded_candidate_history"])
+    # The pending rows as read now: only these are taken off when the run saves
+    # its state, so a row staged while the run works stays pending (#1214).
+    read_pending = deepcopy(state["pending_feedback"]) if isinstance(state["pending_feedback"], list) else []
     returned_editor_rows = list(config.get("returned_editor_rows", state["pending_feedback"]))
     russian_edition_checks = prepare_russian_edition_checks(
         config_path, output_dir, config.get("russian_edition_checks", []), run_date
@@ -440,6 +465,13 @@ def _run_pipeline(
     source_runs = source_collection.source_runs
     raw_candidate_count = source_collection.raw_candidate_count
 
+    # The pending rows read above must still be the first pending rows before
+    # the run publishes anything: rows rewritten while the sources were
+    # collected (an identity correction) refuse the run here, with the report
+    # and Candidate History untouched (#1214). A plain read, outside any
+    # transaction: ``save_run_state`` checks again inside its own, the final guard.
+    if state_store is not None:
+        pending_rows_after_consuming(state_store, read_pending, PendingRowsRewrittenBeforePublishing)
     report_store.write_json("source-mentions.json", source_mentions)
     report_store.write_json("report-qa.json", config.get("report_qa", {}))
     scouting_candidates, internal_exclusions = build_scouting_candidates(
@@ -451,6 +483,7 @@ def _run_pipeline(
         output_dir,
         candidate_history=candidate_history_input,
         candidate_identity_aliases=alias_table,
+        source_list_urls=configured_list_urls(sources),
     )
     candidate_history, proposed_corrections, memo_queue = apply_editor_feedback(
         scouting_candidates,
@@ -460,10 +493,13 @@ def _run_pipeline(
         candidate_identity_aliases=alias_table,
     )
     all_current_candidates = list(scouting_candidates)
+    # A watched book that a Year-End List names for the first time has changed (#1304).
+    year_end_list_names = frozenset(year_end_lists(sources))
     scouting_candidates, suppressed_candidates = suppress_candidates_without_material_change(
         scouting_candidates,
         candidate_history,
         candidate_identity_aliases=alias_table,
+        year_end_list_names=year_end_list_names,
     )
     taste_profile_candidates = list(scouting_candidates)
     scouting_candidates, hidden_by_rule = hide_candidates_by_rules(
@@ -477,7 +513,7 @@ def _run_pipeline(
         hidden_by_rule,
         soft_profile_effects,
     )
-    apply_update_delta_labels(scouting_candidates, candidate_history, alias_table)
+    apply_update_delta_labels(scouting_candidates, candidate_history, alias_table, year_end_list_names)
     scouting_candidates = sort_candidates_for_update_digest(scouting_candidates, candidate_history, alias_table)
     # The cap truncates after ranking, so it discards the lowest-ranked tail.
     row_cap_dropped_candidates: list[ScoutingCandidate] = []
@@ -614,13 +650,14 @@ def _run_pipeline(
         source_proposals,
         candidate_visibility=visibility_records,
         candidate_identity_aliases=alias_table,
+        read_pending=read_pending,
     )
     source_contributions = source_editor_facing_contributions(
         source_mentions, scouting_candidate_dicts, all_editor_rows
     )
     editor_facing_count = len(editor_rows)
     # The summary's cumulative counts follow the review, which withholds the
-    # cards of Hard Rules and withdrawn sources (#1025).
+    # cards of Hard Rules, withdrawn sources (#1025) and hidden categories (#1205).
     withdrawn_sources = withdrawn_source_names(sources if isinstance(sources, list) else [])
     _, cumulative_summary = assemble_cumulative_review(
         scouting_candidate_dicts,
@@ -633,6 +670,7 @@ def _run_pipeline(
         excluded_candidate_history=excluded_history_input,
         hard_rules=active_hard_rules(state["editorial_taste_profile"]),
         withdrawn_sources=withdrawn_sources,
+        category_hides=category_hides(sources if isinstance(sources, list) else []),
     )
     description_coverage = cumulative_summary["description_coverage"]
     source_run_summary = summarize_source_runs(run.get("status", "") for run in source_runs)
@@ -806,6 +844,44 @@ def refresh_post_enrichment_artifacts(
     candidates, soft_profile_effects = _reapply_soft_preferences_after_enrichment(
         output_dir, state_store, candidates, taste_profile
     )
+    result = refresh_derived_reports(
+        config_path,
+        output_dir,
+        state_store,
+        run_summary,
+        candidates,
+        taste_profile,
+        late_hidden_by_rule,
+        soft_profile_effects,
+        effective_date,
+    )
+    # Enrichment changes the snapshot and durable facts after the initial
+    # pipeline marker was written. Seal the successfully refreshed report so
+    # later feedback does not re-scout and overwrite its enriched evidence.
+    _refresh_feedback_marker(output_dir, state_store)
+    return result
+
+
+def refresh_derived_reports(
+    config_path: Path,
+    output_dir: Path,
+    state_store: StateStore | None,
+    run_summary: dict[str, Any],
+    candidates: list[dict[str, Any]],
+    taste_profile: dict[str, Any],
+    late_hidden_by_rule: list[dict[str, Any]],
+    soft_profile_effects: dict[str, dict[str, int]],
+    effective_date: str | None = None,
+) -> dict[str, Any]:
+    """Recompute the reports that depend on the final candidates from *candidates*, judging none of them.
+
+    *run_summary* is the run's summary as read; its counts are updated and it
+    is written back. *late_hidden_by_rule* are the hidden records its Hard
+    Rule effects do not count yet, and *soft_profile_effects* the Soft
+    Preference effects on *candidates*. Candidates, canonical state and the
+    feedback marker are left as they are, and repeating it writes the same.
+    """
+    report_store = WeeklyReportStore(output_dir)
     internal_exclusions = read_json(report_store.path("internal-exclusions.json"), default=[])
     if not isinstance(internal_exclusions, list):
         internal_exclusions = []
@@ -1053,10 +1129,6 @@ def refresh_post_enrichment_artifacts(
     }
     if trial_diagnostic is not None:
         result.update(trial_diagnostic)
-    # Enrichment changes the snapshot and durable facts after the initial
-    # pipeline marker was written. Seal the successfully refreshed report so
-    # later feedback does not re-scout and overwrite its enriched evidence.
-    _refresh_feedback_marker(output_dir, state_store)
     return result
 
 
@@ -1090,43 +1162,18 @@ def _rescreen_visible_risk_after_enrichment(
     never reach this point; they are not enriched, so their status comes
     from the same historical description as the stored verdict.
     """
-    stored_statuses = _stored_visible_risk_statuses(output_dir, state_store)
-    rescreened: dict[str, dict[str, Any]] = {}
-    labelled: dict[str, dict[str, Any]] = {}
-    material_changes: dict[str, dict[str, Any]] = {}
-    updated: list[dict[str, Any]] = []
-    for candidate in candidates:
-        entity = ScoutingCandidate(deepcopy(dict(candidate)))
-        if entity.rescreen_visible_risk():
-            identity_key = entity.identity_key()
-            rescreened[identity_key] = {name: entity.data.get(name) for name in VISIBLE_RISK_RESULT_FIELDS}
-            stored = stored_statuses.get(identity_key, "")
-            current = str(entity.data.get("visible_risk_status", ""))
-            if stored and current and current != stored and entity.data.get("update_delta") != "new":
-                reasons = [str(reason) for reason in entity.data.get("material_change_reasons") or []]
-                if VISIBLE_RISK_CHANGE_REASON not in reasons:
-                    reasons.append(VISIBLE_RISK_CHANGE_REASON)
-                entity.data["material_change_reasons"] = reasons
-                if entity.data.get("update_delta") != "upgraded":
-                    entity.data["update_delta"] = "changed"
-                labelled[identity_key] = {
-                    "material_change_reasons": reasons,
-                    "update_delta": entity.data["update_delta"],
-                }
-                if run_date:
-                    material_changes[identity_key] = {"last_material_change_date": run_date}
-        updated.append(entity.data)
-    if not rescreened:
+    rescreen = rescreen_visible_risk(candidates, _stored_visible_risk_statuses(output_dir, state_store), run_date)
+    if not rescreen.result_fields:
         return candidates
     _publish_candidate_field_updates(
         output_dir,
         state_store,
-        updated,
-        rescreened,
-        candidate_fields=labelled,
-        history_fields=material_changes,
+        rescreen.candidates,
+        rescreen.result_fields,
+        candidate_fields=rescreen.labels,
+        history_fields=rescreen.history_fields,
     )
-    return updated
+    return rescreen.candidates
 
 
 def _stored_visible_risk_statuses(output_dir: Path, state_store: StateStore | None) -> dict[str, str]:
@@ -1158,35 +1205,23 @@ def _reapply_hard_rules_after_enrichment(
     joins ``hidden-by-rule.json``, all as one bundle. Returns the remaining
     candidates and the hidden records this refresh added.
     """
-    _visible, hidden = hide_candidates_by_rules(
-        [ScoutingCandidate(deepcopy(dict(candidate))) for candidate in candidates], profile
-    )
-    if not hidden:
+    hides = hide_by_hard_rules(candidates, profile, run_date)
+    if not hides.hidden:
         return candidates, []
-    report_store = WeeklyReportStore(output_dir)
-    hidden_by_rule = read_json(report_store.path("hidden-by-rule.json"), default=[])
+    hidden_by_rule_path = WeeklyReportStore(output_dir).path("hidden-by-rule.json")
+    hidden_by_rule = read_json(hidden_by_rule_path, default=[])
     if not isinstance(hidden_by_rule, list):
         hidden_by_rule = []
-    hidden_keys = {str(record["identity_key"]) for record in hidden}
-    remaining = [candidate for candidate in candidates if str(candidate.get("identity_key", "")) not in hidden_keys]
-    history_marks = {
-        str(record["identity_key"]): {
-            "hidden_by_rule_id": str(record["hidden_by_rule_id"]),
-            "hidden_by_rule_reason": str(record["reason"]),
-            "last_hidden_by_rule_date": run_date,
-        }
-        for record in hidden
-    }
     _publish_candidate_field_updates(
         output_dir,
         state_store,
-        remaining,
+        hides.remaining,
         {},
-        history_fields=history_marks,
-        removed_from_latest=frozenset(hidden_keys),
-        extra_contents={report_store.path("hidden-by-rule.json"): [*hidden_by_rule, *hidden]},
+        history_fields=hides.history_marks,
+        removed_from_latest=frozenset(hides.history_marks),
+        extra_contents={hidden_by_rule_path: [*hidden_by_rule, *hides.hidden]},
     )
-    return remaining, hidden
+    return hides.remaining, hides.hidden
 
 
 def _reapply_soft_preferences_after_enrichment(
@@ -1204,20 +1239,10 @@ def _reapply_soft_preferences_after_enrichment(
     snapshot as one bundle; nothing is written when no candidate changed.
     Returns the candidates and the per-entry effects on them.
     """
-    entities = [ScoutingCandidate(deepcopy(dict(candidate))) for candidate in candidates]
-    effects = reapply_soft_preferences(entities, profile)
-    changed: dict[str, dict[str, Any]] = {}
-    updated: list[dict[str, Any]] = []
-    for candidate, entity in zip(candidates, entities, strict=True):
-        result = {name: entity.data.get(name) or "" for name in SOFT_PREFERENCE_RESULT_FIELDS}
-        if result == {name: candidate.get(name) or "" for name in SOFT_PREFERENCE_RESULT_FIELDS}:
-            updated.append(candidate)
-            continue
-        changed[entity.identity_key()] = result
-        updated.append({**candidate, **result})
-    if changed:
-        _publish_candidate_field_updates(output_dir, state_store, updated, changed)
-    return updated, effects
+    judged = judge_soft_preferences(candidates, profile)
+    if judged.result_fields:
+        _publish_candidate_field_updates(output_dir, state_store, judged.candidates, judged.result_fields)
+    return judged.candidates, judged.effects
 
 
 def _publish_candidate_field_updates(
@@ -1306,10 +1331,12 @@ def _publish_candidate_field_updates(
 def _group_mentions_by_identity(
     source_mentions: list[dict[str, Any]],
     run_date: str,
+    alias_table: dict[str, Any] | None = None,
+    history_ids: Mapping[str, set[str]] | None = None,
 ) -> tuple[list[dict[str, Any]], list[list[dict[str, Any]]]]:
     """Group source mentions into identity groups using exact identity edges.
 
-    Two-phase deterministic algorithm:
+    Three-phase deterministic algorithm:
 
     1. **ISBN phase** - all pairs sharing a nonblank ISBN are unioned with
        full transitivity.
@@ -1317,7 +1344,20 @@ def _group_mentions_by_identity(
     2. **Shared-author phase** - every non-ISBN pair satisfying the exact
        shared-author rule is unioned.  Connected components therefore retain
        the rule's natural transitivity, including overlapping contributor
-       sets and explicit combined-author mentions."""
+       sets and explicit combined-author mentions.  Two rows of one run that
+       share only a link stay apart (#434, #451): a page listing one title by
+       two authors lists two books.  The per-book link rule of Issue #1207
+       joins a row to Candidate History only.
+
+    3. **Merged-identity phase** - groups whose mentions' identity keys
+       have one stored durable Candidate ID are unioned (#1352).  A key's
+       stored ID is the one *alias_table* holds for it, redirects followed,
+       else the ID of the Candidate History record held under exactly that
+       key (*history_ids*): its ``candidate_id``, or for a legacy record
+       without one the ID derived from its key.  So a record's key is never
+       pulled under another record's ID.  No ID is derived from a key that
+       neither holds, or found through compatible authors.  A group whose mentions have two stored
+       IDs joins no other group; a mention without one blocks nothing."""
     valid_pairs: list[tuple[int, dict[str, Any]]] = []
     internal_exclusions: list[dict[str, Any]] = []
 
@@ -1378,6 +1418,24 @@ def _group_mentions_by_identity(
     for i, j in shared_author_edges:
         _union(i, j)
 
+    # ── Phase 3: union groups the alias table sends to one durable ID ──
+    if alias_table is not None:
+        stored_ids: dict[int, set[str]] = {}
+        for i in range(n):
+            mention_ids = _stored_durable_ids(valid_pairs[i][1], alias_table, history_ids or {})
+            if mention_ids:
+                stored_ids.setdefault(_find(i), set()).update(mention_ids)
+        # A group whose mentions the table already gives two IDs joins nothing.
+        first_root_by_id: dict[str, int] = {}
+        for root, ids in sorted(stored_ids.items()):
+            if len(ids) != 1:
+                continue
+            (durable_id,) = ids
+            if durable_id in first_root_by_id:
+                _union(first_root_by_id[durable_id], root)
+            else:
+                first_root_by_id[durable_id] = root
+
     # Collect groups: each is a list of (original_index, mention).
     groups_map: dict[int, list[tuple[int, dict[str, Any]]]] = {}
     for i in range(n):
@@ -1397,6 +1455,58 @@ def _group_mentions_by_identity(
     identity_groups = [pair[1] for pair in sorted_pairs]
 
     return internal_exclusions, identity_groups
+
+
+def _history_ids_by_key(
+    candidate_history: list[dict[str, Any]] | None, alias_table: dict[str, Any], *, derived: bool = True
+) -> dict[str, set[str]]:
+    """The durable ID of each Candidate History record by its identity key, redirects followed.
+
+    A record's ID is its ``candidate_id``, or for a legacy record without one the ID
+    derived from its key, as the reconciliation with Candidate History reads it (#1352).
+    Without *derived* a legacy record gives none.
+    """
+    ids: dict[str, set[str]] = {}
+    for record in candidate_history or []:
+        if not isinstance(record, dict):
+            continue
+        key = str(record.get("identity_key", "")).strip()
+        if not key:
+            continue
+        candidate_id = str(record.get("candidate_id", "")).strip() or (candidate_id_for(key) if derived else "")
+        if not candidate_id:
+            continue
+        ids.setdefault(key, set()).add(effective_candidate_id(candidate_id, alias_table))
+    return ids
+
+
+def _stored_durable_ids(
+    mention: dict[str, Any], alias_table: dict[str, Any], history_ids: Mapping[str, set[str]]
+) -> set[str]:
+    """The durable ID stored for *mention*'s identity key: the alias table's, else Candidate History's (#1352)."""
+    key = normalized_identity_key(mention)
+    aliased = aliased_candidate_id(key, alias_table)
+    return {aliased} if aliased is not None else set(history_ids.get(key, set()))
+
+
+def _group_durable_id(
+    group: list[dict[str, Any]],
+    alias_table: dict[str, Any],
+    history_ids: Mapping[str, set[str]],
+    recorded_ids: Mapping[str, set[str]],
+) -> str | None:
+    """The one durable ID stored for the keys of *group*'s mentions.
+
+    None when no mention has one, or when the mentions have two (#1352). None
+    also when only a legacy Candidate History record gives it (*recorded_ids*
+    omit such records): the reconciliation finds that record by its key, and an
+    ID carried onto the Candidate would match only a record that holds it.
+    """
+    ids = set().union(*(_stored_durable_ids(mention, alias_table, history_ids) for mention in group))
+    if len(ids) != 1:
+        return None
+    recorded = set().union(*(_stored_durable_ids(mention, alias_table, recorded_ids) for mention in group))
+    return next(iter(ids)) if ids <= recorded else None
 
 
 def _explicit_coauthor_bridge_mention(mentions: list[dict[str, Any]]) -> dict[str, Any] | None:
@@ -1481,6 +1591,7 @@ def _reconcile_with_history(
     candidates: list[ScoutingCandidate],
     candidate_history: list[dict[str, Any]],
     alias_table: dict[str, Any] | None = None,
+    list_urls: Iterable[str] = (),
 ) -> list[ScoutingCandidate]:
     """Reconcile current candidates to compatible historical identities.
 
@@ -1490,6 +1601,16 @@ def _reconcile_with_history(
     have exactly one current candidate match.  If several current candidates
     target one history identity, reconcile none — preserve each current
     identity and require guarded correction.
+
+    Only a row no ordinary rule resolves falls back to the per-book link rule
+    of Issue #1207, and only to a record no row of the run matches by alias,
+    ID, key or compatible authors. The stored authors are kept, unless that
+    link joined two author readings that disagree: then a reading that is not
+    the publisher's brand wins over one that is, else readings the link's slug
+    all name after the title are kept together, else the one it names wins (see
+    :func:`autoscout.evidence_links.preferred_reading`); an author not kept is
+    noted in this row's evidence note of the link's source.  *list_urls* are the
+    configured sources' list pages.
     """
     if not candidate_history:
         return candidates
@@ -1510,14 +1631,27 @@ def _reconcile_with_history(
     # up by identity rather than by comparing it with every record (#719).
     keyed_history = KeyedHistory.of(history_records)
     position_by_record = {id(record): index for index, record in enumerate(history_records)}
-    cand_matches: list[list[int]] = []
-    candidate_ids: list[str | None] = []
-    for candidate in candidates:
-        current_as_record = ScoutingCandidate.from_mapping(candidate).data
-        matched_record, current_id = resolve_history_match(current_as_record, keyed_history, alias_table)
-        candidate_ids.append(current_id)
-        position = position_by_record.get(id(matched_record)) if matched_record is not None else None
-        cand_matches.append([] if position is None else [position])
+    current_records = [ScoutingCandidate.from_mapping(candidate).data for candidate in candidates]
+    resolved = [resolve_history_match(current, keyed_history, alias_table) for current in current_records]
+    candidate_ids: list[str | None] = [current_id for _record, current_id in resolved]
+
+    # The per-book link fallback (Issue #1207): only for a row nothing
+    # resolved, and only to a record no row matched above, so a link never
+    # takes another row's ordinary match away.
+    links = PerBookLinks.of([*history_records, *current_records], list_urls)
+    ordinarily_matched = {id(record) for record, _id in resolved if record is not None}
+    linked = [False] * len(current_records)
+    for index, current in enumerate(current_records):
+        if resolved[index] != (None, None):
+            continue
+        resolved[index] = resolve_linked_history_match(
+            current, keyed_history, alias_table, links, unavailable=ordinarily_matched
+        )
+        candidate_ids[index] = resolved[index][1]
+        linked[index] = resolved[index][0] is not None
+    cand_matches: list[list[int]] = [
+        [] if (position := position_by_record.get(id(record))) is None else [position] for record, _id in resolved
+    ]
 
     # Count how many current candidates match each history record.
     hist_match_count: list[int] = [0] * len(history_records)
@@ -1542,11 +1676,25 @@ def _reconcile_with_history(
                 # Leave the current candidate untouched. A conflicting durable
                 # identity must never silently replace editor state.
                 continue
+        kept_reading: Mapping[str, Any] = hist
+        if linked[_ci]:
+            joining = links.shared(candidate.data, hist)
+            kept_reading = preferred_reading([hist, candidate.data], joining)
+            kept_authors = kept_reading["primary_authors"]
+            other_authors = [
+                author
+                for reading in (hist, candidate.data)
+                for author in reading["primary_authors"]
+                if author not in kept_authors
+            ]
+            note_other_reading(candidate.data.get("source_evidence", []), joining, other_authors)
         candidate.data["identity_key"] = history_key or current_key
         if tracking_enabled:
             candidate.data["candidate_id"] = durable_id
         candidate.data["title"] = str(hist.get("title", candidate.get("title", "")))
-        candidate.data["primary_authors"] = list(hist.get("primary_authors", candidate.get("primary_authors", [])))
+        candidate.data["primary_authors"] = list(
+            kept_reading.get("primary_authors", candidate.get("primary_authors", []))
+        )
         title_metadata = merge_title_metadata(hist, candidate.data)
         if title_metadata:
             candidate.data.update(title_metadata)
@@ -1586,10 +1734,20 @@ def build_scouting_candidates(
     output_dir: Path | None = None,
     candidate_history: list[dict[str, Any]] | None = None,
     candidate_identity_aliases: dict[str, Any] | None = None,
+    source_list_urls: Iterable[str] = (),
 ) -> tuple[list[ScoutingCandidate], list[dict[str, Any]]]:
+    """Build this run's Candidates from its source mentions and reconcile them with history.
+
+    *source_list_urls* are the configured sources' list pages: a link to one
+    of them never joins two author readings of a title (Issue #1207).
+    """
     alias_table = ensure_alias_table(candidate_identity_aliases)
     # ── Group mentions by identity (union-find with exact identity rules) ──
-    internal_exclusions, identity_groups = _group_mentions_by_identity(source_mentions, run_date)
+    history_ids = _history_ids_by_key(candidate_history, alias_table)
+    recorded_ids = _history_ids_by_key(candidate_history, alias_table, derived=False)
+    internal_exclusions, identity_groups = _group_mentions_by_identity(
+        source_mentions, run_date, alias_table, history_ids
+    )
 
     # ── Build candidates: canonical mention from each group, plus evidence ──
     scouting_candidates: list[ScoutingCandidate] = []
@@ -1597,6 +1755,10 @@ def build_scouting_candidates(
         canonical_mention = _explicit_coauthor_bridge_mention(group) or pick_canonical_mention(group)
         key = normalized_identity_key(canonical_mention)
         candidate = _build_candidate_from_mention_group(key, group)
+        group_id = _group_durable_id(group, alias_table, history_ids, recorded_ids)
+        if group_id is not None:
+            # The ID the group was joined by outlives a canonical mention under an unstored key (#1352).
+            candidate.data["candidate_id"] = group_id
         retailer_mentions = [mention for mention in group if mention.get("retailer_discovery") is True]
         classifications = {
             str(mention.get("narrative_classification", "")).strip().casefold() for mention in retailer_mentions
@@ -1630,7 +1792,9 @@ def build_scouting_candidates(
         _normalize_legacy_russian_history(candidate_history, run_date) if candidate_history is not None else []
     )
     if resolved_history:
-        scouting_candidates = _reconcile_with_history(scouting_candidates, resolved_history, alias_table)
+        scouting_candidates = _reconcile_with_history(
+            scouting_candidates, resolved_history, alias_table, source_list_urls
+        )
     for candidate in scouting_candidates:
         key = candidate.identity_key()
         candidate_id = resolve_candidate_id(candidate.data, alias_table)
@@ -1730,6 +1894,7 @@ def apply_update_delta_labels(
     candidates: Sequence[CandidateRecord],
     candidate_history: list[dict[str, Any]],
     candidate_identity_aliases: dict[str, Any] | None = None,
+    year_end_list_names: frozenset[str] = frozenset(),
 ) -> None:
     alias_table = ensure_alias_table(candidate_identity_aliases) if candidate_identity_aliases is not None else None
     resolver_table = _resolver_table(alias_table)
@@ -1740,7 +1905,7 @@ def apply_update_delta_labels(
         if history is None:
             candidate.data["update_delta"] = "new"
             continue
-        reasons = candidate.material_change_reasons(history)
+        reasons = candidate.material_change_reasons(history, year_end_list_names)
         upgraded_reasons = {"signal strength improved", "new independent signal family"}
         changed_reasons = {"Russian status changed", "Visible Risk status changed"}
         if priority_label_improved(
@@ -1900,7 +2065,7 @@ def apply_editor_feedback(
     }
     proposed_corrections: list[dict[str, Any]] = []
     memo_queue: list[dict[str, Any]] = []
-    decision_rows: dict[str, tuple[str, str, list[dict[str, Any]]]] = {}
+    decision_rows: dict[str, tuple[str, str, str | None, list[dict[str, Any]]]] = {}
 
     for row in returned_rows:
         identity_key = str(row.get("identity_key", row.get("Candidate ID", ""))).strip()
@@ -1941,8 +2106,13 @@ def apply_editor_feedback(
         # The decisions are logged once per record, after every row (issue #1053).
         decision_rows.setdefault(
             record_key,
-            (str(record.get("editor_status", "") or ""), str(record.get("editor_note", "") or ""), []),
-        )[2].append(row)
+            (
+                str(record.get("editor_status", "") or ""),
+                str(record.get("editor_note", "") or ""),
+                record_return_date(record),
+                [],
+            ),
+        )[3].append(row)
         editor_status = str(row.get("Editor Status", "")).strip()
         if editor_status in EDITOR_STATUSES:
             record["editor_status"] = editor_status
@@ -1952,6 +2122,8 @@ def apply_editor_feedback(
             record["editor_note"] = str(row.get("Editor Note", ""))
             if candidate is not None:
                 candidate.set_editor_note(record["editor_note"])
+        # The return date lives on Candidate History only (#1203).
+        apply_return_date(record, row)
         # Issue #678: structured dimensions are decision data and must
         # survive the full-pipeline consumption path, not just in-place
         # finalization. Both readers go through the shared row helper.
@@ -1979,12 +2151,12 @@ def apply_editor_feedback(
             proposed_corrections.extend(proposed_corrections_from_row(row, candidate))
         history_by_identity[record_key] = record
 
-    for record_key, (previous_status, previous_note, rows) in decision_rows.items():
-        record_returned_decisions(history_by_identity[record_key], previous_status, previous_note, rows)
+    for record_key, (previous_status, previous_note, previous_return_date, rows) in decision_rows.items():
+        record_returned_decisions(
+            history_by_identity[record_key], previous_status, previous_note, rows, previous_return_date
+        )
     return list(history_by_identity.values()), proposed_corrections, memo_queue
 
-
-VISIBLE_RISK_CHANGE_REASON = "Visible Risk status changed"
 
 # The Visible Risk verdict and the coverage that explains it travel together.
 VISIBLE_RISK_VERDICT_FIELDS = frozenset(
@@ -2272,6 +2444,7 @@ def suppress_candidates_without_material_change(
     candidates: Sequence[CandidateRecord],
     candidate_history: list[dict[str, Any]],
     candidate_identity_aliases: dict[str, Any] | None = None,
+    year_end_list_names: frozenset[str] = frozenset(),
 ) -> tuple[list[ScoutingCandidate], list[dict[str, str]]]:
     alias_table = ensure_alias_table(candidate_identity_aliases) if candidate_identity_aliases is not None else None
     resolver_table = _resolver_table(alias_table)
@@ -2282,7 +2455,7 @@ def suppress_candidates_without_material_change(
         candidate = ScoutingCandidate.from_mapping(candidate_record)
         history, _candidate_id = _resolve_history_for_candidate(candidate, keyed_history, alias_table, resolver_table)
         editor_status = str((history or {}).get("editor_status", ""))
-        reasons = material_change_reasons(candidate, history)
+        reasons = material_change_reasons(candidate, history, year_end_list_names)
         if editor_status in SUPPRESSING_EDITOR_STATUSES and not reasons:
             suppressed.append(
                 {
@@ -2299,8 +2472,10 @@ def suppress_candidates_without_material_change(
     return kept, suppressed
 
 
-def material_change_reasons(candidate: CandidateRecord, history: dict[str, Any] | None) -> list[str]:
-    return ScoutingCandidate.from_mapping(candidate).material_change_reasons(history)
+def material_change_reasons(
+    candidate: CandidateRecord, history: dict[str, Any] | None, year_end_list_names: frozenset[str] = frozenset()
+) -> list[str]:
+    return ScoutingCandidate.from_mapping(candidate).material_change_reasons(history, year_end_list_names)
 
 
 def proposed_corrections_from_row(row: dict[str, Any], candidate: CandidateRecord) -> list[dict[str, str]]:

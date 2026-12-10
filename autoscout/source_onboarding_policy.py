@@ -23,12 +23,32 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
+from autoscout.annual_edition import ANNUAL_EDITION_FIELD
+from autoscout.annual_edition import annual_cadence_error
+from autoscout.annual_edition import is_annual_source
+from autoscout.annual_edition import url_stability_kind
+from autoscout.annual_edition import validate_annual_edition_declaration
+from autoscout.award_list import FAMILY as AWARD_LIST_FAMILY
+from autoscout.award_list import ROW_FIELDS_FIELD as AWARD_ROW_FIELDS_FIELD
+from autoscout.award_list import annual_cadence_declaration_error as award_list_cadence_error
+from autoscout.award_list import normalized_row_fields
+from autoscout.config import source_alias_error
 from autoscout.json_io import read_json_or_default
+from autoscout.list_page_run import LIST_PAGE_RUN_DECLARATION_FIELDS
+from autoscout.list_page_run import ListPageRunError
+from autoscout.list_page_run import captured_pages
+from autoscout.list_page_run import list_page_run_declared
+from autoscout.list_page_run import onboarding_source
+from autoscout.list_page_run import validate_onboarding_list_page_run
+from autoscout.ranking_detail_route import foreign_page_allowance_error
 from autoscout.ranking_detail_route import ranking_detail_route_declared
+from autoscout.ranking_detail_route import validate_ranking_detail_route
 from autoscout.source_feasibility import FeasibilityVerdict
 from autoscout.source_feasibility import retained_summary_samples
+from autoscout.source_metadata import RANKING_FIELD_SPECS_BY_NAME
 from autoscout.source_metadata import RANKING_TABLE_FIELDS
 from autoscout.source_metadata import SOURCE_LAYOUT_FIELDS
+from autoscout.source_metadata import SOURCE_OBJECT_METADATA_FIELDS
 from autoscout.source_metadata import SOURCE_SCAFFOLD_OPTIONAL_METADATA_FIELDS
 from autoscout.source_metadata import SOURCE_SCAFFOLD_REQUIRED_METADATA_FIELDS
 from autoscout.source_onboarding_models import ConfigPaths
@@ -293,6 +313,14 @@ def build_metadata(
     for field in ("visible_title_selector", "entry_scope_selector"):
         if evidence.get(field):
             retained_declarations[field] = evidence[field]
+    # The probe and the operator may spell one row-fields selector two ways,
+    # " h4 " and "h4"; both sides are compared in one spelling (Issue #1279).
+    if AWARD_ROW_FIELDS_FIELD in retained_declarations:
+        retained_declarations[AWARD_ROW_FIELDS_FIELD] = normalized_row_fields(
+            retained_declarations[AWARD_ROW_FIELDS_FIELD]
+        )
+    if AWARD_ROW_FIELDS_FIELD in options:
+        options = {**options, AWARD_ROW_FIELDS_FIELD: normalized_row_fields(options[AWARD_ROW_FIELDS_FIELD])}
     for field, retained_value in retained_declarations.items():
         if field not in values and field not in options:
             values[field] = retained_value
@@ -300,9 +328,10 @@ def build_metadata(
             raise SourceOnboardingError(
                 "proposal", "metadata_mismatch", f"{field} does not match retained probe evidence"
             )
-    for field in (*SOURCE_LAYOUT_FIELDS, *RANKING_TABLE_FIELDS):
+    for field in (*SOURCE_LAYOUT_FIELDS, *RANKING_TABLE_FIELDS, *SOURCE_OBJECT_METADATA_FIELDS):
         if field in options:
             values[field] = options[field]
+    refuse_unusable_annual_edition(values)
     evidence_name = str(evidence.get("source_name") or evidence.get("name") or "").strip()
     if evidence_name and evidence_name != values["source_name"]:
         raise SourceOnboardingError("proposal", "metadata_mismatch", "source_name does not match retained evidence")
@@ -313,6 +342,17 @@ def build_metadata(
             raise SourceOnboardingError(
                 "proposal", "metadata_mismatch", f"ranking_evidence_url must be exactly {expected_evidence_url}"
             )
+        # The probe has not seen every option, so a route the confirmed run
+        # would refuse is refused before a confirmation token is made (#1281).
+        detail_route_error = validate_ranking_detail_route(values)
+    else:
+        detail_route_error = foreign_page_allowance_error(values)
+    if detail_route_error:
+        raise SourceOnboardingError("proposal", "metadata_invalid", detail_route_error)
+    # A page run the confirmed run would refuse stops the preview (Issue #1306).
+    list_page_error = validate_onboarding_list_page_run(values)
+    if list_page_error:
+        raise SourceOnboardingError("proposal", "metadata_invalid", list_page_error)
     if values["expected_page_heading"] != verdict.detected_heading:
         raise SourceOnboardingError(
             "proposal", "metadata_mismatch", "expected_page_heading does not match retained evidence"
@@ -326,7 +366,107 @@ def build_metadata(
         evidence_page = str(evidence.get("source_page", "")).strip()
         if normalize_source_identity(evidence_page) != normalize_source_identity(values["url"]):
             raise SourceOnboardingError("proposal", "metadata_mismatch", "source_page does not match the source URL")
+    refuse_incomplete_list_page_run_evidence(values, evidence)
     return values
+
+
+# The retained probe evidence of a declared page run does not hold the whole run (Issue #1306).
+REASON_LIST_PAGE_RUN_EVIDENCE_INCOMPLETE = "list_page_run_evidence_incomplete"
+
+
+# The failure detail that holds the probe command the next action names (Issue #1306).
+LIST_PAGE_REPROBE_ARGUMENTS_FIELD = "reprobe_arguments"
+LIST_PAGE_REPROBE_CAPTURE_DIRECTORY = "<capture-directory>"
+
+
+def list_page_reprobe_arguments(values: Mapping[str, Any]) -> list[str]:
+    """Return the probe command that retains the whole declared run of *values* (Issue #1306).
+
+    A fresh probe of a URL the ledger already holds needs ``--re-probe``,
+    and only ``--keep-captures`` retains the evidence the preview reads; the
+    run is declared with the same ``--list-page-*`` flags and values the
+    preview was given, each spelled by its field's own probe option, and
+    with the declared ``--entry-scope-selector`` whose rows the run reads
+    (Issue #1311).
+    """
+    arguments = [
+        "./scripts/add-source",
+        "probe",
+        "--url",
+        str(values.get("url", "")),
+        "--re-probe",
+        "--keep-captures",
+        LIST_PAGE_REPROBE_CAPTURE_DIRECTORY,
+    ]
+    for field in LIST_PAGE_RUN_DECLARATION_FIELDS:
+        if field in values:
+            arguments.extend([RANKING_FIELD_SPECS_BY_NAME[field].probe_option, str(values[field])])
+    entry_scope_selector = str(values.get("entry_scope_selector") or "").strip()
+    if entry_scope_selector:
+        arguments.extend(["--entry-scope-selector", entry_scope_selector])
+    return arguments
+
+
+def refuse_incomplete_list_page_run_evidence(values: Mapping[str, Any], evidence: Mapping[str, Any]) -> None:
+    """Refuse, before a confirmation token, a page run the retained probe evidence does not hold (Issue #1306).
+
+    The confirmed run builds its replay fixture from every page of the run,
+    so evidence probed without the ``--list-page-*`` flags (one page), or
+    with a cut or altered run, is refused here, with the run's own reason,
+    instead of after confirmation.
+    """
+    if not list_page_run_declared(values):
+        return
+    try:
+        captured_pages(evidence, onboarding_source(values))
+    except ListPageRunError as exc:
+        raise SourceOnboardingError(
+            "probe",
+            REASON_LIST_PAGE_RUN_EVIDENCE_INCOMPLETE,
+            f"retained probe evidence does not hold the declared list page run: {exc}",
+            details={LIST_PAGE_REPROBE_ARGUMENTS_FIELD: list_page_reprobe_arguments(values)},
+        ) from exc
+
+
+def refuse_unusable_annual_edition(values: Mapping[str, Any]) -> None:
+    """Refuse, before confirmation, an edition declaration the contracts would refuse (Issue #1293).
+
+    The confirmed run's source contract battery requires every annual source
+    to declare ``annual_edition`` (Issue #680), so an annual source without it
+    could only fail after the editor confirmed. Each refusal names one cause.
+    """
+    declared = ANNUAL_EDITION_FIELD in values
+    annual = is_annual_source(values)
+    if str(values.get("contract_family", "")).casefold() == AWARD_LIST_FAMILY:
+        # The scaffold refuses an award list that is not annual.
+        award_list_error = award_list_cadence_error(values)
+        if award_list_error:
+            raise SourceOnboardingError("proposal", "award_list_not_annual", award_list_error)
+    if annual:
+        # The rules the confirmed run's config load and contract battery apply.
+        cadence_error = source_alias_error(values, "refresh_cadence") or annual_cadence_error(values)
+        if cadence_error:
+            raise SourceOnboardingError("proposal", "annual_cadence_invalid", cadence_error)
+    if annual and not declared:
+        raise SourceOnboardingError(
+            "proposal",
+            "annual_edition_required",
+            "an annual check_frequency or refresh_cadence requires an annual_edition declaration",
+        )
+    if declared and not annual:
+        raise SourceOnboardingError(
+            "proposal",
+            "annual_edition_not_annual",
+            f"{ANNUAL_EDITION_FIELD} requires an annual check_frequency or refresh_cadence",
+        )
+    if annual:
+        try:
+            url_stability_kind(values)
+        except ValueError as exc:
+            raise SourceOnboardingError("proposal", "annual_url_stability_invalid", str(exc)) from exc
+    error = validate_annual_edition_declaration(values)
+    if error:
+        raise SourceOnboardingError("proposal", "annual_edition_invalid", error)
 
 
 def evidence_summary(evidence: Mapping[str, Any], verdict: FeasibilityVerdict) -> dict[str, Any]:

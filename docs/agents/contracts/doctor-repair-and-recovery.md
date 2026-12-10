@@ -15,12 +15,18 @@ When the editor asks why AutoScout is blocked or what can be done next
 The doctor command is **read-only**: it never writes weekly/editorial
 files, removes locks, fetches/pulls/commits/pushes, accesses the network,
 or invokes Codex or any model. No elevated/sandbox permission is needed
-for the default read-only check.
+for the default read-only check. The one network call is the
+informational Housedb access check (#1238): when Housedb is configured, one
+read-only GET with a short timeout adds a single «[внутренняя база]: …» line. That
+line never changes the verdict or exit code; without network access it
+reads as a tunnel problem, and it needs no permission request.
 
 The agent relays the result as a one-line Russian verdict followed by
 exactly one recommended action and one concise question when blocked.
 Repairs, resume execution, review regeneration, and Git publication are
 separate authorized steps — the doctor only diagnoses, it does not fix.
+
+Where the Amazon list configuration lies beside the weekly config, the doctor also shows the Amazon list pass (#1324): «Списки Amazon: последний сбор <date>, завершён.» and one line a list with its last good snapshot and its last failure's reason code. A missing history file is named by file name («Списки Amazon: файла истории history.sqlite3 на этой машине нет.»), never by path and without a claim of why; that never changes the verdict or exit code.
 
 The doctor also names the State Store backend in one line, and under SQLite a database that disagrees with its JSON export is one finding (`state-store-finding`) with exactly one recommended command; it creates and changes nothing on either backend (#1076).
 

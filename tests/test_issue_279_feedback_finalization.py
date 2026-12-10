@@ -20,13 +20,15 @@ from __future__ import annotations
 
 import csv
 import json
+import os
 import re
 import subprocess
-import sys
 import tempfile
 import unittest
 from pathlib import Path
 
+from built_once import copy_of_built
+from cli_support import run_cli
 from state_store_support import read_state
 from state_store_support import seed_state
 from state_store_support import state_snapshot
@@ -42,12 +44,7 @@ def _write_json(path: Path, data: object) -> None:
 
 
 def _run(*args: str) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
-        [sys.executable, "-m", "autoscout", *args],
-        check=False,
-        capture_output=True,
-        text=True,
-    )
+    return run_cli(*args)
 
 
 def _fixture_mention(
@@ -241,6 +238,25 @@ def _build_60_candidate_scenario(
     return config_path, output_dir, state_dir
 
 
+def _initial_run(base_dir: Path) -> None:
+    config_path, output_dir, state_dir = _build_60_candidate_scenario(base_dir)
+    _run("run-mvp", "--config", str(config_path), "--output-dir", str(output_dir), "--state-dir", str(state_dir))
+
+
+def _after_initial_run(base_dir: Path) -> tuple[Path, Path, Path]:
+    """The 60-candidate scenario after its first full ``run-mvp``: (config_path, output_dir, state_dir).
+
+    On the JSON backend every test gets a copy of one such run (#1341); the run
+    leaves no path of its directory in the tree. Under SQLite the state lives
+    in the test's own database, so each test runs it.
+    """
+    if os.environ.get("AUTOSCOUT_STATE_BACKEND", "json") == "json":
+        copy_of_built("test_issue_279:initial-run", _initial_run, base_dir)
+    else:
+        _initial_run(base_dir)
+    return base_dir / "config.json", base_dir / "output", base_dir / "state"
+
+
 def _snapshot_candidate_key_fields(candidates: list[dict]) -> list[dict]:
     """Extract key non-editor fields for comparison."""
     return [
@@ -337,12 +353,7 @@ class MixedDateFinalizationSkipsTests(unittest.TestCase):
         run run-mvp — finalization must not apply (marker absent, delta recomputed)."""
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
-            config_path, output_dir, state_dir = _build_60_candidate_scenario(base)
-
-            # Initial run
-            _run(
-                "run-mvp", "--config", str(config_path), "--output-dir", str(output_dir), "--state-dir", str(state_dir)
-            )
+            config_path, output_dir, state_dir = _after_initial_run(base)
 
             candidates = json.loads((output_dir / "scouting-candidates.json").read_text())
             new_candidate = next(c for c in candidates if c["update_delta"] == "new")
@@ -436,12 +447,7 @@ class ExactDeltaCountsTests(unittest.TestCase):
         run-summary, history dates, and candidate fields preserved."""
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
-            config_path, output_dir, state_dir = _build_60_candidate_scenario(base)
-
-            # Phase 1: Initial full pipeline run
-            _run(
-                "run-mvp", "--config", str(config_path), "--output-dir", str(output_dir), "--state-dir", str(state_dir)
-            )
+            config_path, output_dir, state_dir = _after_initial_run(base)
 
             # Capture EVERYTHING before finalization
             before_candidates = json.loads((output_dir / "scouting-candidates.json").read_text())
@@ -598,11 +604,7 @@ class SuccessiveFeedbackTests(unittest.TestCase):
         """Finalize feedback A, stage feedback B, finalize again — B consumed, both persist."""
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
-            config_path, output_dir, state_dir = _build_60_candidate_scenario(base)
-
-            _run(
-                "run-mvp", "--config", str(config_path), "--output-dir", str(output_dir), "--state-dir", str(state_dir)
-            )
+            config_path, output_dir, state_dir = _after_initial_run(base)
 
             candidates = json.loads((output_dir / "scouting-candidates.json").read_text())
             new_a = next(c for c in candidates if c["update_delta"] == "new")
@@ -682,11 +684,7 @@ class IdempotencyTests(unittest.TestCase):
     def test_second_pair_bytes_stable(self):
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
-            config_path, output_dir, state_dir = _build_60_candidate_scenario(base)
-
-            _run(
-                "run-mvp", "--config", str(config_path), "--output-dir", str(output_dir), "--state-dir", str(state_dir)
-            )
+            config_path, output_dir, state_dir = _after_initial_run(base)
 
             candidates = json.loads((output_dir / "scouting-candidates.json").read_text())
             new_candidate = next(c for c in candidates if c["update_delta"] == "new")
@@ -733,11 +731,8 @@ class IdempotencyTests(unittest.TestCase):
         """Second no-pending finalization must not append duplicate archive entries."""
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
-            config_path, output_dir, state_dir = _build_60_candidate_scenario(base)
+            config_path, output_dir, state_dir = _after_initial_run(base)
 
-            _run(
-                "run-mvp", "--config", str(config_path), "--output-dir", str(output_dir), "--state-dir", str(state_dir)
-            )
             candidates = json.loads((output_dir / "scouting-candidates.json").read_text())
             new_candidate = next(c for c in candidates if c["update_delta"] == "new")
 
@@ -772,11 +767,8 @@ class IdempotencyTests(unittest.TestCase):
         """Two separately staged identical rows → two archive entries."""
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
-            config_path, output_dir, state_dir = _build_60_candidate_scenario(base)
+            config_path, output_dir, state_dir = _after_initial_run(base)
 
-            _run(
-                "run-mvp", "--config", str(config_path), "--output-dir", str(output_dir), "--state-dir", str(state_dir)
-            )
             candidates = json.loads((output_dir / "scouting-candidates.json").read_text())
             new_candidate = next(c for c in candidates if c["update_delta"] == "new")
             ik = new_candidate["identity_key"]
@@ -815,11 +807,8 @@ class StateGuardTests(unittest.TestCase):
         (observable: marker replaces / source-mentions re-written)."""
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
-            config_path, output_dir, state_dir = _build_60_candidate_scenario(base)
+            config_path, output_dir, state_dir = _after_initial_run(base)
 
-            _run(
-                "run-mvp", "--config", str(config_path), "--output-dir", str(output_dir), "--state-dir", str(state_dir)
-            )
             candidates = json.loads((output_dir / "scouting-candidates.json").read_text())
             new_candidate = next(c for c in candidates if c["update_delta"] == "new")
 
@@ -887,11 +876,8 @@ class StateGuardTests(unittest.TestCase):
         """After finalization + visibility change, full pipeline re-runs."""
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
-            config_path, output_dir, state_dir = _build_60_candidate_scenario(base)
+            config_path, output_dir, state_dir = _after_initial_run(base)
 
-            _run(
-                "run-mvp", "--config", str(config_path), "--output-dir", str(output_dir), "--state-dir", str(state_dir)
-            )
             candidates = json.loads((output_dir / "scouting-candidates.json").read_text())
             new_candidate = next(c for c in candidates if c["update_delta"] == "new")
 
@@ -953,11 +939,8 @@ class StateGuardTests(unittest.TestCase):
         """
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
-            config_path, output_dir, state_dir = _build_60_candidate_scenario(base)
+            config_path, output_dir, state_dir = _after_initial_run(base)
 
-            _run(
-                "run-mvp", "--config", str(config_path), "--output-dir", str(output_dir), "--state-dir", str(state_dir)
-            )
             candidates = json.loads((output_dir / "scouting-candidates.json").read_text())
             new_candidate = next(c for c in candidates if c["update_delta"] == "new")
 
@@ -1102,11 +1085,8 @@ class StateGuardTests(unittest.TestCase):
         """
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
-            config_path, output_dir, state_dir = _build_60_candidate_scenario(base)
+            config_path, output_dir, state_dir = _after_initial_run(base)
 
-            _run(
-                "run-mvp", "--config", str(config_path), "--output-dir", str(output_dir), "--state-dir", str(state_dir)
-            )
             candidates = json.loads((output_dir / "scouting-candidates.json").read_text())
             new_candidate = next(c for c in candidates if c["update_delta"] == "new")
 
@@ -1206,11 +1186,8 @@ class EditorCsvPreservationTests(unittest.TestCase):
         in-place finalization must not resurrect the hidden row."""
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
-            config_path, output_dir, state_dir = _build_60_candidate_scenario(base)
+            config_path, output_dir, state_dir = _after_initial_run(base)
 
-            _run(
-                "run-mvp", "--config", str(config_path), "--output-dir", str(output_dir), "--state-dir", str(state_dir)
-            )
             candidates = json.loads((output_dir / "scouting-candidates.json").read_text())
 
             # Pick two candidates: one to hide, one to give feedback
@@ -1285,11 +1262,8 @@ class EditorCsvPreservationTests(unittest.TestCase):
         """
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
-            config_path, output_dir, state_dir = _build_60_candidate_scenario(base)
+            config_path, output_dir, state_dir = _after_initial_run(base)
 
-            _run(
-                "run-mvp", "--config", str(config_path), "--output-dir", str(output_dir), "--state-dir", str(state_dir)
-            )
             candidates = json.loads((output_dir / "scouting-candidates.json").read_text())
 
             # Pick three candidates with different deltas
@@ -1454,12 +1428,9 @@ class EditorCsvMalformedSkipsTests(unittest.TestCase):
         every tracked file is byte-identical to its pre-call snapshot."""
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
-            config_path, output_dir, state_dir = _build_60_candidate_scenario(base)
+            config_path, output_dir, state_dir = _after_initial_run(base)
             run_date = json.loads(config_path.read_text())["run_date"]
 
-            _run(
-                "run-mvp", "--config", str(config_path), "--output-dir", str(output_dir), "--state-dir", str(state_dir)
-            )
             candidates = json.loads((output_dir / "scouting-candidates.json").read_text())
             new_candidate = next(c for c in candidates if c["update_delta"] == "new")
 
@@ -1510,12 +1481,9 @@ class EditorCsvMalformedSkipsTests(unittest.TestCase):
         every tracked file is byte-identical to its pre-call snapshot."""
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
-            config_path, output_dir, state_dir = _build_60_candidate_scenario(base)
+            config_path, output_dir, state_dir = _after_initial_run(base)
             run_date = json.loads(config_path.read_text())["run_date"]
 
-            _run(
-                "run-mvp", "--config", str(config_path), "--output-dir", str(output_dir), "--state-dir", str(state_dir)
-            )
             candidates = json.loads((output_dir / "scouting-candidates.json").read_text())
             new_candidate = next(c for c in candidates if c["update_delta"] == "new")
 
@@ -1566,11 +1534,8 @@ class PipelineBoundaryTests(unittest.TestCase):
     def test_run_mvp_does_not_render_html_on_finalization(self):
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
-            config_path, output_dir, state_dir = _build_60_candidate_scenario(base)
+            config_path, output_dir, state_dir = _after_initial_run(base)
 
-            _run(
-                "run-mvp", "--config", str(config_path), "--output-dir", str(output_dir), "--state-dir", str(state_dir)
-            )
             html_path = output_dir / "weekly-review.html"
             if html_path.exists():
                 html_path.unlink()
@@ -1606,11 +1571,7 @@ class RunDateMismatchTests(unittest.TestCase):
     def test_different_run_date_triggers_full_pipeline(self):
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
-            config_path, output_dir, state_dir = _build_60_candidate_scenario(base)
-
-            _run(
-                "run-mvp", "--config", str(config_path), "--output-dir", str(output_dir), "--state-dir", str(state_dir)
-            )
+            config_path, output_dir, state_dir = _after_initial_run(base)
 
             config2_path = base / "config2.json"
             config2 = json.loads(config_path.read_text())
@@ -1654,11 +1615,8 @@ class FactualCorrectionFallthroughTests(unittest.TestCase):
     def test_pending_with_title_column_falls_through(self):
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
-            config_path, output_dir, state_dir = _build_60_candidate_scenario(base)
+            config_path, output_dir, state_dir = _after_initial_run(base)
 
-            _run(
-                "run-mvp", "--config", str(config_path), "--output-dir", str(output_dir), "--state-dir", str(state_dir)
-            )
             candidates = json.loads((output_dir / "scouting-candidates.json").read_text())
             new_candidate = next(c for c in candidates if c["update_delta"] == "new")
 
@@ -1680,11 +1638,8 @@ class CandidateHistoryUpdateTests(unittest.TestCase):
     def test_history_and_latest_scouting_updated(self):
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
-            config_path, output_dir, state_dir = _build_60_candidate_scenario(base)
+            config_path, output_dir, state_dir = _after_initial_run(base)
 
-            _run(
-                "run-mvp", "--config", str(config_path), "--output-dir", str(output_dir), "--state-dir", str(state_dir)
-            )
             candidates = json.loads((output_dir / "scouting-candidates.json").read_text())
             new_candidate = next(c for c in candidates if c["update_delta"] == "new")
             ik = new_candidate["identity_key"]
@@ -1723,11 +1678,8 @@ class CandidateHistoryUpdateTests(unittest.TestCase):
         """Write-back must not reorder state history or latest-candidates."""
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
-            config_path, output_dir, state_dir = _build_60_candidate_scenario(base)
+            config_path, output_dir, state_dir = _after_initial_run(base)
 
-            _run(
-                "run-mvp", "--config", str(config_path), "--output-dir", str(output_dir), "--state-dir", str(state_dir)
-            )
             candidates = json.loads((output_dir / "scouting-candidates.json").read_text())
             new_candidate = next(c for c in candidates if c["update_delta"] == "new")
 
@@ -1771,11 +1723,8 @@ class NewStaysNewInRenderTests(unittest.TestCase):
     def test_new_lifecycle_in_csv_and_html(self):
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
-            config_path, output_dir, state_dir = _build_60_candidate_scenario(base)
+            config_path, output_dir, state_dir = _after_initial_run(base)
 
-            _run(
-                "run-mvp", "--config", str(config_path), "--output-dir", str(output_dir), "--state-dir", str(state_dir)
-            )
             candidates = json.loads((output_dir / "scouting-candidates.json").read_text())
             new_candidate = next(c for c in candidates if c["update_delta"] == "new")
 
@@ -1816,11 +1765,8 @@ class RenderAfterFinalizationTests(unittest.TestCase):
     def test_explicit_render_after_finalization(self):
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
-            config_path, output_dir, state_dir = _build_60_candidate_scenario(base)
+            config_path, output_dir, state_dir = _after_initial_run(base)
 
-            _run(
-                "run-mvp", "--config", str(config_path), "--output-dir", str(output_dir), "--state-dir", str(state_dir)
-            )
             candidates = json.loads((output_dir / "scouting-candidates.json").read_text())
             new_candidate = next(c for c in candidates if c["update_delta"] == "new")
 
@@ -1850,11 +1796,8 @@ class RenderAfterFinalizationTests(unittest.TestCase):
     def test_markdown_review_mentions_8_new(self):
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
-            config_path, output_dir, state_dir = _build_60_candidate_scenario(base)
+            config_path, output_dir, state_dir = _after_initial_run(base)
 
-            _run(
-                "run-mvp", "--config", str(config_path), "--output-dir", str(output_dir), "--state-dir", str(state_dir)
-            )
             candidates = json.loads((output_dir / "scouting-candidates.json").read_text())
             for i, c in enumerate(candidates):
                 if c["update_delta"] == "new" and i < 3:
@@ -1884,11 +1827,8 @@ class ArchiveDeterministicTests(unittest.TestCase):
     def test_archive_sorted_by_identity_key(self):
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
-            config_path, output_dir, state_dir = _build_60_candidate_scenario(base)
+            config_path, output_dir, state_dir = _after_initial_run(base)
 
-            _run(
-                "run-mvp", "--config", str(config_path), "--output-dir", str(output_dir), "--state-dir", str(state_dir)
-            )
             candidates = json.loads((output_dir / "scouting-candidates.json").read_text())
             new_a = next(c for c in candidates if c["update_delta"] == "new")
             new_b = next(

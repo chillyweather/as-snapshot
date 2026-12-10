@@ -161,7 +161,11 @@ def test_every_active_annual_source_declares_valid_annual_metadata() -> None:
     """#680 criterion 1: a future annual source cannot be added without it."""
     annual = [s for s in _portfolio_sources() if is_active_source(dict(s)) and is_annual_source(s)]
 
-    assert len(annual) == 15
+    # #1272: Shinsho Taisho 2026 joins.
+    # #1303: Kirkus Best Nonfiction 2026 joins.
+    # #1337: NPR Books We Love 2026 joins.
+    # #1338: Smithsonian Ten Best Science Books 2026 joins.
+    assert len(annual) == 19
     for source in annual:
         assert_annual_source_metadata(source)
 

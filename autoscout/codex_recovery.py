@@ -32,11 +32,13 @@ from contextlib import nullcontext
 from dataclasses import dataclass
 from dataclasses import field
 from dataclasses import replace
+from datetime import date
 from enum import Enum
 from pathlib import Path
 from typing import Any
 from typing import Protocol
 
+from autoscout import elapsed_time
 from autoscout.bookmarks_contract import BOOKMARKS_SOURCE_NAME
 from autoscout.bookmarks_contract import BOOKMARKS_SOURCE_URL
 from autoscout.bookmarks_contract import is_bookmarks_source_identity
@@ -44,11 +46,13 @@ from autoscout.bounded_workers import CancellationToken
 from autoscout.bounded_workers import DaemonFuture
 from autoscout.bounded_workers import DaemonThreadPool
 from autoscout.codex_features import EXTRACTION_DISABLED_FEATURES
+from autoscout.codex_model_pin import OPENCODE_GO_BACKEND
 from autoscout.codex_model_pin import CodexModelPin
 from autoscout.codex_model_pin import load_extraction_model_pin
 from autoscout.codex_workflow import applied_capture_runtime_budget
 from autoscout.codex_workflow import prepare_codex_extraction
 from autoscout.extraction_completeness import capture_has_listing_rows
+from autoscout.extraction_completeness import code_extraction_violation
 from autoscout.extraction_completeness import extractor_empty_reason
 from autoscout.extraction_round import ExtractionRoundCompletion
 from autoscout.extraction_round import ExtractionRoundContext
@@ -57,19 +61,28 @@ from autoscout.helper_metadata import HELPER_METADATA_FIELDS
 from autoscout.helper_metadata import validate_helper_metadata
 from autoscout.json_io import read_json
 from autoscout.json_io import write_json
+from autoscout.list_page_run import captured_pages
+from autoscout.list_page_run import configured_source_url
+from autoscout.list_page_run import list_page_entries
+from autoscout.list_page_run import list_page_run_declared
 from autoscout.model_client import ClaudeApiClient
 from autoscout.model_client import CodexCliClient
+from autoscout.model_client import ModelBackendError
 from autoscout.model_client import ModelCallResult
 from autoscout.model_client import ModelCallStatus
 from autoscout.model_client import ModelFailure
 from autoscout.model_client import ModelRequest
+from autoscout.model_client import OpenCodeCliClient
 from autoscout.model_client import PriorExchange
+from autoscout.model_client import TapedModelCall
+from autoscout.model_client import codex_cli_result
 from autoscout.model_client import model_client_for
 from autoscout.nuevoslibros_frontlist import NO_RECENT_CARD_REASON
 from autoscout.progress_snapshot import ProgressSnapshotFailureRecorder
 from autoscout.progress_snapshot import ProgressSnapshotPresentation
 from autoscout.progress_snapshot import ProgressSnapshotWriter
 from autoscout.ranking_author_policy import work_item_author_exempt
+from autoscout.ranking_contributors import ranking_contributors_declared
 from autoscout.runtime_budget import CAPTURE_RUNTIME_BUDGET_SECONDS
 from autoscout.runtime_budget import CAPTURE_SOURCE_RETRY_TIMEOUT_SECONDS
 from autoscout.runtime_budget import CAPTURE_SOURCE_TIMEOUT_SECONDS
@@ -82,6 +95,8 @@ from autoscout.secret_redaction import redact_secrets
 from autoscout.source_collectors import NON_ENGLISH_STRICT_CHART_SEARCH_TRANSLATION_RULE
 from autoscout.source_collectors import contract_family
 from autoscout.source_collectors import normalized_candidate_category
+from autoscout.source_collectors.row_families import ROW_FAMILIES
+from autoscout.source_collectors.row_families import RowFamily
 from autoscout.source_contribution import should_retry_empty_extraction
 from autoscout.source_language import requires_english_helper_fields
 
@@ -121,6 +136,23 @@ RESUME_MARKER_FILE = "codex-workflow-resume.json"
 # this leaves room for that and for the thinking before it, and at Haiku's
 # speed the call still ends well inside the attempt's bound.
 EXTRACTION_MAX_OUTPUT_TOKENS = 32_000
+# The same cap on OpenCode Go (Issue #1065).  DeepSeek V4.1 Flash at effort
+# high spent 32,000 tokens on reasoning before finishing a 41-row list whose
+# answer is about 10,000 tokens, and the answer was cut.  At its measured
+# speed of about 100 tokens a second, 48,000 tokens take about 480 seconds:
+# inside qualification's 600-second attempt bound and the weekly run's
+# 1,800-second one (CODEX_ABSOLUTE_CEILING_SECONDS).  A larger cap would turn
+# a cut answer into a timeout.  The model's own limit on Go is 384,000.
+OPENCODE_GO_EXTRACTION_MAX_OUTPUT_TOKENS = 48_000
+
+
+def extraction_max_output_tokens(backend: str) -> int:
+    """The answer cap of one extraction call on *backend*; the Codex CLI ignores it."""
+    if backend == OPENCODE_GO_BACKEND:
+        return OPENCODE_GO_EXTRACTION_MAX_OUTPUT_TOKENS
+    return EXTRACTION_MAX_OUTPUT_TOKENS
+
+
 # Claude API failures a retry of the same source cannot cure.
 _PERMANENT_API_FAILURES = frozenset(
     {ModelFailure.KEY_REJECTED, ModelFailure.MODEL_UNAVAILABLE, ModelFailure.USAGE_LIMIT, ModelFailure.BAD_REQUEST}
@@ -804,18 +836,67 @@ def _nuevoslibros_batch_captures(capture_bytes: bytes, source: dict[str, Any]) -
     ]
 
 
+def list_page_batch_captures(capture_bytes: bytes, source: dict[str, Any]) -> list[bytes]:
+    """Split the capture of a declared page run into one capture per page, in page order (Issue #1306).
+
+    Each page keeps the capture's own fields, with its own ``source_page`` and
+    ``html``, so the extractor reads one page of about ten books per call and
+    no page is cut by the model's input or output bound. Raises ValueError
+    for a capture that does not hold the declared run.
+    """
+    page = json.loads(capture_bytes)
+    if not isinstance(page, dict):
+        raise ValueError("list page run capture is not a JSON object")
+    return [json.dumps(captured, ensure_ascii=False).encode("utf-8") for captured in captured_pages(page, source)]
+
+
+def list_page_run_answer(
+    payloads: list[dict[str, Any]], capture_bytes: bytes, source: dict[str, Any], item: Mapping[str, Any]
+) -> tuple[dict[str, Any], str]:
+    """Merge the page answers of a declared run and give the diagnostic that refuses the merge, or ``""`` (#1306).
+
+    Each row keeps the page it was read from, so grounding reads that page,
+    and a row naming one of the run's numbered page URLs as ``source_url``
+    carries the configured URL. The merge keeps the first row of each
+    evidence URL; it is then grounded as the collector grounds it, and a
+    retained page none of whose book links yields a grounded row is named,
+    so the attempt fails and is retried instead of publishing the list
+    without that page's books (#873).
+    """
+    from autoscout.source_collectors.codex_extraction import list_page_run_page_failure
+
+    page = json.loads(capture_bytes)
+    pages = captured_pages(page, source)
+    tagged: list[dict[str, Any]] = []
+    for number, payload in enumerate(payloads, start=1):
+        entries = list_page_entries(_answer_entries(payload), number)
+        for entry in entries:
+            if isinstance(entry, dict) and "source_url" in entry:
+                configured = configured_source_url(str(entry.get("source_url") or ""), pages)
+                if configured is not None:
+                    entry["source_url"] = configured
+        tagged.append({**payload, "entries" if "entries" in payload else "mentions": entries})
+    answer = _merge_batch_answers(tagged, item)
+    run_date = str(page.get("reference_date") or "").strip() or date.today().isoformat()
+    return answer, list_page_run_page_failure(page, answer, source, run_date)
+
+
 ENVELOPE_FIELDS = ("source_name", "source_url", "operation_id", "capture_sha256")
 
 
 def _merge_batch_answers(answers: list[dict[str, Any]], item: Mapping[str, Any]) -> dict[str, Any]:
-    """Merge the answers of one NuevosLibros attempt, keeping the first of each evidence URL (#993).
+    """Merge the answers of one batched attempt, keeping the first of each evidence URL (#993, #1306).
 
     The envelope is the work item's, so no batch's copy of it can disagree.
+    The merged rows go under the key the artifact gate reads first
+    (``entries`` before ``mentions``), and the other alias is dropped, so
+    no reader of the artifact finds the first batch's stale rows.
     """
     merged = dict(answers[0])
     merged.pop("empty_reason", None)
     merged.update({field_name: str(item.get(field_name, "")) for field_name in ENVELOPE_FIELDS})
     key = "entries" if "entries" in merged else "mentions"
+    merged.pop("mentions" if key == "entries" else "entries", None)
     seen: set[str] = set()
     entries: list[Any] = []
     for answer in answers:
@@ -828,6 +909,51 @@ def _merge_batch_answers(answers: list[dict[str, Any]], item: Mapping[str, Any])
             entries.append(entry)
     merged[key] = entries
     return merged
+
+
+# What the supervision of a Codex process observes that decides the attempt (#1365): why a timeout
+# stopped it, the session an empty answer's follow-up resumes, and the evidence of the attempt.
+_SUPERVISION_DEFAULTS: dict[str, Any] = {
+    "boundary_reason": None,
+    "codex_session_id": "",
+    "rollout_path": "",
+    "no_progress_quiet_seconds": None,
+    "progress_event_counts": {},
+    "unrecognized_event_counts": {},
+    "progress_tail": (),
+}
+SUPERVISION_FIELDS = tuple(_SUPERVISION_DEFAULTS)
+
+
+def _supervised_outcome(result: ModelCallResult, command: list[str], timeout: float) -> tuple[int, str]:
+    """What the supervised Codex run returned, or raised, for a call that ended as *result* (#1363).
+
+    The mirror of how ``_run_taped_codex`` records it: a timeout raised as
+    ``TimeoutExpired``, a failed start as its error, anything else as its
+    exit code and stderr.
+    """
+    if result.status is ModelCallStatus.TIMEOUT:
+        raise subprocess.TimeoutExpired(command, timeout)
+    if result.status is ModelCallStatus.NOT_STARTED and result.spawn_error is not None:
+        raise result.spawn_error
+    return int(result.returncode or 0), result.stderr
+
+
+def _extraction_client(pin: CodexModelPin) -> CodexCliClient | ClaudeApiClient:
+    """The client extraction runs on; the pin never puts extraction on the OpenCode CLI (Issue #1065)."""
+    client = model_client_for(pin)
+    if isinstance(client, OpenCodeCliClient):
+        raise ModelBackendError(f"extraction cannot run on {client.backend}")
+    return client
+
+
+def _code_extraction_family(item: Mapping[str, Any]) -> RowFamily | None:
+    """The row family of a work item whose extraction code builds, or None for a model extraction."""
+    metadata = item.get("source_metadata")
+    if not isinstance(metadata, dict):
+        return None
+    family = ROW_FAMILIES.get(contract_family(metadata))
+    return family if family is not None and family.extraction_entries is not None else None
 
 
 class CodexCliExtractionAgent:
@@ -937,7 +1063,7 @@ class CodexCliExtractionAgent:
         rollout_path = str(getattr(self._telemetry, "rollout_path", ""))
         first_started = getattr(self._telemetry, "subprocess_started_at", None)
         first_counts = dict(getattr(self._telemetry, "progress_event_counts", {}))
-        client = model_client_for(self.model_pin)
+        client = _extraction_client(self.model_pin)
         # The Claude API keeps no session: its follow-up resends the first
         # request and the answer it got (Issue #1149).
         first_request = getattr(self._telemetry, "api_request", None)
@@ -953,7 +1079,7 @@ class CodexCliExtractionAgent:
             reasoning_effort=self.model_pin.reasoning_effort,
             disabled_features=EXTRACTION_DISABLED_FEATURES,
             resume_session_id=session_id,
-            max_output_tokens=EXTRACTION_MAX_OUTPUT_TOKENS,
+            max_output_tokens=extraction_max_output_tokens(self.model_pin.backend),
             follows=None if first_request is None else PriorExchange(first_request, _read_text(response_path)),
             purpose="extraction_followup",
         )
@@ -961,9 +1087,7 @@ class CodexCliExtractionAgent:
         answer_bytes: bytes | None = None
         try:
             if isinstance(client, CodexCliClient):
-                returncode, _stderr = self._run_codex(
-                    client.command(request), isolated, followup_path, remaining_seconds
-                )
+                returncode, _stderr = self._run_taped_codex(client, request, isolated, followup_path, remaining_seconds)
             else:
                 answered = self._call_api(client, request, remaining_seconds).status is ModelCallStatus.ANSWERED
                 returncode = 0 if answered else 1
@@ -1177,6 +1301,9 @@ class CodexCliExtractionAgent:
         bounded_timeout = min(float(self._timeout_seconds), timeout_seconds)
         if bounded_timeout <= 0:
             return ExtractionAttempt(ExtractionStatus.TIMEOUT, False, diagnostic="portfolio_budget_exhausted")
+        code_extraction = _code_extraction_family(item)
+        if code_extraction is not None:
+            return self._write_code_extraction_artifact(item, capture_path, artifact_path, code_extraction)
         with tempfile.TemporaryDirectory(prefix="autoscout-codex-") as temporary:
             isolated = Path(temporary)
             capture_bytes = capture_path.read_bytes()
@@ -1194,10 +1321,32 @@ class CodexCliExtractionAgent:
                     return ExtractionAttempt(
                         ExtractionStatus.UNAVAILABLE, False, diagnostic="frontlist_model_input_invalid_or_over_budget"
                     )
+            if isinstance(source_metadata, dict) and ranking_contributors_declared(source_metadata):
+                from autoscout.source_collectors.agent_model_input import clean_ranking_capture
+
+                # The retained capture keeps the raw rows; the extractor gets the clean ones (Issue #1277).
+                try:
+                    source = {**source_metadata, "url": item.get("source_url") or source_metadata.get("url")}
+                    page = clean_ranking_capture(json.loads(capture_bytes), source)
+                    capture_bytes = json.dumps(page, ensure_ascii=False).encode("utf-8")
+                except (ValueError, TypeError):
+                    return ExtractionAttempt(
+                        ExtractionStatus.UNAVAILABLE, False, diagnostic="ranking_contributor_rows_invalid"
+                    )
             nuevoslibros = isinstance(source_metadata, dict) and (
                 contract_family(source_metadata) == "nuevoslibros-frontlist"
             )
-            if isinstance(source_metadata, dict) and nuevoslibros:
+            # Issue #1306: a declared exact-book-list page run is extracted one captured page per call.
+            list_run = isinstance(source_metadata, dict) and list_page_run_declared(source_metadata)
+            if isinstance(source_metadata, dict) and list_run:
+                try:
+                    source = {**source_metadata, "url": item.get("source_url") or source_metadata.get("url")}
+                    captures = list_page_batch_captures(capture_bytes, source)
+                except (ValueError, TypeError):
+                    return ExtractionAttempt(
+                        ExtractionStatus.UNAVAILABLE, False, diagnostic="list_page_run_capture_invalid"
+                    )
+            elif isinstance(source_metadata, dict) and nuevoslibros:
                 from autoscout.source_collectors.base import CollectorRunError
 
                 try:
@@ -1216,8 +1365,9 @@ class CodexCliExtractionAgent:
             span = _AttemptSpan()
             attempt_started = self._clock()
             answers: list[tuple[dict[str, Any], bytes]] = []
+            batched = nuevoslibros or list_run
             for index, batch_capture in enumerate(captures):
-                if nuevoslibros:
+                if batched:
                     batch_dir = isolated / f"batch-{index + 1:03d}"
                     batch_dir.mkdir()
                 else:
@@ -1232,13 +1382,29 @@ class CodexCliExtractionAgent:
                             span, ExtractionStatus.TIMEOUT, False, diagnostic="codex_absolute_ceiling"
                         )
                 failure, payload, response_bytes = self._run_batch_call(
-                    item, batch_dir, batch_capture, timeout, span, expect_entries=nuevoslibros
+                    item, batch_dir, batch_capture, timeout, span, expect_entries=batched
                 )
                 if failure is not None:
                     return failure
                 assert payload is not None and response_bytes is not None
                 answers.append((payload, response_bytes))
-            if nuevoslibros:
+            if list_run:
+                answer, page_failure = list_page_run_answer(
+                    [payload for payload, _ in answers],
+                    capture_bytes,
+                    {**source, "name": str(item.get("source_name") or source.get("name") or "")},
+                    item,
+                )
+                if page_failure:
+                    return self._span_attempt(
+                        span,
+                        ExtractionStatus.INVALID_OUTPUT,
+                        True,
+                        exit_code=span.returncode,
+                        diagnostic=page_failure,
+                        output_bytes=sum(len(response_bytes) for _, response_bytes in answers),
+                    )
+            elif batched:
                 answer = _merge_batch_answers([payload for payload, _ in answers], item)
             else:
                 answer = answers[0][0]
@@ -1251,6 +1417,48 @@ class CodexCliExtractionAgent:
                 exit_code=span.returncode,
                 output_bytes=sum(len(response_bytes) for _, response_bytes in answers),
             )
+
+    def _write_code_extraction_artifact(
+        self, item: dict[str, Any], capture_path: Path, artifact_path: Path, family: RowFamily
+    ) -> ExtractionAttempt:
+        """Write the artifact of a family whose extraction is built by code from its capture (#1337).
+
+        No model is asked: the entries are the capture's validated rows. A
+        capture the family refuses produces no artifact and is reported by its
+        reason code.
+        """
+        metadata = item.get("source_metadata")
+        source = {
+            **(metadata if isinstance(metadata, dict) else {}),
+            "url": item.get("source_url") or (metadata or {}).get("url"),
+            "name": item.get("source_name", ""),
+        }
+        try:
+            capture = json.loads(capture_path.read_bytes())
+            if not isinstance(capture, dict) or family.extraction_entries is None:
+                raise ValueError("code extraction capture is not an object")
+            entries = family.extraction_entries(capture, source)
+        except family.error as exc:
+            return ExtractionAttempt(
+                ExtractionStatus.INVALID_OUTPUT, False, diagnostic=str(getattr(exc, "reason_code", "")) or str(exc)
+            )
+        except (OSError, ValueError, TypeError):
+            return ExtractionAttempt(ExtractionStatus.UNAVAILABLE, False, diagnostic="code_extraction_capture_invalid")
+        payload: dict[str, Any] = {
+            "source_name": str(item.get("source_name", "")),
+            "source_url": str(item.get("source_url", "")),
+            "operation_id": str(item.get("operation_id", "")),
+            "capture_sha256": str(item.get("capture_sha256", "")),
+            "entries": entries,
+        }
+        stamp_host_operation_id(payload, item)
+        write_json(artifact_path, payload)
+        return ExtractionAttempt(
+            ExtractionStatus.PRODUCED,
+            True,
+            output_bytes=artifact_path.stat().st_size,
+            prompt_characters=0,
+        )
 
     def _write_no_recent_card_artifact(self, item: dict[str, Any], artifact_path: Path) -> ExtractionAttempt:
         """Write the empty artifact of a NuevosLibros capture with no card in the window (#993)."""
@@ -1322,8 +1530,65 @@ class CodexCliExtractionAgent:
             diagnosis=diagnosis,
         )
 
+    def _run_taped_codex(
+        self, client: CodexCliClient, request: ModelRequest, isolated: Path, response_path: Path, timeout: float
+    ) -> tuple[int, str]:
+        """``_run_codex`` for *request*, recorded on an open Run Tape as the client's ``run`` would record it (#1362).
+
+        A timeout or a start that failed is recorded as the result ``run``
+        returns for it, and raised on as before; any other exception is
+        recorded as the failure it is (#1365) and raised on unchanged. What
+        the supervision observed of the call (:data:`SUPERVISION_FIELDS`: the
+        session an empty answer's follow-up resumes, why a timeout stopped
+        the process) is kept with the answer. While a Night Replay answers
+        model calls (#1363), no process starts: the recorded result comes
+        back with what the night's supervision observed, a recorded timeout,
+        failed start or other failure raised as it was.
+        """
+        taped = TapedModelCall(client.backend, request)
+        replayed = taped.replayed()
+        if replayed is not None:
+            self._restore_supervision(taped.replayed_supervision)
+            return _supervised_outcome(replayed, client.command(request), timeout)
+        try:
+            returncode, stderr = self._run_codex(client.command(request), isolated, response_path, timeout)
+        except subprocess.TimeoutExpired:
+            taped.finish(ModelCallResult(ModelCallStatus.TIMEOUT), supervision=self._supervision())
+            raise
+        except OSError as exc:
+            taped.finish(ModelCallResult(ModelCallStatus.NOT_STARTED, spawn_error=exc), supervision=self._supervision())
+            raise
+        except BaseException as exc:
+            taped.raised(exc)
+            raise
+        if taped.active:
+            taped.finish(codex_cli_result(request, returncode, "", stderr), supervision=self._supervision())
+        return returncode, stderr
+
+    def _supervision(self) -> dict[str, Any]:
+        """What this thread's supervision of the last Codex process observed, as a Run Tape keeps it (#1365)."""
+        observed = {name: getattr(self._telemetry, name, None) for name in SUPERVISION_FIELDS}
+        observed["progress_tail"] = [dict(record) for record in observed.get("progress_tail") or ()]
+        return observed
+
+    def _restore_supervision(self, observed: Mapping[str, Any] | None) -> None:
+        """Leave on this thread's telemetry what the night's supervision observed of the call (#1365)."""
+        for name in SUPERVISION_FIELDS:
+            value = (observed or {}).get(name, _SUPERVISION_DEFAULTS[name])
+            if name == "progress_tail":
+                value = tuple(dict(record) for record in value or ())
+            elif isinstance(value, dict):
+                value = dict(value)
+            setattr(self._telemetry, name, value)
+
     def _codex_batch_call(
-        self, command: list[str], batch_dir: Path, response_path: Path, timeout: float, span: _AttemptSpan
+        self,
+        client: CodexCliClient,
+        request: ModelRequest,
+        batch_dir: Path,
+        response_path: Path,
+        timeout: float,
+        span: _AttemptSpan,
     ) -> tuple[ExtractionAttempt | None, int]:
         """Run one Codex call; return the attempt it failed as, or ``None`` and its exit code.
 
@@ -1331,7 +1596,7 @@ class CodexCliExtractionAgent:
         attempt span; the caller closes the call and binds it.
         """
         try:
-            returncode, stderr_str = self._run_codex(command, batch_dir, response_path, timeout)
+            returncode, stderr_str = self._run_taped_codex(client, request, batch_dir, response_path, timeout)
         except subprocess.TimeoutExpired:
             raw_boundary_reason = getattr(self._telemetry, "boundary_reason", None)
             boundary_reason = str(raw_boundary_reason) if raw_boundary_reason is not None else None
@@ -1363,7 +1628,7 @@ class CodexCliExtractionAgent:
         return None, returncode
 
     def _call_api(self, client: ClaudeApiClient, request: ModelRequest, timeout: float) -> ModelCallResult:
-        """Run one Claude API call with the telemetry a Codex call keeps (Issue #1149).
+        """Run one call on an API backend with the telemetry a Codex call keeps (Issues #1149, #1065).
 
         A non-streaming request reports no progress while it runs, so the
         no-progress lease has nothing to renew it: the call's own deadline is
@@ -1399,7 +1664,7 @@ class CodexCliExtractionAgent:
     def _api_batch_call(
         self, client: ClaudeApiClient, request: ModelRequest, timeout: float, span: _AttemptSpan
     ) -> tuple[ExtractionAttempt | None, int]:
-        """Run one Claude API call; return the attempt it failed as, or ``None`` when it answered.
+        """Run one API backend call; return the attempt it failed as, or ``None`` when it answered.
 
         A refused or unsent call is ``UNAVAILABLE`` and names its failure,
         so a source the backend may not receive (``pw_text_not_permitted``)
@@ -1440,8 +1705,9 @@ class CodexCliExtractionAgent:
     ) -> tuple[ExtractionAttempt | None, dict[str, Any] | None, bytes | None]:
         """Run one Codex call over one capture; return its answer, or the attempt that failed.
 
-        ``expect_entries`` is set for NuevosLibros batches: each holds cards, so
-        an answer without entries is a failed extraction, never a silent empty one.
+        ``expect_entries`` is set for NuevosLibros batches and for the pages of a
+        declared exact-book-list run (Issue #1306): each holds books, so an
+        answer without entries is a failed extraction, never a silent empty one.
         """
         (batch_dir / "capture.json").write_bytes(capture_bytes)
         response_path = batch_dir / "response.json"
@@ -1455,7 +1721,7 @@ class CodexCliExtractionAgent:
         self._telemetry.no_progress_quiet_seconds = None
         self._telemetry.empty_answer_followup = ""
 
-        client = model_client_for(self.model_pin)
+        client = _extraction_client(self.model_pin)
         request = ModelRequest(
             prompt=prompt,
             response_path=response_path,
@@ -1471,13 +1737,11 @@ class CodexCliExtractionAgent:
             disabled_features=EXTRACTION_DISABLED_FEATURES,
             # The Claude API backend sends the capture in the request.
             input_files=("capture.json",),
-            max_output_tokens=EXTRACTION_MAX_OUTPUT_TOKENS,
+            max_output_tokens=extraction_max_output_tokens(self.model_pin.backend),
             purpose="extraction",
         )
         if isinstance(client, CodexCliClient):
-            failed, returncode = self._codex_batch_call(
-                client.command(request), batch_dir, response_path, timeout, span
-            )
+            failed, returncode = self._codex_batch_call(client, request, batch_dir, response_path, timeout, span)
         else:
             failed, returncode = self._api_batch_call(client, request, timeout, span)
         if failed is not None:
@@ -2667,12 +2931,12 @@ class ProductionCodexCaptureAdapter:
 
     def __init__(
         self,
-        monotonic: Any = time.monotonic,
+        monotonic: Any = elapsed_time.monotonic,
         *,
         runtime_budget_seconds: float | None = None,
         per_source_timeout_seconds: float = CAPTURE_SOURCE_TIMEOUT_SECONDS,
         retry_source_timeout_seconds: float = CAPTURE_SOURCE_RETRY_TIMEOUT_SECONDS,
-        sleep: Any = time.sleep,
+        sleep: Any = elapsed_time.sleep,
         progress_snapshot_failure_recorder: ProgressSnapshotFailureRecorder | None = None,
     ) -> None:
         if (runtime_budget_seconds is not None and runtime_budget_seconds <= 0) or per_source_timeout_seconds <= 0:
@@ -2764,7 +3028,7 @@ class ProductionCodexAdapter:
         agent: ExtractionAgent | None = None,
         *,
         monotonic: Callable[[], float] = time.monotonic,
-        sleeper: Any = time.sleep,
+        sleeper: Any = elapsed_time.sleep,
         runtime_budget_seconds: float = PORTFOLIO_RUNTIME_BUDGET_SECONDS,
         max_attempts: int = MAX_EXTRACTION_RETRIES,
         per_attempt_timeout_seconds: float = CODEX_ABSOLUTE_CEILING_SECONDS,
@@ -3899,11 +4163,16 @@ class ProductionCodexAdapter:
         snapshot.final(result, states, self._monotonic())
         return _assemble_extraction_result(result, len(items))
 
-    def validate_extraction_artifact(self, path: Path, item: dict[str, Any], capture_path: Path | None = None) -> bool:
-        """Validate a staged artifact without publishing or changing resume state."""
-        return self._validate_extraction_artifact(path, item, capture_path)
+    @staticmethod
+    def validate_extraction_artifact(path: Path, item: dict[str, Any], capture_path: Path | None = None) -> bool:
+        """Validate a staged artifact without publishing or changing resume state.
 
-    def _validate_extraction_artifact(self, path: Path, item: dict[str, Any], capture_path: Path | None = None) -> bool:
+        Static, so evidence can be read without an agent and its model pin (#1245).
+        """
+        return ProductionCodexAdapter._validate_extraction_artifact(path, item, capture_path)
+
+    @staticmethod
+    def _validate_extraction_artifact(path: Path, item: dict[str, Any], capture_path: Path | None = None) -> bool:
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
         except (json.JSONDecodeError, OSError):
@@ -3968,8 +4237,14 @@ class ProductionCodexAdapter:
         # extraction that abstained, not an empty page (Issues #401, #740).
         if not entries and capture_has_listing_rows(item, page_data):
             return False
+        # The same completeness rule as a new artifact's (Issue #1337).
+        if code_extraction_violation(item, page_data, entries):
+            return False
 
         verified_links = codex_provenance_links(page_data, item)
+        # An Audible chart's product link may lose its tracking parameters (Issue #1065).
+        source_metadata = item.get("source_metadata")
+        audible_chart = isinstance(source_metadata, dict) and contract_family(source_metadata) == "audible-chart"
         for entry in valid_entries:
             if not isinstance(entry, dict):
                 continue
@@ -3988,8 +4263,12 @@ class ProductionCodexAdapter:
                 and resolved_source_url.startswith(("http://", "https://"))
             ):
                 return False
-            evidence_verified, _reason = evidence_url_verified(page_data, resolved_evidence_url, links=verified_links)
-            source_verified, _reason = evidence_url_verified(page_data, resolved_source_url, links=verified_links)
+            evidence_verified, _reason = evidence_url_verified(
+                page_data, resolved_evidence_url, links=verified_links, audible_chart=audible_chart
+            )
+            source_verified, _reason = evidence_url_verified(
+                page_data, resolved_source_url, links=verified_links, audible_chart=audible_chart
+            )
             if not evidence_verified or not source_verified:
                 return False
 

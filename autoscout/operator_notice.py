@@ -5,11 +5,17 @@ scheduled run, whatever its outcome, sends exactly one short report when it
 ends, so the operator reads one mail each morning: successful, needs
 attention, stopped, or skipped (the operator's decision of 2026-11-14). The
 report also states the Kirkus pass of the night, read from its attempt
-record; the pass itself sends nothing.
+record, and the Amazon list pass of the night, read from its pass record
+(#1324), on a night with lists due; the passes themselves send nothing.
 
 The text is built by a pure function from the run result: the verdict, the
 counts the result carries, the named sources with their problem category,
-the failed stage and reason token. It never carries a book title, an author,
+the failed stage and reason token. It names only what asks for attention
+(#1261): a failure below the streak threshold is listed only in a widespread
+failure, a recovery is not listed, and a source whose left-out books were all
+reported on an earlier date is not named; a source that left out a book for
+the first time is named with the number of such books. The doctor and the
+review keep the rest. It never carries a book title, an author,
 a path, a credential or raw error output; a reason that is not a plain token
 is sent as ``unrecognized_reason``, and every number is an integer read from
 the result.
@@ -79,6 +85,7 @@ _SOURCE_PROBLEM_RU = {
     "skipped": "пропущено",
     "incomplete": "неполный охват",
     "unusual_count": "необычное число книг",
+    "stale": "устаревшие данные",
 }
 _SOURCE_NAME_LIMIT = 80
 
@@ -130,14 +137,19 @@ def failed_run_reason(result: Any) -> str:
     """The reason token of a run that ended intervention-required.
 
     Stage 0 logs the Codex probe's message, which is prose, so its reason is
-    the probe's own reason code. Every other stage logs its reason on the
-    failed entry of that stage.
+    the failed check's own reason code: the Host Policy's when that check
+    failed (#1388), otherwise the Codex probe's. Every other stage logs its
+    reason on the failed entry of that stage.
     """
     stage = getattr(result, "failed_stage", None)
     if stage == STAGE_ZERO_NAME:
         summary = getattr(result, "run_summary", {}) or {}
         preflight = summary.get("toolchain_preflight", {}) if isinstance(summary, dict) else {}
-        codex = preflight.get("codex", {}) if isinstance(preflight, dict) else {}
+        preflight = preflight if isinstance(preflight, dict) else {}
+        host_policy = preflight.get("host_policy")
+        if isinstance(host_policy, dict) and host_policy.get("status") == "fail":
+            return safe_reason(host_policy.get("reason_code"))
+        codex = preflight.get("codex", {})
         if isinstance(codex, dict):
             return safe_reason(codex.get("reason_code"))
     for entry in reversed(list(getattr(result, "log", []) or [])):
@@ -198,19 +210,34 @@ def _streak_view(result: Any) -> dict[str, Any] | None:
     return {**view, "failing": failing, "recovered": recovered, "pass_problem_sources": still_named}
 
 
-def _source_problem_line(result: Any, streak_names: frozenset[str] = frozenset()) -> str:
+def _source_problem_line(
+    result: Any, streak_names: frozenset[str] = frozenset(), view: Mapping[str, Any] | None = None
+) -> str:
     """Each named source with its problem category, once; no detail text, which can name a book.
 
-    A source in *streak_names* is left out: the streak lines name it.
+    A source in *streak_names* is left out: the streak lines name it. So is the
+    incomplete coverage of a source whose left-out books were all reported on
+    an earlier date; a source that left out a book for the first time carries
+    the number of such books (#1261).
     """
+    from autoscout.source_failure_streaks import newly_left_out
+    from autoscout.source_failure_streaks import quiet_left_out_source_names
+
+    passes = {_source_name(name) for name in getattr(result, "pass_problem_sources", ()) or ()}
+    quiet = {_source_name(name) for name in quiet_left_out_source_names(view)} - passes
+    new = {_source_name(entry["source_name"]): entry["new_count"] for entry in newly_left_out(view)}
     named: list[str] = []
     for problem in getattr(result, "source_problems", []) or []:
         if not isinstance(problem, dict):
             continue
         name = _source_name(problem.get("source_name", ""))
-        if not name or name in streak_names:
+        status = str(problem.get("status", ""))
+        if not name or name in streak_names or (status == "incomplete" and name in quiet):
             continue
-        entry = f"{name} ({_SOURCE_PROBLEM_RU.get(str(problem.get('status', '')), 'проблема')})"
+        category = _SOURCE_PROBLEM_RU.get(status, "проблема")
+        if status == "incomplete" and new.get(name):
+            category += f", новых пропущенных книг: {new[name]}"
+        entry = f"{name} ({category})"
         if entry not in named:
             named.append(entry)
     return f"Источники с проблемами: {', '.join(named)}." if named else ""
@@ -236,14 +263,16 @@ def _completed_lines(result: Any) -> list[str]:
     from autoscout.source_failure_streaks import other_lines_ru
 
     view = _streak_view(result)
-    # A widespread failure and the broken sources come first; the other source problems follow, then the
-    # failures below the threshold and the recoveries.
+    # A widespread failure and the broken sources come first; the other source problems that ask for attention
+    # follow. A failure below the threshold is listed only in a widespread failure, and a recovery not at all:
+    # neither asks for anything (#1261).
     lines.extend(attention_lines_ru(view, with_code=True))
     streak_names = frozenset(entry["source_name"] for entry in view["failing"]) if view else frozenset()
-    sources = _source_problem_line(result, streak_names)
+    sources = _source_problem_line(result, streak_names, view)
     if sources:
         lines.append(sources)
-    lines.extend(other_lines_ru(view, with_code=True))
+    if view is not None and view.get("widespread"):
+        lines.extend(other_lines_ru({**view, "recovered": []}, with_code=True))
     description_problems = len(list(getattr(result, "description_stage_problems", []) or []))
     if description_problems:
         # Description problems name books, so only their count is sent.
@@ -411,6 +440,56 @@ def kirkus_line(attempt: Mapping[str, str] | None, run_date: str) -> str:
     return "Сбор Kirkus: состояние неизвестно."
 
 
+_AMAZON_FAILED_NAMED = 10
+
+
+def _amazon_failures(night: Mapping[str, Any]) -> str:
+    """The failed lists, each by its name and reason code; a name that is not plain text is left out."""
+    failed = night.get("failed")
+    named = [
+        f"{_source_name(item.get('name', ''))} ({safe_reason(item.get('reason_code'))})"
+        for item in (failed if isinstance(failed, list) else [])[:_AMAZON_FAILED_NAMED]
+        if isinstance(item, Mapping) and _source_name(item.get("name", ""))
+    ]
+    return ", ".join(named)
+
+
+def amazon_line(night: Mapping[str, Any] | None) -> str:
+    """The Amazon list pass of the night in one line, from its pass record (#1324); empty on a night with no list due."""
+    from autoscout import amazon_list_reporting as amazon
+
+    if night is None:
+        return ""
+    status = night.get("status")
+    stored = _count(night, "stored")
+    failures = _amazon_failures(night)
+    # Named with --list: the bare command reads the oldest missing lists, maybe not these.
+    catch_up = f"Дочитать вручную: {amazon.catch_up_command(night)}."
+    # The Amazon contract forbids a rerun to get around a refusal, in any pass of that date: the next pass is a
+    # later day's (ADR 0026).
+    after_failure = "Amazon отказал; сегодня вручную не повторять." if amazon.refused_tonight(night) else catch_up
+    if status == amazon.NIGHT_STORED:
+        return f"Сбор списков Amazon: собран, списков сохранено: {stored}."
+    if status == amazon.NIGHT_PARTIAL:
+        return (
+            f"Сбор списков Amazon: собран частично, списков сохранено: {stored}; не сохранены: {failures}. "
+            f"{after_failure}"
+        )
+    if status == amazon.NIGHT_FAILED:
+        return f"Сбор списков Amazon: не удался, не сохранены: {failures}. {after_failure}"
+    if status == amazon.NIGHT_STARTED:
+        return "Сбор списков Amazon: начат и не завершён (ещё идёт или был прерван)."
+    if status == amazon.NIGHT_NOT_RUN:
+        return f"Сбор списков Amazon: сегодня не проводился, хотя на эту ночь назначены списки. {catch_up}"
+    if status == amazon.NIGHT_HISTORY_MISSING:
+        return "Сбор списков Amazon: файла истории списков на этой машине нет."
+    if status == amazon.NIGHT_HISTORY_UNREADABLE:
+        return f"Сбор списков Amazon: история списков не читается ({safe_reason(night.get('reason_code'))})."
+    if status == amazon.NIGHT_CONFIG_UNREADABLE:
+        return f"Сбор списков Amazon: настройка списков не читается ({safe_reason(night.get('reason_code'))})."
+    return "Сбор списков Amazon: состояние неизвестно."
+
+
 _DATE = re.compile(r"\d{4}-\d{2}-\d{2}")
 
 
@@ -444,12 +523,19 @@ def _report(verdict: str, run_date: str, lines: list[str], second_attempt: str) 
 
 
 def run_report(
-    result: Any, *, run_date: str, kirkus_attempt: Mapping[str, str] | None, second_attempt: str = ""
+    result: Any,
+    *,
+    run_date: str,
+    kirkus_attempt: Mapping[str, str] | None,
+    second_attempt: str = "",
+    amazon_night: Mapping[str, Any] | None = None,
 ) -> Report:
     """The morning report of a scheduled run that ended with a workflow result, whatever its outcome.
 
     *second_attempt* is the line of the night's second attempt naming how the
-    first one ended (#1160); empty for the first attempt.
+    first one ended (#1160); empty for the first attempt. *amazon_night* is
+    the night's Amazon list pass (:func:`autoscout.amazon_list_reporting.night_pass`),
+    ``None`` on a night with no list due.
     """
     verdict = _VERDICT_BY_OUTCOME.get(_outcome_value(result), VERDICT_STOPPED)
     # A night on the last code that passed here asks for attention: the new code needs a fix (#1159).
@@ -468,6 +554,9 @@ def run_report(
     if verdict in (VERDICT_SUCCESS, VERDICT_ATTENTION):
         lines.extend(_completed_lines(result))
     lines.append(kirkus_line(kirkus_attempt, run_date))
+    amazon = amazon_line(amazon_night)
+    if amazon:
+        lines.append(amazon)
     return _report(verdict, run_date, lines, second_attempt)
 
 
@@ -479,13 +568,21 @@ def exit_code_of(exc: SystemExit) -> int:
 
 
 def stopped_run_report(
-    reason: str, *, run_date: str, kirkus_attempt: Mapping[str, str] | None, second_attempt: str = ""
+    reason: str,
+    *,
+    run_date: str,
+    kirkus_attempt: Mapping[str, str] | None,
+    second_attempt: str = "",
+    amazon_night: Mapping[str, Any] | None = None,
 ) -> Report:
     """The morning report of a scheduled run stopped outside its stages, by an exception or a config exit."""
     lines = [
         f"Ночной поиск {run_date} не завершён. {failure_line(UNKNOWN_STAGE, reason)}",
         kirkus_line(kirkus_attempt, run_date),
     ]
+    amazon = amazon_line(amazon_night)
+    if amazon:
+        lines.append(amazon)
     return _report(VERDICT_STOPPED, run_date, lines, second_attempt)
 
 

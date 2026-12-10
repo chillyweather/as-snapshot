@@ -18,9 +18,20 @@ from urllib.parse import urlsplit
 
 from autoscout.source_metadata import RANKING_DETAIL_CONFIG_FIELDS
 from autoscout.source_metadata import RANKING_DETAIL_REQUESTED_FIELDS
-from autoscout.source_proposals import normalize_source_identity
+from autoscout.source_proposals import page_identity
 
 RANKING_DETAIL_MAX_PAGES = 200
+# One bounded detail page costs at most this much of the capture stage budget.
+# The measured worst case on 2026-08-24 was 2.62s per product page over 100
+# pages, so this is an evidence-backed allowance rather than a guess.
+CAPTURE_DETAIL_PAGE_ALLOWANCE_SECONDS = 3.0
+# Issue #1281: the most a route may declare for one page instead. Yes24 product
+# pages were measured at up to 11.1s on the run server on 2026-11-29.
+RANKING_DETAIL_MAX_PAGE_ALLOWANCE_SECONDS = 15
+RANKING_DETAIL_PAGE_ALLOWANCE_FIELD = "ranking_detail_page_allowance_seconds"
+# All declared pages of a route that declares its own allowance may cost no
+# more than the longest route costs at the default one.
+RANKING_DETAIL_MAX_ROUTE_ALLOWANCE_SECONDS = RANKING_DETAIL_MAX_PAGES * CAPTURE_DETAIL_PAGE_ALLOWANCE_SECONDS
 _VOID_TAGS = frozenset(
     {
         "area",
@@ -102,6 +113,8 @@ class RankingDetailRoute:
     max_pages: int
     # Issue #1163: detail pages one capture may lose without failing the source.
     max_failed_pages: int = 0
+    # Issue #1281: the capture budget one detail page of this route earns.
+    page_allowance_seconds: float = CAPTURE_DETAIL_PAGE_ALLOWANCE_SECONDS
 
     @classmethod
     def from_source(cls, source: Mapping[str, Any]) -> RankingDetailRoute | None:
@@ -135,6 +148,7 @@ class RankingDetailRoute:
             and not isinstance(source.get("ranking_detail_max_pages", 0), bool)
             else 0,
             max_failed_pages=_declared_max_failed_pages(source, source.get("ranking_detail_max_pages", 0)),
+            page_allowance_seconds=_declared_page_allowance(source),
         )
 
     @property
@@ -173,7 +187,8 @@ class RankingDetailRoute:
 
     @staticmethod
     def same_url(left: str, right: str) -> bool:
-        return normalize_source_identity(left) == normalize_source_identity(right)
+        """Whether two URLs name one detail page: the query is part of the page (Issue #1270)."""
+        return page_identity(left) == page_identity(right)
 
     @staticmethod
     def same_url_safely(left: str, right: str) -> bool:
@@ -197,6 +212,50 @@ def _declared_max_failed_pages(source: Mapping[str, Any], max_pages: object) -> 
     if isinstance(max_pages, bool) or not isinstance(max_pages, int) or value >= max_pages:
         return 0
     return value
+
+
+def _page_allowance_error(value: object, max_pages: object) -> str:
+    if isinstance(value, bool) or not isinstance(value, int) or value <= CAPTURE_DETAIL_PAGE_ALLOWANCE_SECONDS:
+        return (
+            f"{RANKING_DETAIL_PAGE_ALLOWANCE_FIELD} must be an integer above {CAPTURE_DETAIL_PAGE_ALLOWANCE_SECONDS:g}"
+        )
+    if value > RANKING_DETAIL_MAX_PAGE_ALLOWANCE_SECONDS:
+        return f"{RANKING_DETAIL_PAGE_ALLOWANCE_FIELD} must not exceed {RANKING_DETAIL_MAX_PAGE_ALLOWANCE_SECONDS}"
+    if isinstance(max_pages, int) and max_pages * value > RANKING_DETAIL_MAX_ROUTE_ALLOWANCE_SECONDS:
+        return (
+            f"ranking_detail_max_pages times {RANKING_DETAIL_PAGE_ALLOWANCE_FIELD} "
+            f"must not exceed {RANKING_DETAIL_MAX_ROUTE_ALLOWANCE_SECONDS:g}"
+        )
+    return ""
+
+
+def _declared_page_allowance(source: Mapping[str, Any]) -> float:
+    """The declared allowance of one detail page, or the default for anything but a valid one.
+
+    A malformed or unbounded value never grows a budget: validation refuses
+    it, and a path that reads the declaration without
+    ``validate_ranking_detail_route`` keeps the default here.
+    """
+    value = source.get(RANKING_DETAIL_PAGE_ALLOWANCE_FIELD)
+    if not isinstance(value, int) or _page_allowance_error(value, source.get("ranking_detail_max_pages")):
+        return CAPTURE_DETAIL_PAGE_ALLOWANCE_SECONDS
+    return float(value)
+
+
+def foreign_page_allowance_error(source: Mapping[str, Any]) -> str:
+    """Return the error of a page allowance declared where no ranking contract is checked, if any.
+
+    Nothing validates the detail route of such a source, but the stage budget
+    reads it, and an incomplete route raises there for every source.
+    """
+    family = str(source.get("contract_family", "")).strip().casefold()
+    if family == "ranking-table" or RANKING_DETAIL_PAGE_ALLOWANCE_FIELD not in source:
+        return ""
+    if not family and source.get("metadata_ranking_table") is True:
+        # The ranking contract check reaches a legacy table only through its row selector.
+        row_selector = str(source.get("ranking_row_selector", "")).strip()
+        return "" if row_selector else validate_ranking_detail_route(source)
+    return f"{RANKING_DETAIL_PAGE_ALLOWANCE_FIELD} requires the ranking-table contract"
 
 
 def validate_ranking_detail_route(source: Mapping[str, Any]) -> str:
@@ -246,6 +305,10 @@ def validate_ranking_detail_route(source: Mapping[str, Any]) -> str:
             return "ranking_detail_max_failed_pages must be a non-negative integer"
         if max_failed >= max_pages:
             return "ranking_detail_max_failed_pages must be less than ranking_detail_max_pages"
+    if RANKING_DETAIL_PAGE_ALLOWANCE_FIELD in source:
+        allowance_error = _page_allowance_error(source.get(RANKING_DETAIL_PAGE_ALLOWANCE_FIELD), max_pages)
+        if allowance_error:
+            return allowance_error
 
     identifier_declarations = (
         "ranking_detail_identifier_selector",
@@ -641,6 +704,7 @@ __all__ = [
     "BoundedDetailParser",
     "RankingDetailRoute",
     "RankingDetailScopeResult",
+    "foreign_page_allowance_error",
     "normalize_detail_text",
     "parse_bounded_detail",
     "ranking_detail_fields_from_html",

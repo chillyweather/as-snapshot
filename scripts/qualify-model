@@ -5,12 +5,12 @@
 # interpreter deterministically and execs the canonical command.
 #
 # Usage (from repository root or any subdirectory):
-#   ./scripts/qualify-model --model <name> [--effort medium] [--backend codex-cli|claude-api] [--repetitions 3]
+#   ./scripts/qualify-model --model <name> [--effort medium] [--backend codex-cli|claude-api|opencode-go] [--repetitions 3]
 #                           [--workers 3] [--source-name <name> ...] [--rerun-baseline]
 #   ./scripts/qualify-model --refresh-benchmark [--source-name <name> ...]
 #
 # Qualification replays the frozen benchmark through Codex (or the Claude
-# API with --backend claude-api) and writes a report under
+# API with --backend claude-api, OpenCode Go with --backend opencode-go) and writes a report under
 # data/model-qualification/reports. It never changes the pin in
 # configs/codex-model-pin.json, never fetches source pages, and never
 # calls Git. --refresh-benchmark is the only mode that reads Git history.

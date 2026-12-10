@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import html as html_lib
 import re
+from enum import Enum
 from typing import Any
 
 from autoscout import nuevoslibros_frontlist
 from autoscout import publisher_frontlist
+from autoscout.ranking_contributors import ranking_contributors_declared
 from autoscout.ranking_detail_route import RankingDetailRoute
 from autoscout.ranking_detail_route import ranking_detail_scope
 from autoscout.ranking_evidence import RankingPageEvidence
@@ -15,9 +17,44 @@ from autoscout.ranking_identity import ranking_identity_declared
 from autoscout.source_collectors.base import _collector_error
 from autoscout.source_collectors.base import contract_family
 from autoscout.source_collectors.row_families import row_family
+from autoscout.source_page_identity import RankingRow
+from autoscout.source_page_identity import eligible_ranking_rows
+from autoscout.source_page_identity import parse_visible_page_identity
 from autoscout.source_page_identity import ranking_detail_skipped_entries
 from autoscout.source_page_identity import ranking_page_identity
 from autoscout.source_page_identity import ranking_rows
+from autoscout.source_page_identity import visible_title_selector_classes
+
+
+class _ModelInputStage(Enum):
+    """How far the page of a source with contributor declarations is prepared (Issue #1277).
+
+    Its clean rows no longer match the declared selectors, so cleaning them
+    again would find none. A page carries the member itself under
+    ``_MODEL_INPUT_STAGE_FIELD``, in memory only: a JSON capture can hold that
+    key but never the member, so a retained file is always cleaned.
+    """
+
+    CLEAN_ROWS = "clean-rows"
+    # The detail pages are reduced to their scopes as well.
+    BOUNDED = "bounded"
+
+
+_MODEL_INPUT_STAGE_FIELD = "_ranking_model_input_stage"
+
+
+def _model_input_stage(page_data: dict[str, Any], source: dict[str, Any]) -> _ModelInputStage | None:
+    stage = page_data.get(_MODEL_INPUT_STAGE_FIELD)
+    return stage if isinstance(stage, _ModelInputStage) and cleans_ranking_rows(source) else None
+
+
+def cleans_ranking_rows(source: dict[str, Any]) -> bool:
+    """Whether the extractor gets the clean rows of this source instead of its page."""
+    return (
+        contract_family(source) == "ranking-table"
+        and bool(source.get("ranking_row_selector"))
+        and ranking_contributors_declared(source)
+    )
 
 
 def _bound_model_html_parts(
@@ -156,7 +193,9 @@ def model_bounded_page_data(
         detail_route = detail_route or RankingDetailRoute.from_source(source)
     if source is not None and detail_route is not None:
         return _bounded_ranking_detail_model_data(page_data, source, max_chars, detail_route=detail_route)
-    compacted_html = compact_model_html(html_text)
+    page_data = clean_ranking_page_data(page_data, source or {})
+    list_evidence = RankingPageEvidence.from_mapping(page_data)
+    compacted_html = compact_model_html(list_evidence.rows_html)
     identity_html = page_evidence.identity_html if ranking_identity_declared(source or {}) else ""
     compacted_identity = compact_model_html(identity_html)
     detail_pages = page_data.get("detail_pages")
@@ -205,7 +244,109 @@ def model_bounded_page_data(
         model_page_data["detail_pages_complete"] = (
             page_data.get("detail_pages_complete", True) is not False and omitted == 0 and not detail_truncated
         )
-    return model_page_data, debug
+    return _marked_bounded(model_page_data, source or {}), debug
+
+
+def clean_ranking_page_data(page_data: dict[str, Any], source: dict[str, Any]) -> dict[str, Any]:
+    """Replace the list HTML of a source with contributor roles or title suffixes by its clean rows (Issue #1277).
+
+    The raw page prints the roles and the excluded rows, so an extractor that
+    read it would return values grounding refuses. Any other source, and the
+    other fields of the capture, are returned as they are. A page is cleaned
+    once: the result carries its stage, and a later pass leaves it alone.
+    """
+    if not cleans_ranking_rows(source) or _model_input_stage(page_data, source) is not None:
+        return page_data
+    return {
+        **page_data,
+        "html": _compact_ranking_list(page_data, source, RankingDetailRoute.from_source(source)),
+        _MODEL_INPUT_STAGE_FIELD: _ModelInputStage.CLEAN_ROWS,
+    }
+
+
+def clean_ranking_capture(capture: Any, source: dict[str, Any]) -> dict[str, Any]:
+    """Return the extractor's copy of a retained capture: clean rows, and no in-memory stage (Issue #1277).
+
+    The capture itself stays the raw evidence every check reads. A capture
+    that cannot be read raises ``ValueError``.
+    """
+    if not isinstance(capture, dict):
+        raise ValueError("ranking capture is not a JSON object")
+    clean = dict(clean_ranking_page_data(capture, source))
+    clean.pop(_MODEL_INPUT_STAGE_FIELD, None)
+    return clean
+
+
+def _marked_bounded(model_page_data: dict[str, Any], source: dict[str, Any]) -> dict[str, Any]:
+    if cleans_ranking_rows(source):
+        model_page_data[_MODEL_INPUT_STAGE_FIELD] = _ModelInputStage.BOUNDED
+    return model_page_data
+
+
+def _compact_ranking_list(
+    page_data: dict[str, Any], source: dict[str, Any], detail_route: RankingDetailRoute | None
+) -> str:
+    """Render the list rows an extractor may use, with their page identity."""
+    page_evidence = RankingPageEvidence.from_mapping(page_data)
+    raw_html = page_evidence.rows_html
+    declared = ranking_contributors_declared(source)
+    # A row whose detail page was skipped (Issue #1163) has no evidence to
+    # extract from, so the model never sees it.
+    skipped_urls = {str(item.get("detail_url", "")).strip() for item in ranking_detail_skipped_entries(page_data)} - {
+        ""
+    }
+    rows = ranking_rows(raw_html, source, detail_route=detail_route)
+    if declared:
+        rows = eligible_ranking_rows(rows, source, route=detail_route)
+    if detail_route is not None:
+        rows = [
+            row for row in rows if not any(detail_route.same_url_safely(row.detail_url, url) for url in skipped_urls)
+        ]
+    identity = ranking_page_identity(raw_html, source, identity_html=page_evidence.identity_html)
+    heading = identity.heading if identity is not None else str(source.get("expected_page_heading", "")).strip()
+    statement = str(source.get("ranking_source_statement", "")).strip()
+    parts = [f'<h1 class="heading">{html_lib.escape(heading)}</h1>'] if heading else []
+    if declared:
+        parts.append(_reporting_date_markup(raw_html, source))
+    if statement:
+        parts.append(f"<p>{html_lib.escape(statement)}</p>")
+    parts.extend(_compact_ranking_row(row, detail_route, with_identifier=declared) for row in rows)
+    return "".join(parts)
+
+
+def _reporting_date_markup(raw_html: str, source: dict[str, Any]) -> str:
+    """Render the declared reporting-date element, which the contract tells the model to read the week from."""
+    selector = str(source.get("ranking_reporting_date_selector", "")).strip()
+    if not selector:
+        return ""
+    texts = parse_visible_page_identity(raw_html, selector).identity_texts
+    if not texts:
+        return ""
+    markup = html_lib.escape(texts[0])
+    for class_name in reversed(visible_title_selector_classes(selector)):
+        markup = f'<div class="{html_lib.escape(class_name)}">{markup}</div>'
+    return markup
+
+
+def _compact_ranking_row(row: RankingRow, detail_route: RankingDetailRoute | None, *, with_identifier: bool) -> str:
+    identifier = (
+        f'<span class="identifier">{html_lib.escape(row.identifier)}</span>'
+        if with_identifier and row.identifier
+        else ""
+    )
+    link = (
+        f'<a class="detail-link" href="{html_lib.escape(row.detail_url, quote=True)}">'
+        f"{html_lib.escape(row.detail_url)}</a>"
+        if detail_route is not None
+        else ""
+    )
+    return (
+        '<div class="ranking-row">'
+        f'<span class="rank">{html_lib.escape(row.rank)}</span>'
+        f'<span class="title">{html_lib.escape(row.title)}</span>'
+        f'<span class="author">{html_lib.escape(row.author)}</span>'
+        f"{identifier}{link}</div>"
+    )
 
 
 def _bounded_ranking_detail_model_data(
@@ -219,38 +360,17 @@ def _bounded_ranking_detail_model_data(
     page_evidence = RankingPageEvidence.from_mapping(page_data)
     raw_html = page_evidence.rows_html
     raw_identity_html = page_evidence.identity_html
-    # A row whose detail page was skipped (Issue #1163) has no evidence to
-    # extract from, so the model never sees it.
-    skipped_urls = {str(item.get("detail_url", "")).strip() for item in ranking_detail_skipped_entries(page_data)} - {
-        ""
-    }
-    rows = [
-        row
-        for row in ranking_rows(raw_html, source, detail_route=detail_route)
-        if not any(detail_route.same_url_safely(row.detail_url, url) for url in skipped_urls)
-    ]
-    identity = ranking_page_identity(raw_html, source, identity_html=raw_identity_html)
-    heading = identity.heading if identity is not None else str(source.get("expected_page_heading", "")).strip()
-    statement = str(source.get("ranking_source_statement", "")).strip()
-    list_parts = [f'<h1 class="heading">{html_lib.escape(heading)}</h1>'] if heading else []
-    if statement:
-        list_parts.append(f"<p>{html_lib.escape(statement)}</p>")
-    for row in rows:
-        list_parts.append(
-            '<div class="ranking-row">'
-            f'<span class="rank">{html_lib.escape(row.rank)}</span>'
-            f'<span class="title">{html_lib.escape(row.title)}</span>'
-            f'<span class="author">{html_lib.escape(row.author)}</span>'
-            f'<a class="detail-link" href="{html_lib.escape(row.detail_url, quote=True)}">'
-            f"{html_lib.escape(row.detail_url)}</a></div>"
-        )
-    compact_list = "".join(list_parts)
+    stage = _model_input_stage(page_data, source)
+    compact_list = raw_html if stage is not None else _compact_ranking_list(page_data, source, detail_route)
     raw_detail_pages = page_data.get("detail_pages")
     detail_pages = raw_detail_pages if isinstance(raw_detail_pages, list) else []
     compact_details: list[dict[str, Any]] = []
     for raw_page in detail_pages:
         if not isinstance(raw_page, dict):
             compact_details.append({"html": "", "scope_complete": False})
+            continue
+        if stage is _ModelInputStage.BOUNDED:
+            compact_details.append(raw_page)
             continue
         detail_html = str(raw_page.get("html", ""))
         scope = ranking_detail_scope(detail_html, detail_route.scope_selector)
@@ -290,7 +410,9 @@ def _bounded_ranking_detail_model_data(
         {
             **detail,
             "html": bounded,
-            "omitted_from_model_input": omitted_flags[index + detail_offset],
+            # A page an earlier bounding left out or cut stays incomplete.
+            "omitted_from_model_input": omitted_flags[index + detail_offset]
+            or detail.get("omitted_from_model_input") is True,
         }
         for index, (detail, bounded) in enumerate(zip(compact_details, bounded_parts[detail_offset:], strict=True))
     ]
@@ -320,7 +442,7 @@ def _bounded_ranking_detail_model_data(
         detail_pages_included=sum(1 for item in bounded_details if not item.get("omitted_from_model_input")),
         detail_pages_omitted=omitted,
     )
-    return model_page_data, debug
+    return _marked_bounded(model_page_data, source), debug
 
 
 def compact_model_html(markup: str) -> str:

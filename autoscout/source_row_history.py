@@ -38,6 +38,7 @@ from typing import Any
 
 from autoscout.json_io import read_json_or_default
 from autoscout.json_io import write_json
+from autoscout.page_category_allowlist import recorded_deliberate_drops
 from autoscout.partial_list import PARTIAL_LIST_DEBUG_FIELD
 from autoscout.source_run_status import COLLECTING_SOURCE_STATUSES
 from autoscout.source_run_status import SOURCE_STATUS_COLLECTED
@@ -130,7 +131,10 @@ def _fresh_counts(run: Mapping[str, Any]) -> tuple[str, int, int] | None:
     extracted = _count(run.get("extracted_mention_count"))
     if not name or valid is None:
         return None
-    return name, valid, extracted if extracted is not None else valid
+    if extracted is None:
+        return name, valid, valid
+    # A book of an undeclared page category is not a row validation lost (Issue #1205).
+    return name, valid, extracted - recorded_deliberate_drops(run.get("debug_metadata"))
 
 
 def _partial_list_counts(run: Mapping[str, Any]) -> tuple[str, int, int] | None:

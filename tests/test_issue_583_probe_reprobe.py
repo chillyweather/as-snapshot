@@ -15,6 +15,7 @@ from autoscout.__main__ import main
 from autoscout.source_probe import SourceCandidateLedgerError
 from autoscout.source_probe import probe_source_candidates
 from autoscout.source_probe import run_source_candidate_probe
+from tests.door_fakes import DoorSeam
 
 ROOT = Path(__file__).resolve().parents[1]
 PROBE_URL = "https://example.test/list"
@@ -58,17 +59,19 @@ def _accepted_page() -> bytes:
     return b"<html><body><h1>Current list</h1><ul><li><a href='/book'>Book</a><span>By: Jane Author</span></li></ul></body></html>"
 
 
-def test_default_duplicate_is_a_no_network_no_json_rewrite_latch(tmp_path: Path) -> None:
+def test_default_duplicate_is_a_no_network_no_json_rewrite_latch(door_seam: DoorSeam, tmp_path: Path) -> None:
     ledger = tmp_path / "ledger.json"
     first_transport = FakeTransport({SOURCE_URL: [FakeResponse(200), FakeResponse(200, _accepted_page())]})
-    run_source_candidate_probe([SOURCE_URL], ledger_path=ledger, opener=first_transport)
+    door_seam.opener(first_transport)
+    run_source_candidate_probe([SOURCE_URL], ledger_path=ledger)
     original = ledger.read_bytes()
 
     class NoNetwork:
         def __call__(self, *_args: Any, **_kwargs: Any) -> Any:
             raise AssertionError("default duplicate must not issue a request")
 
-    report, code = run_source_candidate_probe([SOURCE_URL], ledger_path=ledger, opener=NoNetwork())
+    door_seam.opener(NoNetwork())
+    report, code = run_source_candidate_probe([SOURCE_URL], ledger_path=ledger)
 
     assert code == 0
     assert report["candidates"][0]["reason_code"] == "already_evaluated"
@@ -83,6 +86,7 @@ def test_default_duplicate_is_a_no_network_no_json_rewrite_latch(tmp_path: Path)
     ],
 )
 def test_default_compatibility_mismatch_guides_to_reprobe_without_network(
+    door_seam: DoorSeam,
     tmp_path: Path,
     capsys: Any,
     requested_contract: str,
@@ -90,13 +94,13 @@ def test_default_compatibility_mismatch_guides_to_reprobe_without_network(
     mismatch_text: str,
 ) -> None:
     ledger = tmp_path / "ledger.json"
+    door_seam.opener(FakeTransport({SOURCE_URL: [FakeResponse(200), FakeResponse(200, _accepted_page())]}))
     run_source_candidate_probe(
         [SOURCE_URL],
         contract_families=["generic"],
         contract_metadata=[{"probe_revision": "old"}],
         ledger_path=ledger,
         feasibility_dir=tmp_path / "drafts",
-        opener=FakeTransport({SOURCE_URL: [FakeResponse(200), FakeResponse(200, _accepted_page())]}),
     )
     original = ledger.read_bytes()
 
@@ -109,12 +113,12 @@ def test_default_compatibility_mismatch_guides_to_reprobe_without_network(
             raise AssertionError("default compatibility mismatch must not issue a request")
 
     transport = NoNetwork()
+    door_seam.opener(transport)
     code = probe_source_candidates(
         [SOURCE_URL],
         contract_families=[requested_contract],
         contract_metadata=[requested_metadata],
         ledger_path=ledger,
-        opener=transport,
     )
 
     payload = json.loads(capsys.readouterr().out)
@@ -128,18 +132,17 @@ def test_default_compatibility_mismatch_guides_to_reprobe_without_network(
     assert ledger.read_bytes() == original
 
 
-def test_reprobe_applies_once_to_a_durable_duplicate_in_one_batch(tmp_path: Path) -> None:
+def test_reprobe_applies_once_to_a_durable_duplicate_in_one_batch(door_seam: DoorSeam, tmp_path: Path) -> None:
     ledger = tmp_path / "ledger.json"
+    door_seam.opener(FakeTransport({SOURCE_URL: [FakeResponse(200), FakeResponse(200, _rejected_page())]}))
     run_source_candidate_probe(
         [SOURCE_URL],
         ledger_path=ledger,
-        opener=FakeTransport({SOURCE_URL: [FakeResponse(200), FakeResponse(200, _rejected_page())]}),
     )
     transport = FakeTransport({SOURCE_URL: [FakeResponse(200), FakeResponse(200, _accepted_page())]})
 
-    report, code = run_source_candidate_probe(
-        [SOURCE_URL, SOURCE_URL], ledger_path=ledger, re_probe=True, opener=transport
-    )
+    door_seam.opener(transport)
+    report, code = run_source_candidate_probe([SOURCE_URL, SOURCE_URL], ledger_path=ledger, re_probe=True)
 
     assert code == 0
     assert transport.calls == [("HEAD", SOURCE_URL), ("GET", SOURCE_URL)]
@@ -148,7 +151,9 @@ def test_reprobe_applies_once_to_a_durable_duplicate_in_one_batch(tmp_path: Path
     assert len(json.loads(ledger.read_text(encoding="utf-8"))["entries"][0]["prior_verdicts"]) == 1
 
 
-def test_explicit_reprobe_preserves_the_previous_verdict_in_version_3_history(tmp_path: Path) -> None:
+def test_explicit_reprobe_preserves_the_previous_verdict_in_version_3_history(
+    door_seam: DoorSeam, tmp_path: Path
+) -> None:
     ledger = tmp_path / "ledger.json"
     transport = FakeTransport(
         {
@@ -161,14 +166,15 @@ def test_explicit_reprobe_preserves_the_previous_verdict_in_version_3_history(tm
         }
     )
 
-    first_report, first_code = run_source_candidate_probe([SOURCE_URL], ledger_path=ledger, opener=transport)
+    door_seam.opener(transport)
+    first_report, first_code = run_source_candidate_probe([SOURCE_URL], ledger_path=ledger)
     first_current = json.loads(ledger.read_text(encoding="utf-8"))["entries"][0]
+    door_seam.opener(transport)
     second_report, second_code = run_source_candidate_probe(
         [SOURCE_URL],
         ledger_path=ledger,
         feasibility_dir=tmp_path / "drafts",
         re_probe=True,
-        opener=transport,
     )
 
     assert first_code == 1
@@ -198,7 +204,9 @@ def test_explicit_reprobe_preserves_the_previous_verdict_in_version_3_history(tm
     assert "reject/missing_authors" in markdown
 
 
-def test_reprobe_allows_generic_to_declared_contract_change_and_preserves_both(tmp_path: Path) -> None:
+def test_reprobe_allows_generic_to_declared_contract_change_and_preserves_both(
+    door_seam: DoorSeam, tmp_path: Path
+) -> None:
     ledger = tmp_path / "ledger.json"
     transport = FakeTransport(
         {
@@ -210,21 +218,21 @@ def test_reprobe_allows_generic_to_declared_contract_change_and_preserves_both(t
             ]
         }
     )
+    door_seam.opener(transport)
     run_source_candidate_probe(
         [SOURCE_URL],
         contract_families=["generic"],
         contract_metadata=[{"probe_revision": "old"}],
         ledger_path=ledger,
-        opener=transport,
     )
 
+    door_seam.opener(transport)
     report, code = run_source_candidate_probe(
         [SOURCE_URL],
         contract_families=["exact-book-list"],
         contract_metadata=[{"probe_revision": "new"}],
         ledger_path=ledger,
         re_probe=True,
-        opener=transport,
     )
 
     assert code == 0
@@ -242,7 +250,7 @@ def test_reprobe_allows_generic_to_declared_contract_change_and_preserves_both(t
     assert current["prior_verdicts"][0]["contract_metadata"] == {"probe_revision": "old"}
 
 
-def test_reprobe_appends_history_without_changing_current_counts(tmp_path: Path) -> None:
+def test_reprobe_appends_history_without_changing_current_counts(door_seam: DoorSeam, tmp_path: Path) -> None:
     ledger = tmp_path / "ledger.json"
     transport = FakeTransport(
         {
@@ -256,9 +264,12 @@ def test_reprobe_appends_history_without_changing_current_counts(tmp_path: Path)
             ]
         }
     )
-    run_source_candidate_probe([SOURCE_URL], ledger_path=ledger, opener=transport)
-    run_source_candidate_probe([SOURCE_URL], ledger_path=ledger, re_probe=True, opener=transport)
-    run_source_candidate_probe([SOURCE_URL], ledger_path=ledger, re_probe=True, opener=transport)
+    door_seam.opener(transport)
+    run_source_candidate_probe([SOURCE_URL], ledger_path=ledger)
+    door_seam.opener(transport)
+    run_source_candidate_probe([SOURCE_URL], ledger_path=ledger, re_probe=True)
+    door_seam.opener(transport)
+    run_source_candidate_probe([SOURCE_URL], ledger_path=ledger, re_probe=True)
 
     current = json.loads(ledger.read_text(encoding="utf-8"))["entries"][0]
     assert current["outcome"] == "reject"
@@ -272,12 +283,12 @@ def test_reprobe_appends_history_without_changing_current_counts(tmp_path: Path)
     assert data["reject_count"] == 1
 
 
-def test_malformed_reprobe_history_is_rejected_before_network(tmp_path: Path) -> None:
+def test_malformed_reprobe_history_is_rejected_before_network(door_seam: DoorSeam, tmp_path: Path) -> None:
     ledger = tmp_path / "ledger.json"
+    door_seam.opener(FakeTransport({SOURCE_URL: [FakeResponse(200), FakeResponse(200, _accepted_page())]}))
     run_source_candidate_probe(
         [SOURCE_URL],
         ledger_path=ledger,
-        opener=FakeTransport({SOURCE_URL: [FakeResponse(200), FakeResponse(200, _accepted_page())]}),
     )
     data = json.loads(ledger.read_text(encoding="utf-8"))
     data["entries"][0]["prior_verdicts"] = [{**data["entries"][0], "normalized_url": "https://other.test/list"}]
@@ -289,7 +300,8 @@ def test_malformed_reprobe_history_is_rejected_before_network(tmp_path: Path) ->
             raise AssertionError("malformed history must fail before network")
 
     try:
-        run_source_candidate_probe([SOURCE_URL], ledger_path=ledger, re_probe=True, opener=NoNetwork())
+        door_seam.opener(NoNetwork())
+        run_source_candidate_probe([SOURCE_URL], ledger_path=ledger, re_probe=True)
     except ValueError as exc:
         assert "normalized_url" in str(exc)
     else:
@@ -297,12 +309,12 @@ def test_malformed_reprobe_history_is_rejected_before_network(tmp_path: Path) ->
     assert ledger.read_bytes() == original
 
 
-def test_reprobe_requires_a_real_bool_before_ledger_repair_or_network(tmp_path: Path) -> None:
+def test_reprobe_requires_a_real_bool_before_ledger_repair_or_network(door_seam: DoorSeam, tmp_path: Path) -> None:
     ledger = tmp_path / "ledger.json"
+    door_seam.opener(FakeTransport({SOURCE_URL: [FakeResponse(200), FakeResponse(200, _accepted_page())]}))
     run_source_candidate_probe(
         [SOURCE_URL],
         ledger_path=ledger,
-        opener=FakeTransport({SOURCE_URL: [FakeResponse(200), FakeResponse(200, _accepted_page())]}),
     )
     original = ledger.read_bytes()
     markdown = ledger.with_suffix(".md").read_bytes()
@@ -312,24 +324,21 @@ def test_reprobe_requires_a_real_bool_before_ledger_repair_or_network(tmp_path: 
             raise AssertionError("invalid re_probe value reached network")
 
     with pytest.raises(ValueError, match="re_probe must be a boolean"):
-        run_source_candidate_probe([SOURCE_URL], ledger_path=ledger, re_probe="yes", opener=NoNetwork())  # type: ignore[arg-type]
+        door_seam.opener(NoNetwork())
+        run_source_candidate_probe([SOURCE_URL], ledger_path=ledger, re_probe="yes")  # type: ignore[arg-type]
     assert ledger.read_bytes() == original
     assert ledger.with_suffix(".md").read_bytes() == markdown
 
 
-def test_cli_reprobe_flag_reaches_the_public_probe_seam(tmp_path: Path, monkeypatch: Any, capsys: Any) -> None:
+def test_cli_reprobe_flag_reaches_the_public_probe_seam(
+    door_seam: DoorSeam, tmp_path: Path, monkeypatch: Any, capsys: Any
+) -> None:
     ledger = tmp_path / "ledger.json"
-    monkeypatch.setattr(
-        "autoscout.source_probe.urlopen",
-        FakeTransport({SOURCE_URL: [FakeResponse(200), FakeResponse(200, _rejected_page())]}),
-    )
+    door_seam.opener(FakeTransport({SOURCE_URL: [FakeResponse(200), FakeResponse(200, _rejected_page())]}))
     assert main(["probe-source-candidate", "--url", SOURCE_URL, "--ledger", str(ledger)]) == 1
     capsys.readouterr()
 
-    monkeypatch.setattr(
-        "autoscout.source_probe.urlopen",
-        FakeTransport({SOURCE_URL: [FakeResponse(200), FakeResponse(200, _accepted_page())]}),
-    )
+    door_seam.opener(FakeTransport({SOURCE_URL: [FakeResponse(200), FakeResponse(200, _accepted_page())]}))
     code = main(["probe-source-candidate", "--url", SOURCE_URL, "--re-probe", "--ledger", str(ledger)])
     report = json.loads(capsys.readouterr().out)
     assert code == 0
@@ -337,7 +346,7 @@ def test_cli_reprobe_flag_reaches_the_public_probe_seam(tmp_path: Path, monkeypa
 
 
 def test_generic_rejection_exposes_only_bounded_repeated_visible_structure(
-    tmp_path: Path, monkeypatch: Any, capsys: Any
+    door_seam: DoorSeam, tmp_path: Path, monkeypatch: Any, capsys: Any
 ) -> None:
     html = b"""
     <html><body><h1>Aladin category</h1>
@@ -349,10 +358,7 @@ def test_generic_rejection_exposes_only_bounded_repeated_visible_structure(
       <div class="hidden-list" hidden><div class="hidden-row">Hidden text</div><div class="hidden-row">Hidden text</div></div>
     </body></html>
     """
-    monkeypatch.setattr(
-        "autoscout.source_probe.urlopen",
-        FakeTransport({SOURCE_URL: [FakeResponse(200), FakeResponse(200, html)]}),
-    )
+    door_seam.opener(FakeTransport({SOURCE_URL: [FakeResponse(200), FakeResponse(200, html)]}))
 
     code = main(["probe-source-candidate", "--url", SOURCE_URL, "--ledger", str(tmp_path / "ledger.json")])
     report = json.loads(capsys.readouterr().out)
@@ -390,7 +396,9 @@ def test_generic_rejection_exposes_only_bounded_repeated_visible_structure(
     assert "hidden-row" not in diagnostic_json
 
 
-def test_structural_selection_keeps_high_frequency_rows_within_bounded_output(tmp_path: Path) -> None:
+def test_structural_selection_keeps_high_frequency_rows_within_bounded_output(
+    door_seam: DoorSeam, tmp_path: Path
+) -> None:
     noise_url = "https://example.test/noise"
     noise = "".join(
         f'<div class="noise-parent-{index}"><span class="noise-child-{index}">x</span>'
@@ -412,7 +420,8 @@ def test_structural_selection_keeps_high_frequency_rows_within_bounded_output(tm
         }
     )
 
-    report, code = run_source_candidate_probe([noise_url], ledger_path=tmp_path / "ledger.json", opener=transport)
+    door_seam.opener(transport)
+    report, code = run_source_candidate_probe([noise_url], ledger_path=tmp_path / "ledger.json")
 
     assert code == 1
     diagnostic = report["candidates"][0]["structural_diagnostics"]
@@ -432,12 +441,12 @@ def test_structural_selection_keeps_high_frequency_rows_within_bounded_output(tm
     assert "Author 1" not in diagnostic_json
 
 
-def test_malformed_v3_structural_diagnostics_are_rejected_before_network(tmp_path: Path) -> None:
+def test_malformed_v3_structural_diagnostics_are_rejected_before_network(door_seam: DoorSeam, tmp_path: Path) -> None:
     ledger = tmp_path / "ledger.json"
+    door_seam.opener(FakeTransport({SOURCE_URL: [FakeResponse(200), FakeResponse(200, _accepted_page())]}))
     run_source_candidate_probe(
         [SOURCE_URL],
         ledger_path=ledger,
-        opener=FakeTransport({SOURCE_URL: [FakeResponse(200), FakeResponse(200, _accepted_page())]}),
     )
     data = json.loads(ledger.read_text(encoding="utf-8"))
     data["entries"][0]["structural_diagnostics"] = {
@@ -457,7 +466,8 @@ def test_malformed_v3_structural_diagnostics_are_rejected_before_network(tmp_pat
             raise AssertionError("unsafe structural diagnostics reached network")
 
     with pytest.raises(SourceCandidateLedgerError, match="structural_diagnostics"):
-        run_source_candidate_probe([SOURCE_URL], ledger_path=ledger, re_probe=True, opener=NoNetwork())
+        door_seam.opener(NoNetwork())
+        run_source_candidate_probe([SOURCE_URL], ledger_path=ledger, re_probe=True)
     assert ledger.read_bytes() == original
 
 

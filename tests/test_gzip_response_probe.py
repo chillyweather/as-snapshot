@@ -19,6 +19,7 @@ from autoscout.http_decoding import decode_bounded_http_body
 from autoscout.source_page_identity import parse_heading_texts
 from autoscout.source_probe import _read_bounded
 from autoscout.source_probe import run_source_candidate_probe
+from tests.door_fakes import DoorSeam
 
 PAGE = b"<html><body><h1>Current list</h1><p>Body text</p></body></html>"
 
@@ -138,14 +139,14 @@ def test_response_without_headers_is_treated_as_identity() -> None:
     assert text == PAGE.decode()
 
 
-def test_probe_refuses_an_incomplete_gzip_response_before_page_parsing(tmp_path: Path) -> None:
+def test_probe_refuses_an_incomplete_gzip_response_before_page_parsing(door_seam: DoorSeam, tmp_path: Path) -> None:
     body = gzip.compress(PAGE + b"<p>filler</p>" * 1000)
     transport = _ProbeTransport([_CompressedResponse(b"", ""), _CompressedResponse(body[: len(body) // 2], "gzip")])
 
+    door_seam.opener(transport)
     report, code = run_source_candidate_probe(
         ["https://example.test/compressed"],
         ledger_path=tmp_path / "ledger.json",
-        opener=transport,
     )
 
     result = report["candidates"][0]

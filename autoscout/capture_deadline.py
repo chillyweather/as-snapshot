@@ -15,6 +15,7 @@ worklist has to read a clock of its own.
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -34,11 +35,40 @@ class CaptureDeadline:
     allowance_seconds: float
     expires_at: float
     monotonic: Callable[[], float]
+    # The capture stage's own deadline, which no restart of the allowance passes.
+    stage_expires_at: float = math.inf
 
     @classmethod
-    def starting_at(cls, started: float, allowance_seconds: float, monotonic: Callable[[], float]) -> CaptureDeadline:
-        """Return the deadline of a source that started at *started*."""
-        return cls(allowance_seconds=allowance_seconds, expires_at=started + allowance_seconds, monotonic=monotonic)
+    def starting_at(
+        cls,
+        started: float,
+        allowance_seconds: float,
+        monotonic: Callable[[], float],
+        *,
+        stage_expires_at: float = math.inf,
+    ) -> CaptureDeadline:
+        """Return the deadline of a source that started at *started*, inside the stage's *stage_expires_at*."""
+        return cls(
+            allowance_seconds=allowance_seconds,
+            expires_at=min(started + allowance_seconds, stage_expires_at),
+            monotonic=monotonic,
+            stage_expires_at=stage_expires_at,
+        )
+
+    def restarted(self) -> CaptureDeadline:
+        """Return this deadline with its whole allowance starting now, still inside the stage's deadline.
+
+        A declared page run restarts its allowance once it holds its host, so
+        the wait for another collector's request to the host is not taken out
+        of the time its own requests were given (Issue #1316).
+        """
+        return CaptureDeadline.starting_at(
+            self.monotonic(), self.allowance_seconds, self.monotonic, stage_expires_at=self.stage_expires_at
+        )
+
+    def stage_remaining_seconds(self) -> float:
+        """Return the time the capture stage has left, which may be negative."""
+        return self.stage_expires_at - self.monotonic()
 
     def remaining_seconds(self) -> float:
         """Return the time this source has left, which may be negative."""

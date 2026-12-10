@@ -35,6 +35,8 @@ from autoscout.pm_mailbox import open_imap_mailbox
 from autoscout.progress_snapshot import ProgressSnapshotFailureRecorder
 from autoscout.progress_snapshot import ProgressSnapshotPresentation
 from autoscout.progress_snapshot import ProgressSnapshotWriter
+from autoscout.pw_issue_fetch import NOT_RUN_SERVER
+from autoscout.pw_issue_fetch import WEB_DOOR_REFUSED
 from autoscout.pw_issue_fetch import HttpClient
 from autoscout.pw_issue_fetch import PwError
 from autoscout.pw_issue_fetch import SubscriberClient
@@ -43,6 +45,8 @@ from autoscout.pw_issue_fetch import issue_link
 from autoscout.pw_issue_fetch import pdf_page_texts
 from autoscout.pw_issue_parser import parse_pages
 from autoscout.runtime_budget import PW_PASS_RUNTIME_BUDGET_SECONDS
+from autoscout.tape_secrets import PW_SUBSCRIBER_LINK
+from autoscout.tape_secrets import hold as hold_on_tape
 from autoscout.unexpected_error import exception_facts
 from autoscout.unexpected_error import keep_exception
 
@@ -121,11 +125,14 @@ FIRST_PDF_CAP = 150_000_000
 # A one-time backfill reads the whole PW label.
 BACKFILL_SINCE = date(2000, 1, 1)
 RETRY_EMAIL_SLACK_DAYS = 14
-# Why a pass stopped before every pending issue: its time allowance, or PW refusing the subscriber
-# link. A refused link refuses every issue the same way, and each new attempt opens one more PW
-# device session, so the pass stops at the first refusal (the account allows only a few).
+# Why a pass stopped before every pending issue: its time allowance, PW refusing the subscriber
+# link, or the Web Door refusing a PW request. A refused link refuses every issue the same way, and
+# each new attempt opens one more PW device session, so the pass stops at the first refusal (the
+# account allows only a few). A door refusal comes from the Host Policy, the same for every issue
+# (#1394): sending each issue's first requests again would collect nothing.
 STOP_TIME_BUDGET = "pw_time_budget"
 STOP_LINK_REJECTED = "pw_subscriber_link_rejected"
+STOP_WEB_DOOR_REFUSED = WEB_DOOR_REFUSED
 REASON_IN_PROGRESS = "pw_pass_in_progress"
 REASON_HISTORICAL_RUN = "pw_historical_run_date"
 REASON_UNEXPECTED = "unexpected_error"
@@ -387,6 +394,8 @@ def _locked_pass(
                     raise PwError(raw)
                 body = _message_body(raw, original_sender)
                 link, issue_id = issue_link(body, frozenset(str(issue["issue_id"]) for issue in issues))
+                # The subscriber link signs the account in: never on a Run Tape (#1366).
+                hold_on_tape(link, PW_SUBSCRIBER_LINK)
                 pages = fetch_issue(
                     client or SubscriberClient(source.timeout_seconds),
                     link,
@@ -404,8 +413,10 @@ def _locked_pass(
                 if not parsed.rows:
                     raise PwError("pw_zero_nonfiction_rows")
             except PwError as exc:
-                if exc.reason_code == "pw_pdf_reader_missing":
-                    raise  # every issue would fail the same way
+                if exc.reason_code in {"pw_pdf_reader_missing", NOT_RUN_SERVER}:
+                    # Every issue would fail the same way. Off the run server nothing was sent and nothing
+                    # is recorded: the issue stays pending for the run server's next pass (#1394).
+                    raise
                 summary["issues_failed"].append({"issue_date": issue_date, "reason_code": exc.reason_code})
                 if exc.reason_code in PERMANENT_ISSUE_FAILURES:
                     skip: dict[str, Any] = {"issue_date": issue_date, "reason_code": exc.reason_code}
@@ -418,8 +429,8 @@ def _locked_pass(
                 else:
                     _unqueue(retrying, issue_date)
                     retrying.append(issue_date)
-                if exc.reason_code == STOP_LINK_REJECTED:
-                    summary["stop_reason"] = STOP_LINK_REJECTED
+                if exc.reason_code in {STOP_LINK_REJECTED, STOP_WEB_DOOR_REFUSED}:
+                    summary["stop_reason"] = exc.reason_code
                 save()
                 if on_issue is not None:
                     on_issue(False)
@@ -442,9 +453,10 @@ def _locked_pass(
             waiting[:] = untried
             save()
         if summary["issues_failed"] and not summary["issues_collected"]:
-            # A refused subscriber link names the pass: it is the one failure the editor must act on.
-            if summary["stop_reason"] == STOP_LINK_REJECTED:
-                raise PwError(STOP_LINK_REJECTED)
+            # A stop names the pass: a refused subscriber link is the one failure the editor must act on,
+            # and a Host Policy refusal must not read as a failed download.
+            if summary["stop_reason"] in {STOP_LINK_REJECTED, STOP_WEB_DOOR_REFUSED}:
+                raise PwError(summary["stop_reason"])
             raise PwError(summary["issues_failed"][0]["reason_code"])
         if not source.collection_file.exists():
             save()
@@ -494,6 +506,17 @@ def collect_pw_issue_command(config_path: Path, *, backfill: bool = False) -> in
             keep_exception(exc.__cause__, WEEKLY_STAGE_NAME, omit_message=True)
         if report["reason_code"] == "pw_credentials_missing":
             report["next_action"] = "Set the PM mailbox environment credentials or ~/.config/autoscout/pm-mailbox.env."
+        if report["reason_code"] == WEB_DOOR_REFUSED:
+            report["next_action"] = (
+                "The Web Door refused a PW request by the Host Policy (configs/host-policy.json); PW did not refuse "
+                "the link, so the account needs no verification. Check the PW entries against checked_url in "
+                "autoscout/pw_issue_fetch.py."
+            )
+        if report["reason_code"] == NOT_RUN_SERVER:
+            report["next_action"] = (
+                "PW issues are fetched only on the run server; nothing was sent. Run the pass there "
+                "(docs/operator/web-door.md, The machine's role)."
+            )
         print(json.dumps(report, indent=2))
         return 2
     print(json.dumps(report, indent=2))

@@ -37,9 +37,13 @@ def _review_config(explicit: Path | None = None) -> Path | None:
 def _editor_mutation_blocked(state_dir: Path | None) -> bool:
     if state_dir is None or not weekly_run_in_progress(state_dir):
         return False
+    _print_weekly_run_in_progress()
+    return True
+
+
+def _print_weekly_run_in_progress() -> None:
     print("reason_code=weekly_run_in_progress")
     print("Идёт еженедельный поиск. Изменение не сохранено — повторите после его завершения.")
-    return True
 
 
 def _validate_iso_date(value: str) -> str:

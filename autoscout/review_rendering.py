@@ -6,6 +6,7 @@ import json
 import re
 from collections import Counter
 from collections.abc import Callable
+from collections.abc import Iterable
 from collections.abc import Mapping
 from collections.abc import Sequence
 from copy import deepcopy
@@ -13,9 +14,16 @@ from datetime import date
 from pathlib import Path
 from typing import Any
 
+from autoscout.amazon_list_presentation import CSV_COLUMN as AMAZON_LISTS_CSV_COLUMN
+from autoscout.amazon_list_presentation import DETAIL_LABEL as AMAZON_LISTS_LABEL
+from autoscout.amazon_list_presentation import amazon_list_lines
+from autoscout.amazon_list_stage import AMAZON_LISTS_FIELD
+from autoscout.amazon_list_stage import amazon_lists_of
 from autoscout.archive_backfill import archive_backfill
 from autoscout.archive_backfill import archive_batch_label
+from autoscout.author_other_books import author_books_finder
 from autoscout.autobiographical_context import autobiographical_subject_context_warning
+from autoscout.book_numbers import BookNumbers
 from autoscout.candidate_identity import candidate_id_for
 from autoscout.candidate_identity import effective_candidate_id
 from autoscout.candidate_identity import empty_alias_table
@@ -24,13 +32,17 @@ from autoscout.candidate_schema import CandidateIsbn
 from autoscout.candidate_verification import is_unrun_provider_verification
 from autoscout.candidate_verification import restore_russian_edition_from_exclusion
 from autoscout.content_description import DESCRIPTION_ATTEMPTED_STATUS
+from autoscout.content_description import DESCRIPTION_BACKFILLED_PROVENANCE
 from autoscout.content_description import DESCRIPTION_BACKFILLED_STATUS
 from autoscout.content_description import DESCRIPTION_BELOW_DEPTH_STATUS
+from autoscout.content_description import DESCRIPTION_EDITOR_CORRECTED_PROVENANCE
+from autoscout.content_description import DESCRIPTION_EDITOR_CORRECTED_STATUS
 from autoscout.content_description import DESCRIPTION_FALLBACK
 from autoscout.content_description import DESCRIPTION_GROUNDED_STATUS
 from autoscout.content_description import DESCRIPTION_NOT_ATTEMPTED_STATUS
 from autoscout.content_description import DESCRIPTION_NOT_YET_PUBLISHED_DATE_FIELD
 from autoscout.content_description import DESCRIPTION_NOT_YET_PUBLISHED_STATUS
+from autoscout.content_description import DESCRIPTION_OPERATOR_PROVENANCES
 from autoscout.content_description import DESCRIPTION_PM_DEAL_PENDING_TEXT
 from autoscout.content_description import DESCRIPTION_PM_LOGLINE_PROVENANCE
 from autoscout.content_description import DESCRIPTION_PM_LOGLINE_STATUS
@@ -49,9 +61,26 @@ from autoscout.content_description import verified_description_count
 from autoscout.description_adjudication import ADJUDICATION_PROVENANCE
 from autoscout.description_adjudication import ADJUDICATION_UNVERIFIED_PROVENANCE
 from autoscout.description_depth import meets_description_depth
+from autoscout.description_projection import matching_history_record
+from autoscout.editor_decisions import WATCH_STATUS
+from autoscout.editor_decisions import record_return_date
 from autoscout.editorial_taste_profile import TasteProfileError
 from autoscout.editorial_taste_profile import active_hard_rules
 from autoscout.editorial_taste_profile import prepare_rules
+from autoscout.housedb_catalogue_match import OURHOUSE_CATALOGUE_FIELD
+from autoscout.housedb_catalogue_match import ourhouse_catalogue_of
+from autoscout.housedb_rights_match import OURHOUSE_RIGHTS_REQUEST_FIELD
+from autoscout.housedb_rights_match import ourhouse_rights_request_of
+from autoscout.housedb_rights_presentation import DETAIL_LABEL as OURHOUSE_RIGHTS_LABEL
+from autoscout.housedb_rights_presentation import format_ourhouse_rights_request
+from autoscout.evidence_links import LIST_PAGE
+from autoscout.evidence_links import NO_MANY_BOOK_PAGES
+from autoscout.evidence_links import SOURCE_LINK_KIND_FIELD
+from autoscout.evidence_links import SOURCE_LINK_URL_FIELD
+from autoscout.evidence_links import ManyBookPages
+from autoscout.evidence_links import configured_list_pages
+from autoscout.evidence_links import row_source_link
+from autoscout.evidence_links import source_line_link
 from autoscout.exclusion_history import merge_exclusion_records
 from autoscout.fit_scores import FIT_ORDER_NOTE
 from autoscout.fit_scores import FIT_SCORE_COLUMN
@@ -67,13 +96,20 @@ from autoscout.grounded_description import prominence_structured_fields
 from autoscout.grounded_description import prominence_summary
 from autoscout.grounded_description import reason_label
 from autoscout.grounded_description import stage_outcome_map
+from autoscout.hidden_card_categories import CategoryHide
+from autoscout.html_review import LIST_PAGE_NOTE
 from autoscout.html_review import build_html_review
+from autoscout.identity import stored_author_list
 from autoscout.original_edition_presentation import format_original_edition
 from autoscout.pm_publication import is_pm_only
 from autoscout.pm_publication import is_rights_lead_only
 from autoscout.probable_duplicates import load_dismissals
 from autoscout.probable_duplicates import probable_duplicate_pairs
 from autoscout.reporting import capture_ledger_from_workflow_log
+from autoscout.review_cards import build_snapshot
+from autoscout.review_cards import record_rebuild_failure
+from autoscout.review_cards import snapshot_path
+from autoscout.review_cards import write_snapshot
 from autoscout.review_dates import ARCHIVE_DECIDED_SENTENCE
 from autoscout.review_dates import added_date
 from autoscout.review_dates import added_on_run_date_count
@@ -85,15 +121,21 @@ from autoscout.review_hiding import EARLIER_SOURCE_NAMES_FIELD
 from autoscout.review_hiding import HIDDEN_BY_DECIDED_EDITION
 from autoscout.review_hiding import HIDDEN_BY_HARD_RULE
 from autoscout.review_hiding import HIDDEN_BY_RETIRED_SOURCE
+from autoscout.review_hiding import HIDDEN_BY_SOURCE_CATEGORY
 from autoscout.review_hiding import HIDDEN_FROM_REVIEW_ARTIFACT
+from autoscout.review_hiding import SOURCE_CATEGORY_HIDDEN_LABEL
+from autoscout.review_hiding import category_hides_from_config
+from autoscout.review_hiding import configured_sources_from_config
 from autoscout.review_hiding import decided_edition_hidden_record
 from autoscout.review_hiding import evidence_source_names
 from autoscout.review_hiding import known_titles
 from autoscout.review_hiding import review_hidden_record
 from autoscout.review_hiding import withdrawn_source_names_from_config
+from autoscout.review_page import publish_review_page
 from autoscout.review_presentation import DESCRIPTION_IDENTITY_NOTE_TEXT
 from autoscout.review_presentation import description_provenance_label
 from autoscout.review_presentation import editor_status_label
+from autoscout.review_presentation import history_record_title
 from autoscout.review_presentation import review_context as presentation_review_context
 from autoscout.review_presentation import rights_deal_line
 from autoscout.review_presentation import risk_status_label
@@ -103,6 +145,19 @@ from autoscout.review_presentation import russian_verification_summary_text
 from autoscout.review_presentation import visible_risk_coverage_breakdown
 from autoscout.review_presentation import visible_risk_coverage_review_text
 from autoscout.review_presentation import visible_risk_coverage_summary_text
+from autoscout.rights_holder_groups import RULES_INVALID as RIGHTS_HOLDER_RULES_INVALID
+from autoscout.rights_holder_groups import RULES_RELATIVE_PATH as RIGHTS_HOLDER_RULES_PATH
+from autoscout.rights_holder_groups import HolderRules
+from autoscout.rights_holder_groups import RightsHolderRulesError
+from autoscout.rights_holder_groups import load_rules
+from autoscout.rights_holder_notes import NOTES_FILENAME as RIGHTS_HOLDER_NOTES_FILENAME
+from autoscout.rights_holder_notes import NOTES_INVALID as RIGHTS_HOLDER_NOTES_INVALID
+from autoscout.rights_holder_notes import RightsHolderNotesError
+from autoscout.rights_holder_notes import card_rules
+from autoscout.rights_holder_notes import notes_in_effect
+from autoscout.rights_holder_presentation import ROW_FIELD as RIGHTS_HOLDER_ROW_FIELD
+from autoscout.rights_holder_presentation import rights_holder_line
+from autoscout.rights_holder_record import read_track_record
 from autoscout.russian_artifacts import russian_verification_counts
 from autoscout.russian_edition import validate_russian_edition
 from autoscout.russian_edition_presentation import format_russian_edition
@@ -119,6 +174,7 @@ from autoscout.source_problem_notes import source_problem_lines
 from autoscout.source_problem_notes import source_problem_notes
 from autoscout.source_row_history import departure_review_lines
 from autoscout.source_run_status import summarize_source_runs
+from autoscout.source_statistics import build_source_statistics
 from autoscout.source_trial import TrialSource
 from autoscout.source_trial import row_trial_fields
 from autoscout.source_trial import trial_sources_from_config
@@ -137,6 +193,10 @@ from autoscout.weekly_report import WeeklyReportStore
 from autoscout.weekly_report import read_run_history
 from autoscout.weekly_report_row import editor_lifecycle_label
 from autoscout.weekly_report_row import editor_row_from_candidate
+from autoscout.year_end_list import YearEndList
+from autoscout.year_end_list import reported_source_names
+from autoscout.year_end_list import row_year_end_list_fields
+from autoscout.year_end_list import year_end_lists
 
 
 def markdown_table_cell(value: Any) -> str:
@@ -163,15 +223,9 @@ def _safe_history_candidate(record: dict[str, Any]) -> dict[str, Any]:
     candidate = deepcopy(record)
     identity_key = str(candidate.get("identity_key", "")).strip()
     candidate["identity_key"] = identity_key
-    authors = candidate.get("primary_authors", [])
-    if isinstance(authors, str):
-        candidate["primary_authors"] = [authors] if authors else []
-    elif isinstance(authors, list):
-        candidate["primary_authors"] = [str(author) for author in authors if str(author).strip()]
-    else:
-        candidate["primary_authors"] = []
+    candidate["primary_authors"] = stored_author_list(candidate.get("primary_authors", []))
     if not candidate.get("title") and "|" in identity_key:
-        candidate["title"] = identity_key.split("|", 1)[0].title()
+        candidate["title"] = history_record_title(candidate)
     evidence = candidate.get("source_evidence", [])
     if isinstance(evidence, dict):
         candidate["source_evidence"] = [evidence]
@@ -194,14 +248,96 @@ def _safe_history_candidate(record: dict[str, Any]) -> dict[str, Any]:
     return candidate
 
 
+def exclusions_by_identity(*groups: Sequence[Any]) -> dict[str, dict[str, Any]]:
+    """The exclusion records of *groups* (excluded history first, then the run's), merged by identity key."""
+    records_by_identity: dict[str, list[dict[str, Any]]] = {}
+    for records in groups:
+        for record in records:
+            if isinstance(record, dict) and str(record.get("identity_key", "")).strip():
+                records_by_identity.setdefault(str(record["identity_key"]).strip(), []).append(record)
+    return {identity_key: merge_exclusion_records(records) for identity_key, records in records_by_identity.items()}
+
+
+def historical_review_candidate(record: dict[str, Any], exclusion: dict[str, Any] | None) -> dict[str, Any] | None:
+    """The candidate the review shows and judges for a history record outside the current candidates.
+
+    *exclusion* is the book's merged exclusion record. ``None`` for a legacy
+    invalid record: it remains in Candidate History and has no card.
+    """
+    if historical_record_source_eligibility_exclusion_reason(record):
+        return None
+    candidate_data = deepcopy(record)
+    if exclusion:
+        for field_name in ("title", "primary_authors", "exclusion_reason", "exclusion_date"):
+            if exclusion.get(field_name):
+                candidate_data[field_name] = deepcopy(exclusion[field_name])
+        if not is_found_in_russian(exclusion.get("exclusion_reason", "")) and exclusion.get("russian_edition_url"):
+            candidate_data["russian_edition_url"] = deepcopy(exclusion["russian_edition_url"])
+        if exclusion.get("evidence"):
+            candidate_data["source_evidence"] = _merge_evidence_records(
+                candidate_data.get("source_evidence", []), exclusion["evidence"]
+            )
+        if is_found_in_russian(exclusion.get("exclusion_reason", "")):
+            current_verification = exclusion.get("russian_edition_verification")
+            restore_russian_edition_from_exclusion(candidate_data, exclusion)
+            # Keep the latest incomplete operational result visible while
+            # restoration uses the retained verified positive provenance.
+            if (
+                isinstance(current_verification, dict)
+                and is_valid_russian_edition_verification(current_verification)
+                and is_found_in_russian(candidate_data.get("russian_edition_status", ""))
+            ):
+                candidate_data["russian_edition_verification"] = deepcopy(current_verification)
+        elif isinstance(exclusion.get("russian_edition_verification"), dict):
+            candidate_data["russian_edition_verification"] = deepcopy(exclusion["russian_edition_verification"])
+        if "russian_edition_note" in exclusion:
+            candidate_data["russian_edition_note"] = deepcopy(exclusion["russian_edition_note"])
+    return _safe_history_candidate(candidate_data)
+
+
+def current_review_candidates(current_candidates: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The current candidates the review shows as such.
+
+    A current artifact can predate a newly added source-eligibility policy.
+    Apply the same canonical exclusion predicate at render time so the
+    editor does not keep seeing already-known non-book or fixture records
+    until the next full collection refresh.
+    """
+    return [
+        candidate
+        for candidate in current_candidates
+        if not ScoutingCandidate.from_mapping(candidate).exclusion_reason()
+    ]
+
+
 LIFECYCLE_ORDER = {"new": 0, "upgraded": 1, "changed": 1, "unchanged": 2, "previously_seen": 3}
 RAW_UPDATE_DELTAS = {"new", "upgraded", "changed", "unchanged"}
 PRIORITY_ORDER = {"A": 0, "B": 1, "C": 2, "D": 3}
 
 
-def _is_backfilled(provenance: Any) -> bool:
-    """True when a description provenance names an operator backfill."""
-    return isinstance(provenance, dict) and str(provenance.get("provenance", "")).strip() == "backfilled"
+def _operator_provenance(record: Mapping[str, Any]) -> str:
+    """The provenance of a usable description an operator command wrote, else ""."""
+    provenance = record.get("description_provenance")
+    name = str(provenance.get("provenance", "")).strip() if isinstance(provenance, Mapping) else ""
+    return name if name in DESCRIPTION_OPERATOR_PROVENANCES and record_has_usable_description(record) else ""
+
+
+def _markdown_source_text(row: dict[str, Any]) -> str:
+    """The Markdown review's source cell: the name with the source line's link, a list link marked as one (#1204)."""
+    link = row_source_link(row)
+    source = str(row.get("source", "") or "")
+    note = LIST_PAGE_NOTE if link.kind == LIST_PAGE else ""
+    if source and link.url:
+        return f"{source} ({link.url}){note}"
+    return (source or link.url) + (note if link.url else "")
+
+
+def _source_link_fields(
+    source_name: str, source_url: str, record: dict[str, Any], many_book_pages: ManyBookPages
+) -> dict[str, str]:
+    """The source line's link and its kind (``book_page``, ``list_page`` or ""), see ``source_line_link``."""
+    link = source_line_link(source_name, source_url, record, many_book_pages)
+    return {SOURCE_LINK_URL_FIELD: link.url, SOURCE_LINK_KIND_FIELD: link.kind}
 
 
 def _shop_link_fields(isbn: str, title: str, author: str) -> dict[str, str]:
@@ -225,8 +361,20 @@ def _render_neutral_row(
     update_delta: str | None = None,
     review_context: str = "",
     grounded_stage_record: dict[str, Any] | None = None,
+    other_key_record: Mapping[str, Any] | None = None,
+    many_book_pages: ManyBookPages = NO_MANY_BOOK_PAGES,
 ) -> dict[str, Any]:
+    """Build one row; *other_key_record* is the book's record when the row's own key has none.
+
+    Only an operator's description is read from *other_key_record* (#749);
+    every other field follows *history_record*. *many_book_pages* are the
+    review's pages that show many books, which the source line marks as a
+    list (#1204).
+    """
     history_record = history_record or {}
+    operator_record = history_record or other_key_record or {}
+    operator_provenance = _operator_provenance(operator_record)
+    text_record = operator_record if operator_provenance else history_record
     identity_key = str(candidate.get("identity_key", ""))
     # Candidate History owns the durable ID; a current snapshot only fills in
     # when no history record exists yet.
@@ -252,18 +400,36 @@ def _render_neutral_row(
     # Candidate snapshots can be older than a standalone description
     # backfill.  Description state is canonical in Candidate History, so do
     # not let a stale current snapshot mask a newer persisted description.
-    if str(history_record.get("content_description", "")).strip():
-        candidate_record["content_description"] = history_record["content_description"]
-        if "description_provenance" in history_record:
-            candidate_record["description_provenance"] = deepcopy(history_record["description_provenance"])
-        if "content_description_rejection_reason" in history_record:
-            candidate_record["content_description_rejection_reason"] = history_record[
+    if str(text_record.get("content_description", "")).strip():
+        candidate_record["content_description"] = text_record["content_description"]
+        if "description_provenance" in text_record:
+            candidate_record["description_provenance"] = deepcopy(text_record["description_provenance"])
+        if "content_description_rejection_reason" in text_record:
+            candidate_record["content_description_rejection_reason"] = text_record[
                 "content_description_rejection_reason"
             ]
     # The same holds for the Russian-edition finding (#1181): a snapshot written
     # before a later completion pass must not hide the finding history holds.
     if validate_russian_edition(history_record.get("russian_edition")):
         candidate_record["russian_edition"] = deepcopy(history_record["russian_edition"])
+    # Ourhouse's rights-request mark (#1241) is kept in history only, refreshed
+    # and removed there by the weekly stage: history decides, a snapshot never.
+    if history_record:
+        rights_request = ourhouse_rights_request_of(history_record)
+        if rights_request is None:
+            candidate_record.pop(OURHOUSE_RIGHTS_REQUEST_FIELD, None)
+        else:
+            candidate_record[OURHOUSE_RIGHTS_REQUEST_FIELD] = deepcopy(rights_request)
+        # So is Ourhouse's catalogue mark (#1240): only the catalogue pass writes it, in history.
+        catalogue = ourhouse_catalogue_of(history_record)
+        if catalogue is None:
+            candidate_record.pop(OURHOUSE_CATALOGUE_FIELD, None)
+        else:
+            candidate_record[OURHOUSE_CATALOGUE_FIELD] = deepcopy(catalogue)
+        # The Amazon List Mark (#1322) is never erased or moved backwards, so history's mark is the newest one.
+        amazon_lists = amazon_lists_of(history_record)
+        if amazon_lists is not None:
+            candidate_record[AMAZON_LISTS_FIELD] = amazon_lists
     stage_record = grounded_stage_record or {}
     if stage_record and str(stage_record.get("outcome", "")).strip() not in {
         OUTCOME_GROUNDED,
@@ -285,33 +451,16 @@ def _render_neutral_row(
             and record_has_usable_description(history_record)
         ):
             stage_record = {}
-    # A standalone editor-approved backfill can land after the weekly
-    # grounded-description stage has already recorded a not-attempted result.
-    # The canonical backfill provenance is newer than that stale stage result;
-    # project it into the same status vocabulary so the review does not show
-    # a fresh description beside "not attempted" metadata.
-    history_provenance = history_record.get("description_provenance")
-    if (
-        stage_record
-        and str(stage_record.get("outcome", "")).strip() in {OUTCOME_NOT_ATTEMPTED, OUTCOME_ATTEMPTED_NO_DESCRIPTION}
-        and isinstance(history_provenance, dict)
-        and str(history_provenance.get("provenance", "")).strip() == "backfilled"
-        and record_has_usable_description(history_record)
-    ):
-        evidence_basis = history_provenance.get("evidence_basis", [])
-        evidence_count = len(evidence_basis) if isinstance(evidence_basis, list) else 0
-        backfill_outcome = (
-            OUTCOME_SINGLE_SOURCE if evidence_count == 1 else OUTCOME_GROUNDED if evidence_count >= 2 else ""
-        )
-        if backfill_outcome:
-            stage_record = {
-                "candidate_id": str(history_record.get("candidate_id", "")),
-                "identity_key": identity_key,
-                "outcome": backfill_outcome,
-                "content_description": str(history_record.get("content_description", "")),
-                "description_provenance": deepcopy(history_provenance),
-            }
-    if not stage_record:
+    # A description the editor or an operator's research supplied is newer
+    # than any stage result, a stage failure included: a stage that accepts a
+    # description writes its own provenance to Candidate History in the same
+    # publication, so a record that still names an operator's provenance was
+    # written after the stage, or the stage's text was never admitted. No
+    # stage verified this text, so it takes no stage outcome either, nor the
+    # one a replaced text left on the record (issues #912 and #749).
+    if operator_provenance:
+        stage_record = {}
+    elif not stage_record:
         persisted_outcome = str(history_record.get("grounded_outcome", "")).strip()
         if persisted_outcome in {OUTCOME_GROUNDED, OUTCOME_SINGLE_SOURCE}:
             stage_record = {
@@ -386,9 +535,9 @@ def _render_neutral_row(
         # Nothing failed for this row: the book is not out yet, and that is
         # truer than whichever stage result sits beside it (issue #791).
         description_status = DESCRIPTION_NOT_YET_PUBLISHED_STATUS
-    elif stage_outcome in {OUTCOME_GROUNDED, OUTCOME_SINGLE_SOURCE} and _is_backfilled(
-        description_record.get("description_provenance")
-    ):
+    elif operator_provenance == DESCRIPTION_EDITOR_CORRECTED_PROVENANCE:
+        description_status = DESCRIPTION_EDITOR_CORRECTED_STATUS
+    elif operator_provenance == DESCRIPTION_BACKFILLED_PROVENANCE:
         # Research sources listed by an operator are not checked pages, so a
         # backfill never shows the grounded statuses (issue #912).
         description_status = DESCRIPTION_BACKFILLED_STATUS
@@ -431,7 +580,11 @@ def _render_neutral_row(
     if provenance_label and identity_note_text:
         provenance_display = f"{provenance_label}. {identity_note_text}"
     title_metadata = merge_title_metadata(history_record, candidate)
-    prominence_claims = stage_record.get("prominence_claims", [])
+    # A prominence claim is a cited fact about the book, so it outlives the
+    # stage text an operator's description replaced.
+    prominence_claims = ((grounded_stage_record or {}) if operator_provenance else stage_record).get(
+        "prominence_claims", []
+    )
     if not isinstance(prominence_claims, list):
         prominence_claims = []
     prominence_line = prominence_summary(prominence_claims)
@@ -493,7 +646,7 @@ def _render_neutral_row(
             "Taste profile notes": taste_notes,
         }
     )
-    if stage_record:
+    if stage_record or (operator_provenance and "Description reason" in editor_row):
         # The column always states the reason of the attempt that produced the
         # row. Writing it only when a reason exists left a repaired row showing
         # the reason of the attempt that had failed before it, next to a
@@ -501,6 +654,10 @@ def _render_neutral_row(
         editor_row["Description reason"] = reason_label(stage_reason) if stage_reason else ""
     elif stage_reason:
         editor_row["Description reason"] = reason_label(stage_reason)
+    # The row comes from the CSV of the previous render, which may describe a
+    # text that has since been replaced.
+    editor_row.pop("Description provenance", None)
+    editor_row.pop("Description depth", None)
     if prominence_line:
         editor_row["Prominence"] = prominence_line
     if prominence_claim_type:
@@ -533,8 +690,14 @@ def _render_neutral_row(
     if russian_text:
         # Same contract as the original edition: the mark with its evidence link (#1181).
         editor_row["Russian-edition finding"] = f"{russian_text} ({russian_url})"
+    editor_row.pop("Ourhouse rights request", None)
+    rights_request_text = format_ourhouse_rights_request(candidate_record)
+    if rights_request_text:
+        # Same conditional-column contract: a run with no request mark keeps its CSV shape (#1241).
+        editor_row["Ourhouse rights request"] = rights_request_text
     return {
         "idx": 0,
+        "book_number": None,
         "identity_key": identity_key,
         "candidate_id": candidate_id,
         "short_candidate_id": "",
@@ -556,6 +719,10 @@ def _render_neutral_row(
         VISIBLE_RISK_SCREEN_COVERAGE_FIELD: deepcopy(candidate_record.get(VISIBLE_RISK_SCREEN_COVERAGE_FIELD)),
         "editor_status": editor_status,
         "editor_note": editor_note,
+        # Only Candidate History keeps the return date, and only beside the decision it belongs to (#1203).
+        "editor_return_date": (
+            (record_return_date(history_record) or "") if editor_status.strip() == WATCH_STATUS else ""
+        ),
         "description": displayed_description,
         "description_status": description_status,
         "description_meets_depth": description_meets_depth,
@@ -581,9 +748,13 @@ def _render_neutral_row(
         "original_edition": deepcopy(candidate_record.get("original_edition")),
         "russian_edition": deepcopy(candidate_record.get("russian_edition")),
         "work_age": deepcopy(candidate_record.get("work_age")),
+        OURHOUSE_RIGHTS_REQUEST_FIELD: deepcopy(ourhouse_rights_request_of(candidate_record)),
+        OURHOUSE_CATALOGUE_FIELD: deepcopy(ourhouse_catalogue_of(candidate_record)),
+        AMAZON_LISTS_FIELD: deepcopy(amazon_lists_of(candidate_record)),
         "content_description": raw_content_description,
         "content_description_rejection_reason": rejection_reason,
-        "english_title": str(candidate_record.get("english_title", "")),
+        # A stored null English title is no title, not the text "None" (#1206).
+        "english_title": str(candidate_record.get("english_title") or ""),
         "english_author_display": str(candidate_record.get("english_author_display", "")),
         "english_title_type": str(candidate_record.get("english_title_type", "")),
         "english_title_provenance": deepcopy(candidate_record.get("english_title_provenance")),
@@ -598,6 +769,10 @@ def _render_neutral_row(
         # ``source``: description coverage names fallbacks by source (#759).
         "source_names": candidate_source_names(candidate_record),
         "source_url": str(row.get("Source URL", "")),
+        # What the source line links (#1204): the book's page on the source, or the list it was read from.
+        **_source_link_fields(
+            str(row.get("Source", "")), str(row.get("Source URL", "")), candidate_record, many_book_pages
+        ),
         "source_country": str(primary_source.get("country", "") or primary_source.get("market", "")),
         "taste_notes": taste_notes,
         "links": str(row.get("Links", "")),
@@ -636,8 +811,13 @@ def _build_review_rows(
     id_to_row: dict[str, dict[str, str]],
     history: dict[str, dict[str, Any]],
     grounded_stage: dict[str, dict[str, Any]] | None = None,
+    other_key_record: Callable[[dict[str, Any]], Mapping[str, Any] | None] = lambda _candidate: None,
+    many_book_pages: ManyBookPages = NO_MANY_BOOK_PAGES,
 ) -> list[dict[str, Any]]:
-    """Assemble the render-neutral row model for the current run."""
+    """Assemble the render-neutral row model for the current run.
+
+    *other_key_record* finds the record of a row whose own key has none.
+    """
     grounded_stage = grounded_stage or {}
     return [
         _render_neutral_row(
@@ -645,9 +825,26 @@ def _build_review_rows(
             id_to_row.get(str(candidate.get("identity_key", "")), editor_row_from_candidate(candidate)),
             history.get(str(candidate.get("identity_key", ""))),
             grounded_stage_record=grounded_stage.get(str(candidate.get("candidate_id", ""))),
+            other_key_record=(
+                None if str(candidate.get("identity_key", "")) in history else other_key_record(candidate)
+            ),
+            many_book_pages=many_book_pages,
         )
         for candidate in candidates
     ]
+
+
+def _operator_record_finder(
+    history: list[dict[str, Any]], by_identity: dict[str, dict[str, Any]], aliases: dict[str, Any] | None
+) -> Callable[[dict[str, Any]], Mapping[str, Any] | None]:
+    """Find the record of a row under another key, as a description projection matches it.
+
+    Matching compares the row with the whole history, so nothing is matched
+    without an alias table or while no record holds an operator's description.
+    """
+    if aliases is None or not any(_operator_provenance(record) for record in by_identity.values()):
+        return lambda _candidate: None
+    return lambda candidate: matching_history_record(candidate, history, by_identity, aliases)
 
 
 def _review_tie_break_key(row: dict[str, Any]) -> tuple[int, int, str, str]:
@@ -706,6 +903,55 @@ def current_review_order(
     return [str(row.get("identity_key", "")) for row in reading_order(rows)]
 
 
+def linked_decision_finder(
+    history: list[Any], alias_table: dict[str, Any], dismissals: list[dict[str, Any]]
+) -> Callable[[Mapping[str, Any]], list[dict[str, Any]]]:
+    """Find the linked records of a review row's book that carry an editor decision.
+
+    They are records of one book under different identities: another edition,
+    or a duplicate. Each side learns the other's decision.
+    """
+    return linked_decisions_of_pairs(
+        history, alias_table, probable_duplicate_pairs(history, alias_table, dismissals)["pairs"]
+    )
+
+
+def linked_decisions_of_pairs(
+    history: list[Any], alias_table: dict[str, Any], pairs: list[dict[str, Any]]
+) -> Callable[[Mapping[str, Any]], list[dict[str, Any]]]:
+    """``linked_decision_finder`` over the already computed probable *pairs* of *history*."""
+    titles_by_identity = {
+        str(record.get("identity_key", "")): known_titles(record) for record in history if isinstance(record, dict)
+    }
+    linked: dict[str, list[dict[str, Any]]] = {}
+    for pair in pairs:
+        first, second = pair["records"]
+        for source, other in ((first, second), (second, first)):
+            if not other["editor_status"].strip():
+                continue
+            wording = "другое издание" if pair["kind"] == "possible_editions" else "эту книгу в другой записи"
+            message = f"Уже рассматривали {wording}: «{other['title']}» — {editor_status_label(other['editor_status'])}"
+            if other["editor_note"].strip():
+                message += f". Заметка: {other['editor_note'].strip()}"
+            linked.setdefault(effective_candidate_id(source["candidate_id"], alias_table), []).append(
+                {
+                    **other,
+                    "message": message,
+                    "signals": pair["signals"],
+                    "linked_titles": (
+                        titles_by_identity.get(source["identity_key"], []),
+                        titles_by_identity.get(other["identity_key"], []),
+                    ),
+                }
+            )
+
+    def linked_decisions(row: Mapping[str, Any]) -> list[dict[str, Any]]:
+        durable_id = effective_candidate_id(row["candidate_id"] or candidate_id_for(row["identity_key"]), alias_table)
+        return sorted(linked.get(durable_id, []), key=lambda other: (other["title"], other["identity_key"]))
+
+    return linked_decisions
+
+
 def assemble_cumulative_review(
     current_candidates: list[dict[str, Any]],
     candidate_history: list[dict[str, Any]],
@@ -720,10 +966,15 @@ def assemble_cumulative_review(
     retained_candidate_ids: list[str] | None = None,
     hard_rules: list[dict[str, Any]] | None = None,
     withdrawn_sources: frozenset[str] | None = None,
+    category_hides: Sequence[CategoryHide] = (),
     fit_scores: FitScores | None = None,
     order_by_fit: bool = False,
     trial_sources: Mapping[str, TrialSource] | None = None,
+    year_end_list_sources: Mapping[str, YearEndList] | None = None,
     decided_editions_of: Callable[[Mapping[str, Any]], Sequence[Mapping[str, Any]]] | None = None,
+    book_numbers: BookNumbers | None = None,
+    aliases: dict[str, Any] | None = None,
+    list_urls: Iterable[str] = (),
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Project current evidence and history into one deterministic review.
 
@@ -733,8 +984,9 @@ def assemble_cumulative_review(
     ``editor_row`` for all editor-facing representations.
 
     A row that an active Hard Rule in *hard_rules* matches, or whose every
-    source is in *withdrawn_sources*, is left out of the rows and listed
-    under ``review_hidden_cards`` in the summary (#1025).
+    source is in *withdrawn_sources*, or whose only source hides its category
+    in *category_hides* (#1205), is left out of the rows and listed under
+    ``review_hidden_cards`` in the summary (#1025).
 
     Each row carries the recorded fit score of its book under ``fit_score``,
     ``None`` when *fit_scores* has none for it. With *order_by_fit* the rows
@@ -742,12 +994,29 @@ def assemble_cumulative_review(
     the order they have without it; the renderers group the rows by date, so
     the books of one date are then in fit order (#1105).
 
+    *aliases* is the identity alias table a row under an older key of its book
+    is matched with, so an operator's description of the book wins there too.
+
     Each row names the Probation Sources in *trial_sources* that report its
     book under ``trial_sources``.
+
+    Each row names the Year-End Lists in *year_end_list_sources* that report
+    its book under ``year_end_lists`` (#1304): its current sources and every
+    source its Candidate History record names, ``earlier_source_names``
+    included, since the history keeps only the last run's evidence. A current
+    row reads the record its editor decision comes from: the one under its
+    identity key, else, with an alias table, the record of the same book
+    under another key.
 
     *decided_editions_of* gives the linked records of a row's book that carry
     an editor decision. An undecided row whose linked decisions all settle the
     book is left out and listed under ``review_hidden_cards`` as well.
+
+    A row's source line marks its link as a list (#1204) when the page shows
+    many books: carried for two or more titles by one source among the
+    current candidates, every Candidate History record and every exclusion
+    record (excluded history and this run's exclusions), or one of the
+    configured sources' *list_urls*, given as configured.
     """
     # Each rule is prepared once for the whole review, not once per card (#1165).
     prepared_rules = prepare_rules(hard_rules or [])
@@ -759,20 +1028,28 @@ def assemble_cumulative_review(
         for record in candidate_history
         if isinstance(record, dict) and str(record.get("identity_key", "")).strip()
     }
-    # A current artifact can predate a newly added source-eligibility policy.
-    # Apply the same canonical exclusion predicate at render time so the
-    # editor does not keep seeing already-known non-book or fixture records
-    # until the next full collection refresh.
-    current_candidates = [
-        candidate
-        for candidate in current_candidates
-        if not ScoutingCandidate.from_mapping(candidate).exclusion_reason()
-    ]
+    many_book_pages = ManyBookPages.of(
+        [
+            *current_candidates,
+            *candidate_history,
+            *(excluded_candidate_history or []),
+            *(current_exclusions or []),
+        ],
+        list_urls,
+    )
+    current_candidates = current_review_candidates(current_candidates)
     current_ids = {str(candidate.get("identity_key", "")) for candidate in current_candidates}
     grounded_stage = stage_outcome_map(grounded_description_stage)
-    rows: list[dict[str, Any]] = _build_review_rows(current_candidates, id_to_row, history_by_identity, grounded_stage)
+    rows: list[dict[str, Any]] = _build_review_rows(
+        current_candidates,
+        id_to_row,
+        history_by_identity,
+        grounded_stage,
+        _operator_record_finder(candidate_history, history_by_identity, aliases),
+        many_book_pages,
+    )
     rows.sort(key=_current_sort_key)
-    if prepared_rules or withdrawn_sources:
+    if prepared_rules or withdrawn_sources or category_hides:
         for current in current_candidates:
             current_key = str(current.get("identity_key", ""))
             stored_record = history_by_identity.get(current_key.strip(), {})
@@ -790,6 +1067,7 @@ def assemble_cumulative_review(
                 prepared_rules,
                 withdrawn_sources,
                 editor_status=str(stored_status or current.get("editor_status", "")),
+                category_hides=category_hides,
             )
             if hidden_record is not None:
                 review_hidden[current_key] = {**hidden_record, "identity_key": current_key}
@@ -799,16 +1077,7 @@ def assemble_cumulative_review(
         for record in (suppressed_candidates or [])
         if isinstance(record, dict) and str(record.get("identity_key", "")).strip()
     }
-    exclusion_records_by_identity: dict[str, list[dict[str, Any]]] = {}
-    for records in (excluded_candidate_history or [], current_exclusions or []):
-        for record in records:
-            if isinstance(record, dict) and str(record.get("identity_key", "")).strip():
-                identity_key = str(record["identity_key"]).strip()
-                exclusion_records_by_identity.setdefault(identity_key, []).append(record)
-    excluded_by_identity = {
-        identity_key: merge_exclusion_records(records)
-        for identity_key, records in exclusion_records_by_identity.items()
-    }
+    excluded_by_identity = exclusions_by_identity(excluded_candidate_history or [], current_exclusions or [])
 
     historical_rows: list[dict[str, Any]] = []
     historical_ids = list(history_by_identity)
@@ -816,38 +1085,10 @@ def assemble_cumulative_review(
         if identity_key in current_ids:
             continue
         record = history_by_identity.get(identity_key, {})
-        if historical_record_source_eligibility_exclusion_reason(record):
-            # Legacy invalid records remain in Candidate History.  This is a
-            # read-only editor-review projection filter.
-            continue
         exclusion = excluded_by_identity.get(identity_key)
-        candidate_data = deepcopy(record)
-        if exclusion:
-            for field_name in ("title", "primary_authors", "exclusion_reason", "exclusion_date"):
-                if exclusion.get(field_name):
-                    candidate_data[field_name] = deepcopy(exclusion[field_name])
-            if not is_found_in_russian(exclusion.get("exclusion_reason", "")) and exclusion.get("russian_edition_url"):
-                candidate_data["russian_edition_url"] = deepcopy(exclusion["russian_edition_url"])
-            if exclusion.get("evidence"):
-                candidate_data["source_evidence"] = _merge_evidence_records(
-                    candidate_data.get("source_evidence", []), exclusion["evidence"]
-                )
-            if is_found_in_russian(exclusion.get("exclusion_reason", "")):
-                current_verification = exclusion.get("russian_edition_verification")
-                restore_russian_edition_from_exclusion(candidate_data, exclusion)
-                # Keep the latest incomplete operational result visible while
-                # restoration uses the retained verified positive provenance.
-                if (
-                    isinstance(current_verification, dict)
-                    and is_valid_russian_edition_verification(current_verification)
-                    and is_found_in_russian(candidate_data.get("russian_edition_status", ""))
-                ):
-                    candidate_data["russian_edition_verification"] = deepcopy(current_verification)
-            elif isinstance(exclusion.get("russian_edition_verification"), dict):
-                candidate_data["russian_edition_verification"] = deepcopy(exclusion["russian_edition_verification"])
-            if "russian_edition_note" in exclusion:
-                candidate_data["russian_edition_note"] = deepcopy(exclusion["russian_edition_note"])
-        candidate = _safe_history_candidate(candidate_data)
+        candidate = historical_review_candidate(record, exclusion)
+        if candidate is None:
+            continue
         review_contexts: list[str] = []
         rule_id = str(record.get("hidden_by_rule_id", "")).strip()
         rule_reason = str(record.get("hidden_by_rule_reason", "")).strip()
@@ -868,9 +1109,13 @@ def assemble_cumulative_review(
         elif editor_status in {"reject", "already_known"}:
             review_contexts.append(f"Previously suppressed by editor status '{editor_status}'.")
         review_context = "; ".join(review_contexts)
-        if prepared_rules or withdrawn_sources:
+        if prepared_rules or withdrawn_sources or category_hides:
             hidden_record = review_hidden_record(
-                candidate, prepared_rules, withdrawn_sources, editor_status=editor_status
+                candidate,
+                prepared_rules,
+                withdrawn_sources,
+                editor_status=editor_status,
+                category_hides=category_hides,
             )
             if hidden_record is not None:
                 review_hidden[identity_key] = {**hidden_record, "identity_key": identity_key}
@@ -895,6 +1140,7 @@ def assemble_cumulative_review(
             record,
             update_delta="previously_seen",
             review_context=review_context,
+            many_book_pages=many_book_pages,
         )
         historical_row["_last_seen_date"] = str(
             (exclusion or {}).get("exclusion_date", "") or record.get("last_seen_date", "")
@@ -975,7 +1221,10 @@ def assemble_cumulative_review(
             )
         )
     for idx, review_row in enumerate(rows, start=1):
+        # ``idx`` is the row's place in this review, which the HTML script
+        # restores; the ``#`` column shows the book's permanent number (#1246).
         review_row["idx"] = idx
+        review_row["book_number"] = book_numbers.of_record(review_row) if book_numbers is not None else None
         review_row["editor_row"]["Candidate ID"] = review_row["identity_key"]
         review_row["editor_row"]["Durable Candidate ID"] = review_row["candidate_id"]
         review_row["short_candidate_id"] = short_ids.get(review_row["candidate_id"], "")
@@ -1007,6 +1256,7 @@ def assemble_cumulative_review(
         "retired_source_hidden_count": sum(
             card["hidden_by"] == HIDDEN_BY_RETIRED_SOURCE for card in review_hidden_cards
         ),
+        "category_hidden_count": sum(card["hidden_by"] == HIDDEN_BY_SOURCE_CATEGORY for card in review_hidden_cards),
     }
     if archive_batches:
         # Present only when the review shows a book from an archive backfill,
@@ -1070,8 +1320,24 @@ def assemble_cumulative_review(
         summary["russian_verification_breakdown"] = russian_breakdown
     if rows:
         summary["visible_risk_screen_coverage_breakdown"] = visible_risk_coverage_breakdown(rows)
+    current_by_identity = {
+        str(candidate.get("identity_key", "")).strip(): candidate for candidate in current_candidates
+    }
     for row in rows:
         row.update(row_trial_fields(row.get("source_names") or [], trial_sources or {}))
+        if not year_end_list_sources:
+            row.update(row_year_end_list_fields((), {}))
+            continue
+        row_key = str(row.get("identity_key", "")).strip()
+        current_candidate = current_by_identity.get(row_key)
+        stored: Mapping[str, Any] | None = history_by_identity.get(row_key)
+        if stored is None and current_candidate is not None and aliases is not None:
+            stored = matching_history_record(current_candidate, candidate_history, history_by_identity, aliases)
+        row.update(
+            row_year_end_list_fields(
+                {*(row.get("source_names") or []), *reported_source_names(stored)}, year_end_list_sources
+            )
+        )
     return rows, summary
 
 
@@ -1111,18 +1377,21 @@ def archive_block_text(entry: dict[str, Any]) -> str:
 
 
 def review_withheld_line(counts: dict[str, Any]) -> str:
-    """Say how many cards Hard Rules, retired sources and decisions on other editions keep out of the review.
+    """Say how many cards each reason to withhold one keeps out of the review.
 
     Empty when nothing is withheld, so a review without such cards reads as before.
     """
     rule_hidden = int(counts.get("rule_hidden_count", 0) or 0)
     retired_hidden = int(counts.get("retired_source_hidden_count", 0) or 0)
     edition_hidden = int(counts.get("decided_edition_hidden_count", 0) or 0)
-    if not rule_hidden and not retired_hidden and not edition_hidden:
+    category_hidden = int(counts.get("category_hidden_count", 0) or 0)
+    if not (rule_hidden or retired_hidden or edition_hidden or category_hidden):
         return ""
     line = f"правилами редактора — {rule_hidden}, из отключённых источников — {retired_hidden}"
     if edition_hidden:
         line += f", {DECIDED_EDITION_HIDDEN_LABEL} — {edition_hidden}"
+    if category_hidden:
+        line += f", {SOURCE_CATEGORY_HIDDEN_LABEL} — {category_hidden}"
     return line + "."
 
 
@@ -1158,19 +1427,27 @@ def _is_inherited_unrun_verification(verification: dict[str, Any], review_date: 
 def _russian_edition_markdown_cell(row: dict[str, Any]) -> str:
     """The Russian-edition mark followed by a Markdown link to its evidence (#1181).
 
-    The record's text is shown literally in a Markdown preview: ``&``, ``<``
-    and ``>`` become HTML entities, and the characters that change meaning in
-    a table cell line (backslash, backtick, ``*``, ``_`` and brackets) are
-    backslash-escaped. The URL is percent-encoded where Markdown would end it
-    early. The table cell escaping (``|``, newlines) is applied by the caller.
+    The record's text is shown literally (see ``_markdown_literal``). The URL
+    is percent-encoded where Markdown would end it early. The table cell
+    escaping (``|``, newlines) is applied by the caller.
     """
     text, url, label = format_russian_edition(row)
     if not text:
         return ""
-    entities = "".join(_MARKDOWN_TEXT_ENTITIES.get(char, char) for char in text)
-    escaped_text = re.sub(r"([\\`*_\[\]])", r"\\\1", entities)
     safe_url = "".join(_MARKDOWN_URL_ESCAPES.get(char, char) for char in url)
-    return f"{escaped_text} [{label}]({safe_url})"
+    return f"{_markdown_literal(text)} [{label}]({safe_url})"
+
+
+def _markdown_literal(text: str) -> str:
+    """*text* as a Markdown preview shows it literally in a table cell line (#1181, #1323).
+
+    ``&``, ``<`` and ``>`` become HTML entities, and the characters that change
+    meaning in a table cell line (backslash, backtick, ``*``, ``_``, ``~`` and
+    brackets) are backslash-escaped. The table cell escaping (``|``, newlines)
+    is applied by ``markdown_table_cell``.
+    """
+    entities = "".join(_MARKDOWN_TEXT_ENTITIES.get(char, char) for char in text)
+    return re.sub(r"([\\`*_~\[\]])", r"\\\1", entities)
 
 
 _MARKDOWN_TEXT_ENTITIES = {"&": "&amp;", "<": "&lt;", ">": "&gt;"}
@@ -1203,10 +1480,16 @@ def _markdown_review_table(rows: list[dict[str, Any]], review_date: str) -> list
     show_rights_deal_column = any(str(row.get("rights_deal", "")).strip() for row in rows)
     show_original_column = any(format_original_edition(row)[0] for row in rows)
     show_russian_finding_column = any(format_russian_edition(row)[0] for row in rows)
+    # And for Ourhouse's rights-request mark (#1241): a review without one keeps its exact table shape.
+    show_rights_request_column = any(format_ourhouse_rights_request(row) for row in rows)
+    # And for the Amazon List Mark (#1323): a review without one keeps its exact table shape.
+    show_amazon_column = any(amazon_list_lines(row, review_date) for row in rows)
     show_earlier_column = any(row["earlier_edition_decisions"] for row in rows)
     show_archive_column = any(row["archive_pending"] for row in rows)
     # And for the fit score (#1105): a review with no recorded score keeps its exact table shape.
     show_fit_column = any(row["fit_score"] is not None for row in rows)
+    # And for the return date of a watched book (#1203): a review without one keeps its exact table shape.
+    show_return_column = any(row["editor_return_date"] for row in rows)
     review_columns = [
         "#",
         "ID",
@@ -1218,6 +1501,8 @@ def _markdown_review_table(rows: list[dict[str, Any]], review_date: str) -> list
         "Контекст",
         *(["Оригинал"] if show_original_column else []),
         *(["Поиск русского издания"] if show_russian_finding_column else []),
+        *([OURHOUSE_RIGHTS_LABEL] if show_rights_request_column else []),
+        *([AMAZON_LISTS_LABEL] if show_amazon_column else []),
         *(["Другое издание"] if show_earlier_column else []),
         *(["Сделка о правах"] if show_rights_deal_column else []),
         "Приоритет",
@@ -1232,6 +1517,7 @@ def _markdown_review_table(rows: list[dict[str, Any]], review_date: str) -> list
         *(["Источники описания"] if show_provenance_column else []),
         "Причина описания",
         "Решение редактора",
+        *(["Вернуться"] if show_return_column else []),
         "Источник",
         "Заметка редактора",
     ]
@@ -1251,7 +1537,7 @@ def _markdown_review_table(rows: list[dict[str, Any]], review_date: str) -> list
             + " | ".join(
                 markdown_table_cell(value)
                 for value in (
-                    row["idx"],
+                    "" if row["book_number"] is None else row["book_number"],
                     row["short_candidate_id"],
                     str(row["title"])[:60],
                     str(row["authors"])[:40],
@@ -1261,6 +1547,12 @@ def _markdown_review_table(rows: list[dict[str, Any]], review_date: str) -> list
                     presentation_review_context(row["review_context"]),
                     *((format_original_edition(row)[0],) if show_original_column else ()),
                     *((_russian_edition_markdown_cell(row),) if show_russian_finding_column else ()),
+                    *((format_ourhouse_rights_request(row),) if show_rights_request_column else ()),
+                    *(
+                        ("<br>".join(_markdown_literal(line) for line in amazon_list_lines(row, review_date)),)
+                        if show_amazon_column
+                        else ()
+                    ),
                     *(("; ".join(row["earlier_edition_decisions"]),) if show_earlier_column else ()),
                     *rights_deal_cell,
                     row["priority"],
@@ -1275,15 +1567,41 @@ def _markdown_review_table(rows: list[dict[str, Any]], review_date: str) -> list
                     *provenance_cell,
                     row["description_stage_reason"],
                     editor_status_label(row["editor_status"]),
-                    f"{row['source']} ({row['source_url']})"
-                    if row["source"] and row["source_url"]
-                    else row["source"] or row["source_url"],
+                    *((row["editor_return_date"],) if show_return_column else ()),
+                    _markdown_source_text(row),
                     row["editor_note"],
                 )
             )
             + " |"
         )
     return lines
+
+
+def _add_rights_holder_lines(rows: list[dict[str, Any]], output_dir: Path, state_dir: Path) -> None:
+    """Put the «Правообладатель и [издательство]» line on each row (#1257, #1259).
+
+    From the rules file, the run's track record and the editor's notes in
+    effect for *state_dir*. Only the HTML card and the cards snapshot read
+    it. A malformed rules file gives no line on any card and is reported; a
+    malformed notes file gives the records without any note and is reported;
+    a missing or malformed track record leaves the editor's notes alone.
+    """
+    try:
+        rules: HolderRules | None = load_rules()
+    except RightsHolderRulesError:
+        print(f"warning={RIGHTS_HOLDER_RULES_INVALID} ({RIGHTS_HOLDER_RULES_PATH.as_posix()})")
+        rules = None
+    try:
+        notes = notes_in_effect(state_dir, rules).notes
+    except RightsHolderNotesError:
+        print(f"warning={RIGHTS_HOLDER_NOTES_INVALID} ({RIGHTS_HOLDER_NOTES_FILENAME})")
+        notes = ()
+    line_rules, notes_by_group = card_rules(rules, notes) if rules is not None else (None, {})
+    track_record = read_track_record(output_dir)
+    for row in rows:
+        row[RIGHTS_HOLDER_ROW_FIELD] = rights_holder_line(
+            row.get("publisher"), line_rules, track_record, notes_by_group
+        )
 
 
 def render_review(
@@ -1297,8 +1615,8 @@ def render_review(
     """Render the cumulative review from the run artifacts and the state.
 
     *config_path* names the weekly configuration whose retired sources
-    withdraw their cards (#1025). Without it no source is treated as
-    withdrawn; the active Hard Rules apply either way.
+    withdraw their cards (#1025) and whose sources hide categories (#1205).
+    Without it no source is treated as withdrawn and no category is hidden; the active Hard Rules apply either way.
 
     Canonical state is read through *state_store*, the run's store for
     *state_dir*, or a store opened here with the backend *config_path*
@@ -1373,49 +1691,24 @@ def render_review(
         print("error=editorial_profile_invalid")
         return 1
     withdrawn_sources: frozenset[str] = frozenset()
+    category_hides: tuple[CategoryHide, ...] = ()
     trial_sources: dict[str, TrialSource] = {}
+    portfolio_sources: list[Any] = []
     if config_path is not None:
         try:
+            portfolio_sources = configured_sources_from_config(config_path)
             withdrawn_sources = withdrawn_source_names_from_config(config_path)
+            category_hides = category_hides_from_config(config_path)
             trial_sources = trial_sources_from_config(config_path)
         except (ValueError, json.JSONDecodeError):
             print("error=review_config_invalid")
             return 1
     order_by_fit = fit_ordering_enabled(config_path)
-    # Records of one book under different identities: another edition, or a
-    # duplicate. Each side learns the other's decision.
-    pairs = probable_duplicate_pairs(history_records, alias_table, load_dismissals(state_dir or output_dir))["pairs"]
-    titles_by_identity = {
-        str(record.get("identity_key", "")): known_titles(record)
-        for record in history_records
-        if isinstance(record, dict)
-    }
-    linked: dict[str, list[dict[str, Any]]] = {}
-    for pair in pairs:
-        first, second = pair["records"]
-        for source, other in ((first, second), (second, first)):
-            if not other["editor_status"].strip():
-                continue
-            wording = "другое издание" if pair["kind"] == "possible_editions" else "эту книгу в другой записи"
-            message = f"Уже рассматривали {wording}: «{other['title']}» — {editor_status_label(other['editor_status'])}"
-            if other["editor_note"].strip():
-                message += f". Заметка: {other['editor_note'].strip()}"
-            linked.setdefault(effective_candidate_id(source["candidate_id"], alias_table), []).append(
-                {
-                    **other,
-                    "message": message,
-                    "signals": pair["signals"],
-                    "linked_titles": (
-                        titles_by_identity.get(source["identity_key"], []),
-                        titles_by_identity.get(other["identity_key"], []),
-                    ),
-                }
-            )
-
-    def linked_decisions(row: Mapping[str, Any]) -> list[dict[str, Any]]:
-        durable_id = effective_candidate_id(row["candidate_id"] or candidate_id_for(row["identity_key"]), alias_table)
-        return sorted(linked.get(durable_id, []), key=lambda other: (other["title"], other["identity_key"]))
-
+    probable_pairs = probable_duplicate_pairs(history_records, alias_table, load_dismissals(state_dir or output_dir))[
+        "pairs"
+    ]
+    linked_decisions = linked_decisions_of_pairs(history_records, alias_table, probable_pairs)
+    author_other_books = author_books_finder(history_records, alias_table, probable_pairs)
     rows, summary = assemble_cumulative_review(
         candidates,
         history_records,
@@ -1429,10 +1722,15 @@ def render_review(
         retained_candidate_ids=sorted({*alias_table.get("candidates", {}), *alias_table.get("redirects", {})}),
         hard_rules=hard_rules,
         withdrawn_sources=withdrawn_sources,
+        category_hides=category_hides,
         fit_scores=read_fit_scores(output_dir, alias_table),
         order_by_fit=order_by_fit,
         trial_sources=trial_sources,
+        year_end_list_sources=year_end_lists(portfolio_sources),
         decided_editions_of=linked_decisions,
+        book_numbers=BookNumbers.of(alias_table),
+        aliases=alias_table,
+        list_urls=configured_list_pages(portfolio_sources),
     )
     review_hidden_cards = summary.pop("review_hidden_cards")
 
@@ -1446,10 +1744,17 @@ def render_review(
     for row in rows:
         messages = [other["message"] for other in linked_decisions(row)]
         row["earlier_edition_decisions"] = messages
+        row["author_other_books"] = author_other_books(row)
         row["withheld_editions"] = sorted(withheld_editions.get(row["identity_key"], []))
         row["editor_row"].pop("Earlier edition decision", None)
         if messages:
             row["editor_row"]["Earlier edition decision"] = "; ".join(messages)
+        row["editor_row"].pop(AMAZON_LISTS_CSV_COLUMN, None)
+        amazon_lines = amazon_list_lines(row, review_date)
+        if amazon_lines:
+            # Same conditional-column contract; the lines of one book share its one cell (#1323).
+            row["editor_row"][AMAZON_LISTS_CSV_COLUMN] = "\n".join(amazon_lines)
+    _add_rights_holder_lines(rows, output_dir, state_dir or output_dir)
 
     lines = [
         "# Еженедельный обзор AutoScout",
@@ -1656,10 +1961,16 @@ def render_review(
         html_summary["russian_verification_breakdown"] = summary["russian_verification_breakdown"]
     if summary.get("visible_risk_screen_coverage_breakdown"):
         html_summary["visible_risk_screen_coverage_breakdown"] = summary["visible_risk_screen_coverage_breakdown"]
+    configured_sources = [source for source in portfolio_sources or [] if isinstance(source, Mapping)]
+    if configured_sources:
+        # The source statistics tab (#1296) reports on the configured portfolio: a render
+        # without a configuration, or with one that names no source, keeps the page without it.
+        html_summary["source_statistics"] = build_source_statistics(history_records, configured_sources, review_date)
     html_path = report_store.path("weekly-review.html")
     html_value = build_html_review(rows, html_summary)
 
     desc_cov = summary.get("description_coverage", {})
+    publish_error: Exception | None = None
     with report_store.transaction("render-review"):
         report_store.write_text("weekly-review.md", "\n".join(lines) + "\n")
         report_store.write_editor_csv([row["editor_row"] for row in rows])
@@ -1670,6 +1981,41 @@ def render_review(
         # once none is, so the file never names cards that are back in the review.
         if review_hidden_cards or report_store.path(HIDDEN_FROM_REVIEW_ARTIFACT).exists():
             report_store.write_json(HIDDEN_FROM_REVIEW_ARTIFACT, review_hidden_cards)
+        # The review cards snapshot for a remote client (#1198) is published
+        # under the same lock as the review, so an older render can never
+        # replace a newer render's snapshot. Nothing it raises may fail or
+        # change the review or the transaction: the previous snapshot stays,
+        # and a marker beside it makes the read side report it as stale.
+        try:
+            cards_snapshot = build_snapshot(
+                rows,
+                run_date=review_date,
+                operation_id=str(run_summary.get("operation_id", "")).strip(),
+                redirects={
+                    str(old): effective_candidate_id(str(old), alias_table)
+                    for old in alias_table.get("redirects", {}) or {}
+                },
+                retired_numbers=BookNumbers.of(alias_table).retired(),
+                review_html=html_path,
+                review_html_text=html_value,
+            )
+            write_snapshot(snapshot_path(state_dir or output_dir), cards_snapshot)
+        except Exception as error:  # A remote client's view never stops the render.
+            print(f"review_cards_snapshot=failed ({type(error).__name__})")
+            record_rebuild_failure(state_dir or output_dir, error)
+        # The served copy of the production review (#1355), last and under the
+        # same lock, so an older render never replaces a newer one's page.
+        # Unlike the snapshot, a failure fails the render, but only after the
+        # transaction has ended: the review in the run folder is complete and
+        # readable, the previous complete page stays served, and the next
+        # render publishes again.
+        try:
+            if publish_review_page(html_path, html_value):
+                print("review_page_published=yes")
+        except Exception as error:
+            publish_error = error
+    if publish_error is not None:
+        raise publish_error
     if review_hidden_cards:
         print(f"review_rule_hidden_count={summary['rule_hidden_count']}")
         print(f"review_retired_source_hidden_count={summary['retired_source_hidden_count']}")

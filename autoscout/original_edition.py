@@ -619,7 +619,7 @@ def _year(value: Any) -> int | None:
         return None
     if isinstance(value, int):
         return value
-    if isinstance(value, str) and value.strip().isdigit():
+    if isinstance(value, str) and value.strip().isdecimal():
         return int(value.strip())
     return None
 
@@ -852,8 +852,11 @@ PROPOSAL_RESPONSE_SCHEMA: dict[str, Any] = {
                     "candidate_id": {"type": "string"},
                     "original_title": {"type": ["string", "null"]},
                     "original_language": {"type": ["string", "null"]},
+                    # An English rendering of the edition's own title, asked
+                    # only for a book without an English title (#1252).
+                    "english_title": {"type": ["string", "null"]},
                 },
-                "required": ["candidate_id", "original_title", "original_language"],
+                "required": ["candidate_id", "original_title", "original_language", "english_title"],
                 "additionalProperties": False,
             },
         }
@@ -862,6 +865,9 @@ PROPOSAL_RESPONSE_SCHEMA: dict[str, Any] = {
     "additionalProperties": False,
 }
 _PROPOSAL_KEYS = frozenset({"candidate_id", "original_title", "original_language"})
+# An answer without the rendering key is still well formed: the rendering is
+# asked only for some books, and a missing key is no rendering.
+_PROPOSAL_KEYS_WITH_RENDERING = _PROPOSAL_KEYS | {"english_title"}
 _PROPOSAL_TITLE_MAX_LENGTH = 300
 
 
@@ -872,6 +878,10 @@ def validate_proposal_response(payload: Any, candidate_ids: Collection[str]) -> 
     string of at most 300 characters, and its language is a known ISO 639-1
     code. Null or blank proposals mean the model does not know and are
     dropped. Unknown ids are ignored; a duplicate id is a malformed response.
+
+    A non-blank ``english_title`` of at most 300 characters is kept as the
+    entry's ``english_title`` (#1252), with or without a usable original; an
+    id with neither is dropped.
     """
     if not isinstance(payload, Mapping) or set(payload) != {"proposals"}:
         return None
@@ -882,27 +892,38 @@ def validate_proposal_response(payload: Any, candidate_ids: Collection[str]) -> 
     result: dict[str, dict[str, str]] = {}
     seen: set[str] = set()
     for item in proposals:
-        if not isinstance(item, Mapping) or set(item) != _PROPOSAL_KEYS:
+        if not isinstance(item, Mapping) or set(item) not in (_PROPOSAL_KEYS, _PROPOSAL_KEYS_WITH_RENDERING):
             return None
         candidate_id = item.get("candidate_id")
         title = item.get("original_title")
         language = item.get("original_language")
+        rendering = item.get("english_title")
         if not isinstance(candidate_id, str):
             return None
-        if title is not None and not isinstance(title, str):
-            return None
-        if language is not None and not isinstance(language, str):
+        if any(value is not None and not isinstance(value, str) for value in (title, language, rendering)):
             return None
         if candidate_id in seen:
             return None
         seen.add(candidate_id)
-        if candidate_id not in wanted or not isinstance(title, str) or not isinstance(language, str):
+        if candidate_id not in wanted:
             continue
-        clean_title = title.strip()
-        clean_language = language.strip().casefold()
-        if not clean_title or len(clean_title) > _PROPOSAL_TITLE_MAX_LENGTH:
-            continue
-        if clean_language not in OPEN_LIBRARY_LANGUAGE:
-            continue
-        result[candidate_id] = {"original_title": clean_title, "original_language": clean_language}
+        entry = _usable_original(title, language)
+        clean_rendering = rendering.strip() if isinstance(rendering, str) else ""
+        if clean_rendering and len(clean_rendering) <= _PROPOSAL_TITLE_MAX_LENGTH:
+            entry["english_title"] = clean_rendering
+        if entry:
+            result[candidate_id] = entry
     return result
+
+
+def _usable_original(title: str | None, language: str | None) -> dict[str, str]:
+    """The proposed original title and language, or an empty dict when they are not usable."""
+    if not isinstance(title, str) or not isinstance(language, str):
+        return {}
+    clean_title = title.strip()
+    clean_language = language.strip().casefold()
+    if not clean_title or len(clean_title) > _PROPOSAL_TITLE_MAX_LENGTH:
+        return {}
+    if clean_language not in OPEN_LIBRARY_LANGUAGE:
+        return {}
+    return {"original_title": clean_title, "original_language": clean_language}

@@ -44,6 +44,15 @@ Open Library confirms a model's proposal. Every selected record is asked:
    (:func:`autoscout.original_edition.confirm_original`). Confirmation is
    mandatory; a credit never replaces it.
 
+The same call also renders the edition's title in English for a book that
+has no English title (#1252): a deterministic collector such as Nonfiction.fr
+has no model to write one. The rendering is stored fill-only as a
+``generated_rendering``, so the review shows it as a rendering, never as a
+published title, and a sourced published title from a confirmed English
+original wins over it. A book whose original is already settled is asked for
+the rendering alone, and its original edition is left as it is; a book the
+model could not render rests ``RETRY_AFTER_DAYS`` before it is asked again.
+
 Only a confirmed original becomes ``original_edition``; a proposal Open
 Library does not confirm is stored as ``not_found``. A confirmed original in
 another language counts as proof of translation, with the credit page as its
@@ -63,15 +72,17 @@ and of the lookups, so an interruption recovers by running the pass again.
 from __future__ import annotations
 
 import copy
+import functools
 import json
 import subprocess
 import tempfile
-import time
 from collections.abc import Callable
+from collections.abc import Collection
 from collections.abc import Mapping
 from collections.abc import Sequence
 from dataclasses import dataclass
 from dataclasses import field
+from dataclasses import replace
 from datetime import date
 from datetime import timedelta
 from pathlib import Path
@@ -79,6 +90,7 @@ from typing import Any
 from typing import Protocol
 from urllib.parse import urlsplit
 
+from autoscout import elapsed_time
 from autoscout.bookseller_portal import MODE_WEEKLY
 from autoscout.bookseller_portal import LivePortalFetch
 from autoscout.bookseller_portal import PortalAnswer
@@ -89,8 +101,11 @@ from autoscout.bookseller_portal import config_enabled as portal_enabled
 from autoscout.codex_model_pin import ModelPinError
 from autoscout.codex_model_pin import load_description_model_pin
 from autoscout.description_adjudication import _bounded_reasoning_effort
+from autoscout.identity import normalize_work_title
 from autoscout.isbn_completion import BoundedPageGetter
 from autoscout.isbn_completion import PageGetter
+from autoscout.isbn_completion import PageRefused
+from autoscout.isbn_completion import count_refusal
 from autoscout.isbn_completion import isbn13
 from autoscout.json_io import read_json_or_default
 from autoscout.learned_field_completion import SCOPE_CURRENT
@@ -122,8 +137,13 @@ from autoscout.original_edition import validate_original_edition
 from autoscout.original_edition import validate_proposal_response
 from autoscout.state_store import StateStore
 from autoscout.state_store import open_state_store
+from autoscout.title_evidence import TITLE_TYPE_GENERATED_RENDERING
 from autoscout.title_evidence import TITLE_TYPE_SOURCED_PUBLISHED
+from autoscout.title_evidence import classify_english_title
+from autoscout.title_evidence import clean_title
+from autoscout.title_evidence import effective_title_kind
 from autoscout.title_evidence import is_valid_sourced_published_title
+from autoscout.title_evidence import merge_title_metadata
 from autoscout.title_evidence import record_has_only_non_english_sources
 
 STAGE_NAME = "original-edition-completion"
@@ -166,6 +186,11 @@ PROPOSAL_PROMPT = (
     "translated from that language: give the original title in that language, and answer "
     "original_language with that code.\n"
     "Never guess.\n"
+    "When needs_english_title is true, also answer english_title with a faithful English rendering "
+    "of the edition's own title, for a reader who does not read the list's language. It says what "
+    "the title means and is not the original title. Otherwise, or when you cannot render it, answer "
+    "null. english_title never changes the original title or language you answer. When "
+    "original_settled is true, answer null for original_title and original_language.\n"
     "Return one entry per candidate_id, echoing the exact candidate_id from the item.\n"
 )
 
@@ -176,9 +201,17 @@ PROPOSAL_RESPONSE_FILENAME = "response.json"
 ORIGINAL_EDITION_FIELD = "original_edition"
 LOOKUP_DATE_FIELD = "original_edition_lookup_date"
 ENGLISH_TITLE_FIELDS = ("english_title", "english_title_type", "english_title_provenance")
+# When the model was last asked to render a book's title in English (#1252).
+ENGLISH_TITLE_LOOKUP_DATE_FIELD = "english_title_lookup_date"
 # The edition's page count and the library record it came from (#1139).
 PAGE_COUNT_FIELDS = ("page_count", "page_count_source_url")
-LEARNED_FIELDS = (ORIGINAL_EDITION_FIELD, LOOKUP_DATE_FIELD, *ENGLISH_TITLE_FIELDS, *PAGE_COUNT_FIELDS)
+LEARNED_FIELDS = (
+    ORIGINAL_EDITION_FIELD,
+    LOOKUP_DATE_FIELD,
+    *ENGLISH_TITLE_FIELDS,
+    ENGLISH_TITLE_LOOKUP_DATE_FIELD,
+    *PAGE_COUNT_FIELDS,
+)
 
 RESULT_COUNTS = (
     "considered",
@@ -197,6 +230,8 @@ RESULT_COUNTS = (
     "lookup_unavailable",
     "english_title_applied",
     "english_title_not_applied",
+    "english_title_rendered",
+    "english_title_not_rendered",
     "skipped_recent",
     "budget_exhausted",
 )
@@ -221,15 +256,44 @@ class _LookupUnavailable(Exception):
     """The catalogue gave no usable answer (timeout, HTTP error, malformed JSON)."""
 
 
+class _Pages(dict[str, str | None]):
+    """The pages one pass fetched, by URL, and the pages the Web Door refused or skipped (#1392).
+
+    ``refused`` counts each refusal by reason and Host Policy entry; a
+    refused page is kept as ``None``, no answer, and never asked again.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.refused: dict[str, int] = {}
+
+
 # ── Selection ────────────────────────────────────────────────────────────
 
 
-def _recently_looked_up(record: Mapping[str, Any], today: date) -> bool:
+def _recently_looked_up(record: Mapping[str, Any], today: date, field_name: str = LOOKUP_DATE_FIELD) -> bool:
     try:
-        looked_up = date.fromisoformat(str(record.get(LOOKUP_DATE_FIELD, "")))
+        looked_up = date.fromisoformat(str(record.get(field_name, "")))
     except ValueError:
         return False
     return today - looked_up < timedelta(days=RETRY_AFTER_DAYS)
+
+
+def _has_english_title(record: Mapping[str, Any]) -> bool:
+    return bool(clean_title(record.get("english_title", "")))
+
+
+def _needs_english_title(record: Mapping[str, Any], today: date) -> bool:
+    """True when the model should render the book's title in English (#1252).
+
+    Only a book found on non-English lists alone, with no English title, and
+    not asked within ``RETRY_AFTER_DAYS``, needs one.
+    """
+    return (
+        not _has_english_title(record)
+        and record_has_only_non_english_sources(dict(record))
+        and not _recently_looked_up(record, today, ENGLISH_TITLE_LOOKUP_DATE_FIELD)
+    )
 
 
 def _is_settled(record: Mapping[str, Any], today: date) -> bool:
@@ -309,14 +373,23 @@ def _fetch(
     getter: PageGetter,
     deadline: float,
     monotonic: Callable[[], float],
-    cache: dict[str, str | None],
+    cache: _Pages,
 ) -> str | None:
     if url in cache:
         return cache[url]
     remaining = deadline - monotonic()
     if remaining <= 0:
         raise _BudgetExhausted
-    body = getter.get(url, timeout=remaining)
+    try:
+        body = getter.get(url, timeout=remaining)
+    except PageRefused as refusal:
+        if refusal.out_of_time:
+            # The host's wait did not fit in the time left: the budget ran out, as before #1392.
+            raise _BudgetExhausted from None
+        # Named and never retried (#1392); the cache lives for this pass only.
+        count_refusal(cache.refused, refusal)
+        cache[url] = None
+        return None
     if body is None and monotonic() >= deadline:
         # The request ran into the deadline: cut short, not a miss.
         raise _BudgetExhausted
@@ -329,7 +402,7 @@ def _translator_credit(
     getter: PageGetter,
     deadline: float,
     monotonic: Callable[[], float],
-    cache: dict[str, str | None],
+    cache: _Pages,
 ) -> tuple[str, str]:
     """The ``(credit_url, stated_original_title)`` of the first crediting page, else ``("", "")``."""
     for url in urls:
@@ -347,8 +420,8 @@ class _LibraryHealth:
 
     def __init__(
         self,
-        monotonic: Callable[[], float] = time.monotonic,
-        sleeper: Callable[[float], None] = time.sleep,
+        monotonic: Callable[[], float] = elapsed_time.monotonic,
+        sleeper: Callable[[float], None] = elapsed_time.sleep,
     ) -> None:
         self._failures: dict[str, int] = {}
         self._last_request: dict[str, float] = {}
@@ -365,6 +438,10 @@ class _LibraryHealth:
                 if now + wait >= deadline:
                     raise _BudgetExhausted
                 self._sleeper(wait)
+        self._last_request[library.key] = self._monotonic()
+
+    def finished(self, library: LibraryCatalogue) -> None:
+        """The request to *library* ended: its spacing counts from now, as the Web Door's pause does (#1392)."""
         self._last_request[library.key] = self._monotonic()
 
     def available(self, library: LibraryCatalogue) -> bool:
@@ -384,7 +461,7 @@ def _library_record(
     getter: PageGetter,
     deadline: float,
     monotonic: Callable[[], float],
-    cache: dict[str, str | None],
+    cache: _Pages,
     report: CompletionReport,
 ) -> LibraryRecord | None:
     """The best library record for the book's ISBN, or ``None`` when no library has one.
@@ -406,9 +483,12 @@ def _library_record(
             report.library_unavailable[library.key] = report.library_unavailable.get(library.key, 0) + 1
             continue
         url = library.search_url(isbn)
-        if url not in cache:
+        asked = url not in cache
+        if asked:
             health.pace(library, deadline)
         body = _fetch(url, getter, deadline, monotonic, cache)
+        if asked:
+            health.finished(library)
         records = library.parse(body) if body is not None else None
         if records is None:
             health.failed(library)
@@ -472,12 +552,21 @@ def _apply_portal_page_count(record: dict[str, Any], answer: PortalAnswer | None
 
 
 def _proposal_item(
-    record: Mapping[str, Any], stated_original_title: str, translator_credited: bool, original_language: str = ""
+    record: Mapping[str, Any],
+    stated_original_title: str,
+    translator_credited: bool,
+    original_language: str = "",
+    needs_english_title: bool = False,
+    rendering_only: bool = False,
 ) -> dict[str, Any]:
     """One book for the model: the edition's metadata and, from the portal, at most its original language.
 
     ``original_language`` is the one fact from the booksellers' portal that
     reaches the model (#1140); the key is there only when the portal gave it.
+    ``needs_english_title`` is there only for a book that has no English
+    title, so the model renders a title only where one is missing (#1252).
+    ``original_settled`` is there only for a book asked for the rendering
+    alone, so the model does not spend effort on an original it will not use.
     """
     item: dict[str, Any] = {
         "candidate_id": _candidate_id(record),
@@ -491,10 +580,15 @@ def _proposal_item(
     }
     if original_language:
         item["original_language"] = original_language
+    if needs_english_title:
+        item["needs_english_title"] = True
+    if rendering_only:
+        item["original_settled"] = True
     return item
 
 
 def _usable_proposal(proposal: Any) -> Mapping[str, Any] | None:
+    """The proposed original title and language, without the English rendering, or ``None``."""
     if not isinstance(proposal, Mapping):
         return None
     title = proposal.get("original_title")
@@ -503,7 +597,7 @@ def _usable_proposal(proposal: Any) -> Mapping[str, Any] | None:
         return None
     if not isinstance(language, str) or not language.strip():
         return None
-    return proposal
+    return {"original_title": title, "original_language": language}
 
 
 def _proposed_in_source_language(proposal: Mapping[str, Any], record: Mapping[str, Any]) -> bool:
@@ -520,7 +614,7 @@ def _open_library_docs(
     getter: PageGetter,
     deadline: float,
     monotonic: Callable[[], float],
-    cache: dict[str, str | None],
+    cache: _Pages,
 ) -> list[Any]:
     url = open_library_search_url(str(proposal.get("original_title", "")), _first_author(record))
     body = _fetch(url, getter, deadline, monotonic, cache)
@@ -592,6 +686,45 @@ def _apply_english_title(record: dict[str, Any], edition: Mapping[str, Any]) -> 
     return True
 
 
+def _rendered_english_title(record: Mapping[str, Any], rendering: str) -> dict[str, Any] | None:
+    """The ``generated_rendering`` English title fields, or ``None`` when the rendering is no usable one.
+
+    The fields come from the collector's own classification, so a rendering
+    is typed exactly as an extracted one. A rendering that only repeats the
+    edition's title is no rendering.
+    """
+    title = clean_title(record.get("title", ""))
+    if not title or normalize_work_title(clean_title(rendering)) == normalize_work_title(title):
+        return None
+    fields = classify_english_title({"title": title, "english_title": rendering, "primary_authors": _authors(record)})
+    if fields.get("english_title_type") != TITLE_TYPE_GENERATED_RENDERING:
+        return None
+    if effective_title_kind({**dict(record), **fields}) != TITLE_TYPE_GENERATED_RENDERING:
+        return None
+    return fields
+
+
+def _apply_rendering(record: dict[str, Any], answer: Any, today: date) -> bool:
+    """Store the model's English rendering when the record still has no English title; True when stored.
+
+    The record is dated as asked either way, so a book the model could not
+    render rests ``RETRY_AFTER_DAYS``. The title-evidence merge decides, so
+    a rendering never replaces a helper or a sourced published title.
+    """
+    record[ENGLISH_TITLE_LOOKUP_DATE_FIELD] = today.isoformat()
+    rendering = answer.get("english_title") if isinstance(answer, Mapping) else None
+    if not isinstance(rendering, str) or _has_english_title(record):
+        return False
+    fields = _rendered_english_title(record, rendering)
+    if fields is None:
+        return False
+    merged = merge_title_metadata(dict(record), {**dict(record), **fields})
+    if merged != fields:
+        return False
+    record.update(merged)
+    return True
+
+
 # ── The pass ─────────────────────────────────────────────────────────────
 
 
@@ -613,21 +746,32 @@ class CompletionReport:
     lookup_unavailable: int = 0
     english_title_applied: int = 0
     english_title_not_applied: int = 0
+    english_title_rendered: int = 0
+    english_title_not_rendered: int = 0
     skipped_recent: int = 0
     budget_exhausted: int = 0
     # Identity keys of the records this pass changed: only these are merged
     # back into Candidate History.
     touched: set[str] = field(default_factory=set)
+    # The keys whose original edition this pass looked up, and those it asked
+    # for an English rendering: a book asked for the rendering alone keeps its
+    # original edition as Candidate History holds it (#1252).
+    originals_looked_up: set[str] = field(default_factory=set)
+    renderings_asked: set[str] = field(default_factory=set)
     # Library key → how many books that library could not answer because it
     # was unreachable, answered garbage or had failed too often (#1139).
     library_unavailable: dict[str, int] = field(default_factory=dict)
     # What the booksellers' portal did (#1140): counts only; empty when it was not used.
     portal: dict[str, Any] = field(default_factory=dict)
+    # Pages the Web Door refused or skipped, by reason and Host Policy entry (#1392); a
+    # refused library request also counts in ``library_unavailable``.
+    refused: dict[str, int] = field(default_factory=dict)
 
     def as_dict(self) -> dict[str, Any]:
         counts: dict[str, Any] = {name: int(getattr(self, name)) for name in RESULT_COUNTS}
         counts["library_unavailable"] = dict(sorted(self.library_unavailable.items()))
         counts["portal"] = dict(self.portal)
+        counts["refused"] = dict(sorted(self.refused.items()))
         return counts
 
 
@@ -647,6 +791,10 @@ class _Selected:
     library_language: str = ""
     portal_language: str = ""
     portal_url: str = ""
+    # The book has no English title, so the model also renders it (#1252);
+    # ``rendering_only`` books are asked for that alone, their original settled.
+    needs_english_title: bool = False
+    rendering_only: bool = False
 
 
 def complete_originals(
@@ -656,10 +804,10 @@ def complete_originals(
     proposer: Proposer | None,
     today: date,
     budget_seconds: float = STAGE_BUDGET_SECONDS,
-    monotonic: Callable[[], float] = time.monotonic,
+    monotonic: Callable[[], float] = elapsed_time.monotonic,
     progress: _Progress | None = None,
     libraries: Sequence[LibraryCatalogue] = LIBRARY_CATALOGUES,
-    sleeper: Callable[[float], None] = time.sleep,
+    sleeper: Callable[[float], None] = elapsed_time.sleep,
     portal: PortalLookup | None = None,
 ) -> CompletionReport:
     """Learn original editions for ``records`` in place and report what happened.
@@ -677,15 +825,23 @@ def complete_originals(
     """
     report = CompletionReport()
     deadline = monotonic() + budget_seconds
-    cache: dict[str, str | None] = {}
+    cache = _Pages()
+    # The Web Door's refusals, counted as the pass's pages are fetched (#1392).
+    report.refused = cache.refused
     health = _LibraryHealth(monotonic, sleeper)
     todo: list[dict[str, Any]] = []
+    rendering_only: set[int] = set()
     for record in records:
         report.considered += 1
-        if _is_settled(record, today):
-            report.skipped_recent += 1
-        else:
+        if not _is_settled(record, today):
             todo.append(record)
+            continue
+        # A settled original is not looked up again; a book without an
+        # English title is still asked for the rendering alone (#1252).
+        report.skipped_recent += 1
+        if _needs_english_title(record, today):
+            todo.append(record)
+            rendering_only.add(id(record))
     if progress is not None:
         progress.initial([(_candidate_id(record), str(record.get("title", ""))) for record in todo])
     # Once the budget stops the pass, every later chunk is still walked so its
@@ -710,6 +866,7 @@ def complete_originals(
             unreached = _run_chunk(
                 chunk,
                 progress,
+                rendering_only=rendering_only,
                 getter=getter,
                 proposer=proposer,
                 libraries=libraries,
@@ -756,6 +913,7 @@ def _run_chunk(chunk: Sequence[dict[str, Any]], progress: _Progress | None, **kw
 def _complete_chunk(
     chunk: Sequence[dict[str, Any]],
     *,
+    rendering_only: set[int],
     getter: PageGetter,
     proposer: Proposer | None,
     libraries: Sequence[LibraryCatalogue],
@@ -764,7 +922,7 @@ def _complete_chunk(
     today: date,
     deadline: float,
     monotonic: Callable[[], float],
-    cache: dict[str, str | None],
+    cache: _Pages,
     report: CompletionReport,
 ) -> int:
     """Learn one chunk of records; return how many of them the budget stopped short.
@@ -773,7 +931,9 @@ def _complete_chunk(
     proposal or their Open Library confirmation count as ``budget_exhausted``
     and are not stored. Every other record of the chunk reaches its outcome.
     The books a library answered are confirmed first and never reach the
-    model.
+    model; one still without an English title is settled now, so a later
+    pass asks it for the rendering alone, like every book whose original is
+    settled (#1252).
     """
     answered: list[_Selected] = []
     pending: list[_Selected] = []
@@ -782,6 +942,9 @@ def _complete_chunk(
         if deadline_passed(deadline, monotonic):
             unreached = len(chunk) - index
             break
+        if id(record) in rendering_only:
+            pending.append(_rendering_only_selection(record))
+            continue
         try:
             library = _library_record(record, libraries, health, getter, deadline, monotonic, cache, report)
             if _apply_page_count(record, library):
@@ -832,6 +995,7 @@ def _complete_chunk(
                 stated_original_title=stated,
                 portal_language=portal_language,
                 portal_url=portal_url,
+                needs_english_title=_needs_english_title(record, today),
             )
         )
     if answered:
@@ -849,7 +1013,14 @@ def _complete_chunk(
     # One proposal call answers the chunk's bounded batch; a chunk whose call
     # failed leaves its records untouched, so they are asked again next run.
     items = [
-        _proposal_item(item.record, item.stated_original_title, bool(item.credit_url), item.portal_language)
+        _proposal_item(
+            item.record,
+            item.stated_original_title,
+            bool(item.credit_url),
+            item.portal_language,
+            item.needs_english_title,
+            item.rendering_only,
+        )
         for item in pending
     ]
     answer = _ask_proposer(proposer, items, deadline, monotonic)
@@ -858,7 +1029,16 @@ def _complete_chunk(
         return unreached
     work: list[tuple[_Selected, Mapping[str, Any] | None]] = []
     for item in pending:
-        proposal = _usable_proposal(answer.get(_candidate_id(item.record)))
+        entry = answer.get(_candidate_id(item.record))
+        if item.needs_english_title:
+            # Stored before the confirmation below, which replaces it with a
+            # sourced published title when it confirms an English original.
+            _record_rendering(item.record, entry, today, report)
+        if item.rendering_only:
+            # The original is settled: whatever the model says about it is
+            # not used, and the original edition stays as it is.
+            continue
+        proposal = _usable_proposal(entry)
         if proposal is not None and item.portal_language:
             # The portal's original language is a stated fact; the model
             # only proposes the title.
@@ -873,6 +1053,27 @@ def _complete_chunk(
             report.answered_by_model += 1
         work.append((item, proposal))
     return unreached + _confirm_work(work, getter, deadline, monotonic, cache, today, report)
+
+
+def _rendering_only_selection(record: dict[str, Any]) -> _Selected:
+    """A book whose original is settled, asked for its English rendering alone (#1252)."""
+    return _Selected(
+        record=record,
+        credit_url="",
+        stated_original_title="",
+        needs_english_title=True,
+        rendering_only=True,
+    )
+
+
+def _record_rendering(record: dict[str, Any], entry: Any, today: date, report: CompletionReport) -> None:
+    key = str(record.get("identity_key", ""))
+    if _apply_rendering(record, entry, today):
+        report.english_title_rendered += 1
+    else:
+        report.english_title_not_rendered += 1
+    report.touched.add(key)
+    report.renderings_asked.add(key)
 
 
 def _library_proposal(item: _Selected) -> Mapping[str, Any] | None:
@@ -931,7 +1132,7 @@ def _confirm_work(
     getter: PageGetter,
     deadline: float,
     monotonic: Callable[[], float],
-    cache: dict[str, str | None],
+    cache: _Pages,
     today: date,
     report: CompletionReport,
 ) -> int:
@@ -944,7 +1145,7 @@ def _confirm_work(
             # original title: nothing to confirm, and the statement is the answer.
             record[ORIGINAL_EDITION_FIELD], count = stated
             record[LOOKUP_DATE_FIELD] = today.isoformat()
-            report.touched.add(str(record.get("identity_key", "")))
+            _touch_original(record, report)
             setattr(report, count, getattr(report, count) + 1)
             continue
         if proposal is None:
@@ -954,7 +1155,7 @@ def _confirm_work(
                 credit_url=item.credit_url, confirmation=confirm_original({}, record, [])
             )
             record[LOOKUP_DATE_FIELD] = today.isoformat()
-            report.touched.add(str(record.get("identity_key", "")))
+            _touch_original(record, report)
             report.no_proposal += 1
             continue
         if deadline_passed(deadline, monotonic):
@@ -981,7 +1182,7 @@ def _confirm_work(
             edition, stated_count = stated
         record[ORIGINAL_EDITION_FIELD] = edition
         record[LOOKUP_DATE_FIELD] = today.isoformat()
-        report.touched.add(str(record.get("identity_key", "")))
+        _touch_original(record, report)
         if str(edition.get("status", "")) == STATUS_CONFIRMED:
             report.confirmed += 1
         elif edition["status"] == STATUS_LIBRARY_STATED:
@@ -995,6 +1196,12 @@ def _confirm_work(
         elif applied is False:
             report.english_title_not_applied += 1
     return 0
+
+
+def _touch_original(record: Mapping[str, Any], report: CompletionReport) -> None:
+    key = str(record.get("identity_key", ""))
+    report.touched.add(key)
+    report.originals_looked_up.add(key)
 
 
 def deadline_passed(deadline: float, monotonic: Callable[[], float]) -> bool:
@@ -1115,6 +1322,15 @@ def _copy_learned_fields(history_record: Mapping[str, Any], row: dict[str, Any])
             if field_name in history_record and row.get(field_name) != history_record[field_name]:
                 row[field_name] = copy.deepcopy(history_record[field_name])
                 copied = True
+    elif _is_rendering(history_record) and not _has_english_title(row):
+        for field_name in ENGLISH_TITLE_FIELDS:
+            if field_name in history_record:
+                row[field_name] = copy.deepcopy(history_record[field_name])
+                copied = True
+    asked = history_record.get(ENGLISH_TITLE_LOOKUP_DATE_FIELD)
+    if asked is not None and row.get(ENGLISH_TITLE_LOOKUP_DATE_FIELD) != asked:
+        row[ENGLISH_TITLE_LOOKUP_DATE_FIELD] = asked
+        copied = True
     if _copy_page_count(history_record, row):
         copied = True
     return copied
@@ -1135,6 +1351,16 @@ def _has_confirmed_original_edition(record: Mapping[str, Any]) -> bool:
     return _confirmed(record.get(ORIGINAL_EDITION_FIELD))
 
 
+def _is_rendering(record: Mapping[str, Any]) -> bool:
+    """True when the record's English title is a valid generated rendering."""
+    return _has_english_title(record) and effective_title_kind(dict(record)) == TITLE_TYPE_GENERATED_RENDERING
+
+
+def _never_filled(record: Mapping[str, Any]) -> bool:
+    """Every learned record reaches :func:`_merge_into_fresh`, which guards each field itself."""
+    return False
+
+
 def _sourced_by_this_pass(record: Mapping[str, Any]) -> bool:
     """True when the record's sourced English title cites its own confirmation page.
 
@@ -1153,23 +1379,43 @@ def _sourced_by_this_pass(record: Mapping[str, Any]) -> bool:
     )
 
 
-def _merge_into_fresh(fresh: dict[str, Any], source: Mapping[str, Any]) -> None:
+def _merge_into_fresh(
+    fresh: dict[str, Any],
+    source: Mapping[str, Any],
+    *,
+    originals_looked_up: Collection[str] | None = None,
+    renderings_asked: Collection[str] = (),
+) -> None:
     """Merge one completed record into its record as Candidate History holds it now (#968).
 
-    The original edition and its lookup date always follow this pass. The
+    A record that already holds a confirmed original edition keeps it, with
+    its English title and page count. Otherwise the original edition and its
+    lookup date follow this pass when it looked them up; a record asked for
+    the English rendering alone keeps them as they are (#1252). The sourced
     English title moves only when this pass set it and the fresh record does
     not already hold a sourced published title, so a title another writer put
-    there during the lookups is neither overwritten nor removed.
+    there during the lookups is neither overwritten nor removed. A rendering
+    and its lookup date move only into a record that still has no English
+    title. ``originals_looked_up=None`` means every original was looked up.
     """
-    for field_name in (ORIGINAL_EDITION_FIELD, LOOKUP_DATE_FIELD):
-        if field_name in source:
-            fresh[field_name] = copy.deepcopy(source[field_name])
-        else:
-            fresh.pop(field_name, None)
-    if _sourced_by_this_pass(source) and not is_valid_sourced_published_title(dict(fresh)):
-        for field_name in ENGLISH_TITLE_FIELDS:
-            fresh[field_name] = copy.deepcopy(source[field_name])
-    _copy_page_count(source, fresh)
+    key = str(source.get("identity_key", ""))
+    if not _has_confirmed_original_edition(fresh):
+        if originals_looked_up is None or key in originals_looked_up:
+            for field_name in (ORIGINAL_EDITION_FIELD, LOOKUP_DATE_FIELD):
+                if field_name in source:
+                    fresh[field_name] = copy.deepcopy(source[field_name])
+                else:
+                    fresh.pop(field_name, None)
+        if _sourced_by_this_pass(source) and not is_valid_sourced_published_title(dict(fresh)):
+            for field_name in ENGLISH_TITLE_FIELDS:
+                fresh[field_name] = copy.deepcopy(source[field_name])
+        _copy_page_count(source, fresh)
+    if key in renderings_asked and not _has_english_title(fresh):
+        if _is_rendering(source):
+            for field_name in ENGLISH_TITLE_FIELDS:
+                fresh[field_name] = copy.deepcopy(source[field_name])
+        if ENGLISH_TITLE_LOOKUP_DATE_FIELD in source:
+            fresh[ENGLISH_TITLE_LOOKUP_DATE_FIELD] = source[ENGLISH_TITLE_LOOKUP_DATE_FIELD]
 
 
 # The envelope's seal step, kept as this module's own name: a patched
@@ -1178,7 +1424,7 @@ _seal_finalization = seal_finalization
 
 _LEARNED_FIELD_SPEC = LearnedFieldSpec(
     fields=LEARNED_FIELDS,
-    already_filled=_has_confirmed_original_edition,
+    already_filled=_never_filled,
     copy_to_row=_copy_learned_fields,
     report_filename=REPORT_FILENAME,
     seal_pending_filename=_SEAL_PENDING_FILENAME,
@@ -1210,7 +1456,7 @@ def run_original_edition_completion(
     dry_run: bool = False,
     publish_lock: Callable[[], Any] | None = None,
     budget_seconds: float = STAGE_BUDGET_SECONDS,
-    monotonic: Callable[[], float] = time.monotonic,
+    monotonic: Callable[[], float] = elapsed_time.monotonic,
     progress: _Progress | None = None,
     state_store: StateStore | None = None,
     portal: PortalLookup | None = None,
@@ -1252,10 +1498,18 @@ def run_original_edition_completion(
     result: dict[str, Any] = {"status": "ok", "scope": scope, "dry_run": dry_run, **report.as_dict()}
     if dry_run:
         return result
+    spec = replace(
+        _LEARNED_FIELD_SPEC,
+        merge_record=functools.partial(
+            _merge_into_fresh,
+            originals_looked_up=report.originals_looked_up,
+            renderings_asked=report.renderings_asked,
+        ),
+    )
     persist_learned_fields(
         output_dir,
         store,
-        spec=_LEARNED_FIELD_SPEC,
+        spec=spec,
         selected=selected,
         touched=report.touched,
         changed=bool(report.touched),

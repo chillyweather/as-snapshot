@@ -8,7 +8,11 @@ from __future__ import annotations
 
 import argparse
 import sys
+from collections.abc import Sequence
+from functools import cache
 from pathlib import Path
+from typing import Any
+from typing import cast
 
 from autoscout.cli import collection
 from autoscout.cli import descriptions
@@ -56,8 +60,10 @@ _COMMAND_ORDER = (
     "record-visibility",
     "export-decision-corpus",
     "editorial-profile",
+    "rights-holder-notes",
     "source-lifecycle",
     "render-review",
+    "review-cards",
     "complete-isbns",
     "complete-originals",
     "complete-russian-editions",
@@ -66,7 +72,11 @@ _COMMAND_ORDER = (
     "run-health",
     "audit-annual-sources",
     "check-sources",
+    "check-housedb",
+    "collect-housedb-requests",
+    "complete-ourhouse-catalogue",
     "collect-kirkus",
+    "collect-amazon-lists",
     "collect-pm-deals",
     "collect-pw-issue",
     "probe-source-candidate",
@@ -79,7 +89,9 @@ _COMMAND_ORDER = (
     "compare-search-optimization",
     "editorial-fit-shadow",
     "ranking-benchmark",
+    "reason-catalogue",
     "work-age-report",
+    "autoscout-requests-report",
     "preserve-search-optimization-run",
     "qualify-model",
     "qualify-description-model",
@@ -87,6 +99,7 @@ _COMMAND_ORDER = (
     "finalize-codex-run",
     "prepare-description-backfill",
     "apply-description-backfill",
+    "apply-description",
     "prepare-english-title-backfill",
     "apply-english-title-backfill",
     "doctor",
@@ -96,6 +109,7 @@ _COMMAND_ORDER = (
     "source-novelty",
     "source-yield-report",
     "migrate-candidate-history",
+    "number-books",
     "shard-candidate-history",
     "state-database",
     "generate-descriptions",
@@ -116,10 +130,12 @@ def _editor_state_mutation_requested(args: argparse.Namespace) -> bool:
         "apply-description-backfill",
     }:
         return True
-    if args.command in {"record-feedback", "record-feedback-batch"}:
+    if args.command in {"record-feedback", "record-feedback-batch", "apply-description"}:
         return bool(args.confirmed_by_editor)
     if args.command == "editorial-profile":
         return args.profile_command != "list" and bool(args.confirmed_by_editor)
+    if args.command == "rights-holder-notes":
+        return args.notes_command != "list" and bool(args.confirmed_by_editor)
     if args.command == "source-proposal":
         return args.proposal_command != "reconsider" or bool(args.confirmed_by_editor)
     if args.command in {"merge-candidate-identity", "shard-candidate-history"}:
@@ -134,8 +150,10 @@ def _editor_state_mutation_requested(args: argparse.Namespace) -> bool:
         "refresh-russian-editions",
         "adjudicate-descriptions",
         "migrate-candidate-history",
+        "number-books",
         "complete-isbns",
         "complete-originals",
+        "complete-ourhouse-catalogue",
         "complete-russian-editions",
         "complete-work-age",
         "portal-first-load",
@@ -148,17 +166,76 @@ def _commands() -> dict[str, CliCommand]:
     return {name: command for group in _GROUPS for name, command in group.items()}
 
 
+class _Unparsed:
+    """The parser of a subcommand that is not run: it takes its arguments and drops them.
+
+    It has exactly the methods the command registrations call, so a
+    registration that needs another one fails loudly instead of being skipped.
+    """
+
+    def __init__(self) -> None:
+        self.choices: dict[str, _Unparsed] = {}
+
+    def add_argument(self, *args: object, **kwargs: object) -> None:
+        return None
+
+    def add_mutually_exclusive_group(self, **kwargs: object) -> _Unparsed:
+        return self
+
+    def add_subparsers(self, **kwargs: object) -> _Unparsed:
+        return self
+
+    def add_parser(self, name: str, **kwargs: object) -> _Unparsed:
+        self.choices[name] = _Unparsed()
+        return self.choices[name]
+
+    def _check_help(self, action: argparse.Action) -> None:
+        """Validate a subcommand's help as argparse does on the parser it makes (Python 3.14 and later)."""
+        check = getattr(_help_checker(), "_check_help", None)
+        if check is not None:
+            check(action)
+
+
+@cache
+def _help_checker() -> argparse.ArgumentParser:
+    return argparse.ArgumentParser(prog="autoscout")
+
+
+def _parser(arguments: Sequence[str], commands: dict[str, CliCommand]) -> argparse.ArgumentParser:
+    """Build the parser that parses *arguments*.
+
+    argparse hands the arguments after a subcommand to that subcommand's
+    parser alone, so when the first argument names a subcommand only that one
+    gets a real parser; the others are still listed under their names and
+    help, so the top-level usage of an error is unchanged, but their arguments
+    are dropped. Building every subcommand's parser for each call was most of
+    the time of a short command (#1341). Any other first argument
+    (``--help``, a mistyped or missing command) gets the complete parser, so
+    its help and errors are unchanged.
+    """
+    parser = argparse.ArgumentParser(prog="autoscout")
+    selected = arguments[0] if arguments and arguments[0] in commands else None
+
+    def subcommand_parser(**kwargs: Any) -> argparse.ArgumentParser:
+        # ``add_parser`` always passes the subcommand's ``prog``, "autoscout <name>".
+        if selected is None or kwargs.get("prog") == f"{parser.prog} {selected}":
+            return argparse.ArgumentParser(**kwargs)
+        return cast(argparse.ArgumentParser, _Unparsed())
+
+    subparsers = parser.add_subparsers(
+        dest="command", required=True, parser_class=cast(type[argparse.ArgumentParser], subcommand_parser)
+    )
+    for name in _COMMAND_ORDER:
+        commands[name].register(subparsers)
+    return parser
+
+
 def main(argv: list[str] | None = None) -> int:
     arguments = list(sys.argv[1:] if argv is None else argv)
     if not _validate_add_source_url_occurrences(arguments):
         return 1
-    parser = argparse.ArgumentParser(prog="autoscout")
-    subparsers = parser.add_subparsers(dest="command", required=True)
     commands = _commands()
-    for name in _COMMAND_ORDER:
-        commands[name].register(subparsers)
-
-    args = parser.parse_args(arguments)
+    args = _parser(arguments, commands).parse_args(arguments)
     mutation = _editor_state_mutation_requested(args)
     if mutation and _editor_mutation_blocked(args.state_dir):
         return WEEKLY_RUN_IN_PROGRESS_EXIT_CODE
@@ -172,9 +249,25 @@ def main(argv: list[str] | None = None) -> int:
         # it opens a write, and the export below is skipped.
         print(f"error={exc}")
         return STATE_STORE_REFUSED_EXIT_CODE
-    if mutation and args.command != "state-database":
+    # Neither command writes the State Store, so there is nothing to export; and exit 6 means the command
+    # refused and wrote nothing, so exporting then could write a weekly run's state.
+    if (
+        mutation
+        and args.command not in {"state-database", "rights-holder-notes"}
+        and returncode != WEEKLY_RUN_IN_PROGRESS_EXIT_CODE
+        and not _apply_description_refused(args, returncode)
+    ):
         returncode = _export_state_after(args, returncode)
     return returncode
+
+
+def _apply_description_refused(args: argparse.Namespace, returncode: int) -> bool:
+    """Whether a confirmed ``apply-description`` stored nothing, so an export could only write other changes (#749)."""
+    if args.command != "apply-description":
+        return False
+    from autoscout.description_apply import SAVED_EXITS
+
+    return returncode not in SAVED_EXITS
 
 
 # The state mutation commands whose store is chosen by their --config.

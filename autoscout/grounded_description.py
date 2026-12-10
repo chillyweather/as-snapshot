@@ -11,8 +11,12 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+from autoscout import elapsed_time
+from autoscout import web_door
 from autoscout.description_stage_limits import STAGE_BUDGET_SECONDS as STAGE_BUDGET_SECONDS
 from autoscout.description_stage_limits import description_stage_limits
+from autoscout.door_decisions import RefusalOfTheMoment
+from autoscout.door_decisions import of_the_moment
 from autoscout.enrichment_lifecycle import BAND_NEW
 from autoscout.enrichment_lifecycle import BAND_UPDATED
 from autoscout.enrichment_lifecycle import lifecycle_band
@@ -29,6 +33,7 @@ import math
 import re
 import threading
 import time
+import unicodedata
 from collections.abc import Callable
 from collections.abc import Iterable
 from collections.abc import Iterator
@@ -52,9 +57,7 @@ from urllib.parse import unquote
 from urllib.parse import urlencode
 from urllib.parse import urlsplit
 from urllib.parse import urlunsplit
-from urllib.request import HTTPRedirectHandler
 from urllib.request import Request
-from urllib.request import build_opener
 
 from autoscout.autobiographical_context import _SUBJECT_CONTEXT_FIELD_MAX_CHARS
 from autoscout.bounded_workers import DaemonThreadPool
@@ -81,6 +84,8 @@ from autoscout.identity import normalize_work_title
 from autoscout.json_io import read_json_or_default
 from autoscout.json_io import write_json
 from autoscout.language_codes import normalize_language_code
+from autoscout.nonfiction_fr_card import is_complete_nonfiction_fr_book
+from autoscout.nonfiction_fr_card import nonfiction_fr_book_blocks
 from autoscout.pm_publication import is_pm_url
 from autoscout.progress_snapshot import CandidateProgressSnapshot
 from autoscout.progress_snapshot import ProgressSnapshotFailureRecorder
@@ -139,6 +144,14 @@ MAX_DISCOVERY_REQUESTS_PER_CANDIDATE = 2
 # burst, while the shared request budget keeps retries inside the canonical
 # 90-second envelope.
 MIN_HOST_INTERVAL_SECONDS = 1.0
+
+# The most one request may wait in the Web Door for its host, the waits for
+# another request in flight and the host's pause together (#1392): one pause
+# of the slowest evidence host without a cap (Kirkus, 10 s) and a little
+# waiting for a request in flight. A longer wait (an Amazon pause of up to
+# 90 s, or a queue of workers on one host) would spend the time a candidate
+# needs for its other pages and its synthesis, so the page is skipped instead.
+MAX_HOST_WAIT_SECONDS = 12.0
 
 # One retry is enough for an observed challenge: the second request after the
 # spacing interval has returned the real page in every reproduction.
@@ -229,6 +242,22 @@ REASON_EVIDENCE_UNCHANGED = "evidence_unchanged"
 REASON_STAGE_EXECUTION_FAILURE = "stage_execution_failure"
 
 REASON_AUTHOR_UNVERIFIABLE = "author_unverifiable"
+# A page the Web Door refused before sending it (#1392): a host that refuses
+# AutoScout, a path the Host Policy does not allow, a cap used up, an entry
+# read only on the run server, or a redirect into a refused host or another
+# entry. The page's record names the door's reason and the entry.
+REASON_WEB_DOOR_REFUSED = "web_door_refused"
+# A page whose host wait in the Web Door is longer than the candidate has
+# left (#1392): the request the wait was for is not sent (before a first
+# request nothing was sent; at a redirect hop, #1421, the request before the
+# hop was) and the candidate goes on to its next page.
+REASON_HOST_WAIT_EXCEEDS_BUDGET = "host_wait_exceeds_budget"
+# A page whose host wait in the Web Door would take one request's waiting past
+# MAX_HOST_WAIT_SECONDS (#1392): the request the wait was for is not sent
+# (before a first request nothing was sent; at a redirect hop, #1421, the
+# request before the hop was), the time is kept for the candidate's other
+# pages and its synthesis, and it goes on to its next page.
+REASON_HOST_WAIT_TOO_LONG = "host_wait_too_long"
 
 REASON_CODES = frozenset(
     {
@@ -254,6 +283,9 @@ REASON_CODES = frozenset(
         REASON_INSUFFICIENT_DEPTH,
         REASON_EVIDENCE_UNCHANGED,
         REASON_STAGE_EXECUTION_FAILURE,
+        REASON_WEB_DOOR_REFUSED,
+        REASON_HOST_WAIT_EXCEEDS_BUDGET,
+        REASON_HOST_WAIT_TOO_LONG,
     }
 )
 
@@ -281,6 +313,9 @@ REASON_LABELS_RU = {
     REASON_INSUFFICIENT_DEPTH: "Описание короче порога глубины",
     REASON_EVIDENCE_UNCHANGED: "Описание уже подтверждено теми же источниками",
     REASON_STAGE_EXECUTION_FAILURE: "Этап проверки описаний не завершился",
+    REASON_WEB_DOOR_REFUSED: "Сайт источника не читается по его правилам",
+    REASON_HOST_WAIT_EXCEEDS_BUDGET: "Пауза для сайта источника не уместилась во время проверки",
+    REASON_HOST_WAIT_TOO_LONG: "Пауза для сайта источника слишком длинная",
 }
 
 
@@ -495,6 +530,13 @@ class FetchedSource:
     # address, so it proves identity only beside a matching page title, and
     # it is never learned into the candidate. In memory only, never serialized.
     url_isbn: str = field(default="", repr=False, compare=False)
+    # A row evidence page's first heading when the page title names it
+    # (#1208), set by the row evidence reading, which runs only when the
+    # ordinary reading of the row's own page finds no subject text; or a
+    # Nonfiction.fr review's headline when its book card supplies ``title``
+    # (#1251). The title gate accepts it beside ``title``, never instead of
+    # it, and nothing else reads it. In memory only, never serialized.
+    heading_title: str = field(default="", repr=False, compare=False)
 
     # Issue #760: row provenance and fail-closed Independent Signal ownership.
     origin: str = "discovery"
@@ -713,20 +755,40 @@ class RejectedSource:
     # Issue #689: the tier that refused this URL, when one did. Omitted when
     # empty so artifacts predating the tiered policy stay byte-identical.
     tier: str = ""
+    # Issue #1392: for a page the Web Door refused or skipped, the door's own
+    # reason and the Host Policy entry that decided. Omitted when empty.
+    door_reason_code: str = ""
+    host_policy_entry: str = ""
 
     def to_dict(self) -> dict[str, str]:
         result = {"url": self.canonical_url, "reason_code": self.reason_code}
         if self.tier:
             result["tier"] = self.tier
+        if self.door_reason_code:
+            result["door_reason_code"] = self.door_reason_code
+        if self.host_policy_entry:
+            result["host_policy_entry"] = self.host_policy_entry
         return result
 
     @classmethod
     def from_mapping(cls, value: Mapping[str, Any]) -> RejectedSource:
-        """Rebuild one rejection, keeping the tier a run recorded."""
+        """Rebuild one rejection, keeping the tier and the Web Door's reason a run recorded."""
         return cls(
             str(value.get("url", "")),
             str(value.get("reason_code", "")),
             tier=str(value.get("tier", "")),
+            door_reason_code=str(value.get("door_reason_code", "")),
+            host_policy_entry=str(value.get("host_policy_entry", "")),
+        )
+
+    @classmethod
+    def skipped(cls, url: str, error: WebDoorSkippedPage) -> RejectedSource:
+        """The record of a page the Web Door refused or skipped."""
+        return cls(
+            url,
+            error.reason_code,
+            door_reason_code=error.door_reason_code,
+            host_policy_entry=error.host_policy_entry,
         )
 
 
@@ -975,14 +1037,12 @@ class CandidateRequestBudget:
             self.fetch_requests += 1
         return self.timeout_seconds(inactivity_timeout)
 
-    def before_rate_limit_wait(self, delay_seconds: float) -> None:
-        """Refuse a wait that cannot finish before the candidate deadline."""
-        remaining = self.remaining_seconds()
-        if remaining <= 0.0 or max(0.0, float(delay_seconds)) >= remaining:
-            raise BoundedHTTPError(
-                "candidate deadline expired",
-                reason_code=REASON_CANDIDATE_BUDGET_EXHAUSTED,
-            )
+    def give_back_request(self, request_kind: str) -> None:
+        """Return a slot ``before_request`` reserved for a request that was never sent (#1392)."""
+        if request_kind == "discovery":
+            self.discovery_requests = max(0, self.discovery_requests - 1)
+        else:
+            self.fetch_requests = max(0, self.fetch_requests - 1)
 
 
 @dataclass(frozen=True)
@@ -2142,7 +2202,12 @@ def _source_identity_mention(source: FetchedSource) -> tuple[dict[str, Any] | No
     title = source.title
     if not title:
         return None, REASON_TITLE_MISMATCH
-    return {"title": title, "primary_authors": list(source.primary_authors)}, ""
+    return {"title": title, "heading": source.heading_title, "primary_authors": list(source.primary_authors)}, ""
+
+
+def _mention_titles(mention: Mapping[str, Any]) -> tuple[str, ...]:
+    """The mention's title, then the row evidence heading its page title names (#1208)."""
+    return tuple(title for title in (str(mention.get("title", "")), str(mention.get("heading", ""))) if title)
 
 
 def _title_readings(title: str, authors: Iterable[str]) -> tuple[str, ...]:
@@ -2164,14 +2229,129 @@ def _title_readings(title: str, authors: Iterable[str]) -> tuple[str, ...]:
     return (title,)
 
 
+# A period after one of these words abbreviates it, so it is not a subtitle
+# break: ``Dr. Jekyll``, ``St. Petersburg``, ``vol. 2``, ``Sta. Teresa``,
+# ``Hrsg.`` (issue #1250).
+_PERIOD_ABBREVIATIONS = frozenset(
+    {
+        "bd",
+        "cap",
+        "capt",
+        "cf",
+        "ch",
+        "co",
+        "col",
+        "dña",
+        "dr",
+        "dra",
+        "ed",
+        "eds",
+        "etc",
+        "fig",
+        "fr",
+        "gen",
+        "gral",
+        "hl",
+        "hrsg",
+        "inc",
+        "ing",
+        "jr",
+        "lic",
+        "ltd",
+        "lt",
+        "mlle",
+        "mme",
+        "mr",
+        "mrs",
+        "ms",
+        "mgr",
+        "mt",
+        "no",
+        "nos",
+        "nr",
+        "núm",
+        "op",
+        "pág",
+        "pp",
+        "prof",
+        "pt",
+        "rev",
+        "sgt",
+        "sr",
+        "sra",
+        "sta",
+        "st",
+        "ste",
+        "ud",
+        "vd",
+        "vol",
+        "vols",
+        "vs",
+    }
+)
+_PERIOD_SUBTITLE_BREAK = re.compile(r"\.\s+(?=[^\W\d_])", flags=re.UNICODE)
+
+
+def _period_main_title(title: str, authors: Iterable[str]) -> str:
+    """Return the main title before a period-delimited subtitle, or ``''``.
+
+    ``Autodafés. Ces livres qu'on brûle`` prints its subtitle after a period,
+    which the work key does not treat as a subtitle break; only a colon is
+    one (issue #1250).  The first period followed by whitespace and a letter
+    is the only break considered, and it gives no main title when:
+
+    * the word before it is one letter (an initial, as in ``J. R. R.
+      Tolkien``) or a common abbreviation (``Dr.``, ``St.``, ``Mrs.``,
+      ``vol.``, ``No.``);
+    * the period does not directly follow a letter or digit (an ellipsis);
+    * the main title is empty or is exactly a target author's name, as an
+      ``Author. Title`` headline would be.
+
+    The work key itself is unchanged: this reading exists only for the
+    grounding title comparison, which matches it by exact key equality.
+    """
+    stripped = title.strip()
+    match = _PERIOD_SUBTITLE_BREAK.search(stripped)
+    if match is None or match.start() == 0:
+        return ""
+    main = stripped[: match.start()].rstrip()
+    if not main or not main[-1].isalnum():
+        return ""
+    last_word = re.search(r"\w+$", main, flags=re.UNICODE)
+    if last_word is None or len(last_word.group()) < 2 or last_word.group().casefold() in _PERIOD_ABBREVIATIONS:
+        return ""
+    main_author_key = normalize_author_identity(_author_match_display(main))
+    if main_author_key and main_author_key in _author_keys(authors):
+        return ""
+    return main
+
+
 def _titles_match_for_authors(left: str, right: str, authors: Iterable[str]) -> bool:
-    """Match two titles when any of their target-author readings match."""
+    """Match two titles when any of their target-author readings match.
+
+    A reading cut at a period-delimited subtitle (``_period_main_title``)
+    matches another reading only by exact work key: phrase containment
+    stays bounded by the full titles, so ``Salt. A Story`` never matches
+    ``The Salt Path`` (issue #1250).
+    """
     authors = tuple(authors)
-    return any(
+    left_readings = _title_readings(left, authors)
+    right_readings = _title_readings(right, authors)
+    if any(
         grounding_titles_match(left_reading, right_reading)
-        for left_reading in _title_readings(left, authors)
-        for right_reading in _title_readings(right, authors)
-    )
+        for left_reading in left_readings
+        for right_reading in right_readings
+    ):
+        return True
+    left_mains = [main for reading in left_readings if (main := _period_main_title(reading, authors))]
+    right_mains = [main for reading in right_readings if (main := _period_main_title(reading, authors))]
+    # A main reading matches only the other side's full readings, never its
+    # main readings: ``Letters. Volume 1`` must not match ``Letters. Volume 2``.
+    left_keys = {key for reading in left_readings if (key := _grounding_title_key(reading))}
+    right_keys = {key for reading in right_readings if (key := _grounding_title_key(reading))}
+    main_keys_left = {key for main in left_mains if (key := _grounding_title_key(main))}
+    main_keys_right = {key for main in right_mains if (key := _grounding_title_key(main))}
+    return bool(main_keys_left & right_keys or main_keys_right & left_keys)
 
 
 def _identity_reason(target: DurableTarget, source: FetchedSource) -> str:
@@ -2189,7 +2369,9 @@ def _identity_reason(target: DurableTarget, source: FetchedSource) -> str:
     mention, route_reason = _source_identity_mention(source)
     if mention is None:
         return route_reason or REASON_TITLE_MISMATCH
-    if not _titles_match_for_authors(target.title, str(mention.get("title", "")), target.primary_authors):
+    if not any(
+        _titles_match_for_authors(target.title, title, target.primary_authors) for title in _mention_titles(mention)
+    ):
         return REASON_TITLE_MISMATCH
     if isbn_relation is False and not _source_has_target_author_evidence(target, source):
         return REASON_SOURCE_IDENTITY_DISAGREEMENT
@@ -2260,10 +2442,10 @@ def _source_pair_identity_disagrees(target: DurableTarget, first: FetchedSource,
     second_mention, second_reason = _source_identity_mention(second)
     if first_mention is None or second_mention is None or first_reason or second_reason:
         return True
-    if not _titles_match_for_authors(
-        str(first_mention.get("title", "")),
-        str(second_mention.get("title", "")),
-        target.primary_authors,
+    if not any(
+        _titles_match_for_authors(first_title, second_title, target.primary_authors)
+        for first_title in _mention_titles(first_mention)
+        for second_title in _mention_titles(second_mention)
     ):
         return True
     return not (
@@ -3676,7 +3858,8 @@ class GroundedDescriptionStage:
             monotonic=self.monotonic,
         )
         discovered: list[DiscoveryResult] = []
-        denylisted_sources: list[RejectedSource] = []
+        # Denylisted discovery results, then pages the Web Door refused or skipped (#1392).
+        rejected_before_gate: list[RejectedSource] = []
         # Discovery keeps its existing clock window. Seeds lead the shared
         # post-discovery fetch loop and consume the same request/host budgets.
         seed_indices = {result.url: index for index, result in enumerate(seeds)}
@@ -3705,7 +3888,7 @@ class GroundedDescriptionStage:
             if result.owner_id in signal_owners:
                 result = replace(result, signal_own=True)
             if result.classification.casefold() != "classified":
-                denylisted_sources.append(
+                rejected_before_gate.append(
                     RejectedSource(
                         canonical,
                         REASON_SOURCE_DENYLISTED,
@@ -3722,8 +3905,8 @@ class GroundedDescriptionStage:
                 self._refusal(
                     candidate,
                     entry,
-                    REASON_SOURCE_DENYLISTED if denylisted_sources else REASON_NO_RESULTS,
-                    rejected=denylisted_sources,
+                    REASON_SOURCE_DENYLISTED if rejected_before_gate else REASON_NO_RESULTS,
+                    rejected=rejected_before_gate,
                 )
             )
         if self.fetch is None:
@@ -3732,14 +3915,18 @@ class GroundedDescriptionStage:
                     candidate,
                     entry,
                     REASON_SEARCH_OR_FETCH_FAILURE,
-                    rejected=denylisted_sources,
+                    rejected=rejected_before_gate,
                 )
             )
 
         fetch_failure_reason = ""
         fetch_started = measure_start()
-        for fetch_ordinal, (tier, ordinal, result) in enumerate(ordered):
-            if fetch_ordinal >= self.max_fetches:
+        # Pages the Web Door refused or skipped before sending anything are named
+        # among the rejected sources and take none of the candidate's fetch
+        # attempts (#1392).
+        attempts = 0
+        for tier, ordinal, result in ordered:
+            if attempts >= self.max_fetches:
                 break
             if self.monotonic() >= candidate_deadline or self.monotonic() >= stage_deadline:
                 fetch_seconds = measure_end(fetch_started)
@@ -3748,7 +3935,7 @@ class GroundedDescriptionStage:
                         candidate,
                         entry,
                         REASON_CANDIDATE_BUDGET_EXHAUSTED,
-                        rejected=denylisted_sources,
+                        rejected=rejected_before_gate,
                     )
                 )
             try:
@@ -3771,7 +3958,15 @@ class GroundedDescriptionStage:
                         discovery_title=_bounded(result.title, MAX_DISCOVERY_TITLE_TEXT),
                     )
                 )
+                attempts += 1
+            except WebDoorSkippedPage as skipped:
+                rejected_before_gate.append(RejectedSource.skipped(canonicalize_url(result.url), skipped))
+                fetch_failure_reason = skipped.reason_code
+                if not skipped.nothing_sent:
+                    attempts += 1
+                continue
             except Exception as exc:
+                attempts += 1
                 reason = str(exc.reason_code).strip() if isinstance(exc, BoundedHTTPError) else ""
                 if reason == REASON_CANDIDATE_BUDGET_EXHAUSTED:
                     fetch_seconds = measure_end(fetch_started)
@@ -3780,7 +3975,7 @@ class GroundedDescriptionStage:
                             candidate,
                             entry,
                             REASON_CANDIDATE_BUDGET_EXHAUSTED,
-                            rejected=denylisted_sources,
+                            rejected=rejected_before_gate,
                         )
                     )
                 if reason in REASON_CODES:
@@ -3792,7 +3987,7 @@ class GroundedDescriptionStage:
                     candidate,
                     entry,
                     REASON_CANDIDATE_BUDGET_EXHAUSTED,
-                    rejected=denylisted_sources,
+                    rejected=rejected_before_gate,
                 )
             )
         if not fetched:
@@ -3802,7 +3997,7 @@ class GroundedDescriptionStage:
                     entry,
                     (REASON_SEARCH_OR_FETCH_FAILURE if discovery_failed else fetch_failure_reason)
                     or REASON_SEARCH_OR_FETCH_FAILURE,
-                    rejected=denylisted_sources,
+                    rejected=rejected_before_gate,
                 )
             )
 
@@ -3814,7 +4009,7 @@ class GroundedDescriptionStage:
             durable_candidates=durable_candidates,
         )
         if not target_resolution.resolved:
-            return finish(self._refusal(candidate, entry, REASON_AMBIGUITY, rejected=denylisted_sources))
+            return finish(self._refusal(candidate, entry, REASON_AMBIGUITY, rejected=rejected_before_gate))
         target = target_resolution.target
         assert target is not None
         likely_author_typos = _likely_author_typos(target, fetched)
@@ -3825,7 +4020,7 @@ class GroundedDescriptionStage:
                     candidate,
                     entry,
                     gate.reason_code,
-                    rejected=_merge_rejected_sources(denylisted_sources, gate.rejected_sources),
+                    rejected=_merge_rejected_sources(rejected_before_gate, gate.rejected_sources),
                 )
             )
         if self.monotonic() >= candidate_deadline or self.monotonic() >= stage_deadline:
@@ -3834,7 +4029,7 @@ class GroundedDescriptionStage:
                     candidate,
                     entry,
                     REASON_CANDIDATE_BUDGET_EXHAUSTED,
-                    rejected=_merge_rejected_sources(denylisted_sources, gate.rejected_sources),
+                    rejected=_merge_rejected_sources(rejected_before_gate, gate.rejected_sources),
                     sources=gate.accepted_sources,
                 )
             )
@@ -3885,7 +4080,9 @@ class GroundedDescriptionStage:
                             reason_code=REASON_EVIDENCE_UNCHANGED,
                             identity_key=str(candidate.get("identity_key", "")),
                             scheduling=accepted_entry,
-                            rejected_source_reasons=_merge_rejected_sources(denylisted_sources, gate.rejected_sources),
+                            rejected_source_reasons=_merge_rejected_sources(
+                                rejected_before_gate, gate.rejected_sources
+                            ),
                         )
                     )
         synthesis_detail = ""
@@ -3897,7 +4094,7 @@ class GroundedDescriptionStage:
                     candidate,
                     entry,
                     REASON_CANDIDATE_BUDGET_EXHAUSTED,
-                    rejected=_merge_rejected_sources(denylisted_sources, gate.rejected_sources),
+                    rejected=_merge_rejected_sources(rejected_before_gate, gate.rejected_sources),
                     sources=gate.accepted_sources,
                 )
             )
@@ -3923,7 +4120,7 @@ class GroundedDescriptionStage:
                     entry,
                     REASON_CANDIDATE_BUDGET_EXHAUSTED,
                     reason_detail=synthesis_detail,
-                    rejected=_merge_rejected_sources(denylisted_sources, gate.rejected_sources),
+                    rejected=_merge_rejected_sources(rejected_before_gate, gate.rejected_sources),
                     sources=gate.accepted_sources,
                 )
             )
@@ -3934,7 +4131,7 @@ class GroundedDescriptionStage:
                     entry,
                     REASON_SYNTHESIS_FAILURE,
                     reason_detail=synthesis_detail,
-                    rejected=_merge_rejected_sources(denylisted_sources, gate.rejected_sources),
+                    rejected=_merge_rejected_sources(rejected_before_gate, gate.rejected_sources),
                     sources=gate.accepted_sources,
                 )
             )
@@ -3946,7 +4143,7 @@ class GroundedDescriptionStage:
                     entry,
                     refusal_reason,
                     reason_detail=refusal_detail,
-                    rejected=_merge_rejected_sources(denylisted_sources, gate.rejected_sources),
+                    rejected=_merge_rejected_sources(rejected_before_gate, gate.rejected_sources),
                     sources=gate.accepted_sources,
                 )
             )
@@ -3979,7 +4176,7 @@ class GroundedDescriptionStage:
                 applied_date=operation_date,
                 prominence_claims=prominence_claims,
                 scheduling=accepted_entry,
-                rejected_source_reasons=_merge_rejected_sources(denylisted_sources, gate.rejected_sources),
+                rejected_source_reasons=_merge_rejected_sources(rejected_before_gate, gate.rejected_sources),
                 source_independence_evidence=SourceIndependenceEvidence.from_sources(ordered_sources),
                 reason_detail=claim_refusal_detail,
                 english_description=english_description,
@@ -4153,6 +4350,47 @@ class BoundedHTTPError(RuntimeError):
         self.reason_code = reason_code
 
 
+class WebDoorSkippedPage(BoundedHTTPError, RefusalOfTheMoment):
+    """The Web Door refused a page, or its wait was too long for the request (#1392).
+
+    Raised from the transport's wait it is a refusal of the moment (#1422):
+    a taped night records it and its replay gives it back.
+
+    ``reason_code`` is :data:`REASON_WEB_DOOR_REFUSED`,
+    :data:`REASON_HOST_WAIT_TOO_LONG` (over :data:`MAX_HOST_WAIT_SECONDS`) or
+    :data:`REASON_HOST_WAIT_EXCEEDS_BUDGET` (under it, but longer than the
+    time left); ``door_reason_code`` is the door's
+    own reason (``host_refused``, ``cap_used_up``, ...) and ``host_policy_entry``
+    the Host Policy entry that decided, when one did. ``nothing_sent`` is true
+    when no request at all left for the page: the refusal came before the
+    first request, not on a redirect hop. A skipped page is never retried.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        reason_code: str,
+        door_reason_code: str = "",
+        host_policy_entry: str = "",
+        nothing_sent: bool = True,
+    ) -> None:
+        super().__init__(message, reason_code=reason_code)
+        self.door_reason_code = door_reason_code
+        self.host_policy_entry = host_policy_entry
+        self.nothing_sent = nothing_sent
+
+    @classmethod
+    def from_refusal(cls, refusal: web_door.WebDoorRefusal, *, nothing_sent: bool) -> WebDoorSkippedPage:
+        return cls(
+            refusal.describe(),
+            reason_code=REASON_WEB_DOOR_REFUSED,
+            door_reason_code=refusal.reason_code,
+            host_policy_entry=refusal.entry_id or "",
+            nothing_sent=nothing_sent,
+        )
+
+
 def _request_timeout(timeout_seconds: float, remaining_seconds: Callable[[], float] | None) -> float:
     if remaining_seconds is None:
         return float(timeout_seconds)
@@ -4162,43 +4400,64 @@ def _request_timeout(timeout_seconds: float, remaining_seconds: Callable[[], flo
     return min(float(timeout_seconds), remaining)
 
 
-class _BoundedRedirectHandler(HTTPRedirectHandler):
-    def __init__(
-        self,
-        max_redirects: int,
-        allowed_hosts: set[str] | None,
-        remaining_seconds: Callable[[], float] | None = None,
-    ) -> None:
-        super().__init__()
-        self._max_redirects = max_redirects
-        self._allowed_hosts = allowed_hosts
-        self._remaining_seconds = remaining_seconds
-
-    def http_request(self, req: Any) -> Any:
-        # urllib reopens redirects with the preceding hop's timeout. Narrow it
-        # after each reopen so no connection gets a fresh candidate allowance.
-        req.timeout = _request_timeout(req.timeout, self._remaining_seconds)
-        return req
-
-    https_request = http_request
-
-    def redirect_request(self, req: Request, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> Request | None:
-        redirect_count = len(getattr(req, "redirect_dict", {}))
-        if redirect_count >= self._max_redirects:
-            raise BoundedHTTPError("redirect limit exceeded")
-        parsed = urlsplit(newurl)
-        if parsed.scheme.casefold() not in {"http", "https"} or not parsed.hostname:
-            raise BoundedHTTPError("redirect left HTTP(S) reach")
-        if self._allowed_hosts is not None and parsed.hostname.casefold() not in self._allowed_hosts:
-            raise BoundedHTTPError("redirect left the allowed host")
-        return super().redirect_request(req, fp, code, msg, headers, newurl)
+def _host_policy_entry_id(url: str) -> str:
+    entry = web_door.committed_door().policy.entry_for_url(url)
+    return entry.id if entry is not None else ""
 
 
 class StandardLibraryHTTPTransport:
-    """Bounded HTTP(S) transport with no third-party or search dependencies."""
+    """Bounded HTTP(S) transport that sends every request through the Web Door (#1392).
 
-    def __init__(self, *, max_redirects: int = 3) -> None:
+    The transport opens no connection itself: each request is admitted by
+    ``web_door.admit`` and opened with its admission, so the Host Policy
+    decides what is refused, paced and counted. It declares *delay_seconds*
+    with an owner of its own for each request, unless it was given an
+    *owner* for all of its requests (a search adapter's calls, which are
+    not page reads). The door then keeps the larger of that delay and the
+    entry's ``min_delay_seconds`` between any two requests to the host, from
+    the previous request's finish, whichever stage, thread or process sent it.
+
+    The door's waits are made with *sleeper*. One request waits at most
+    *max_host_wait_seconds* in all (:data:`MAX_HOST_WAIT_SECONDS`): the wait
+    that would take it past that raises :class:`WebDoorSkippedPage`
+    (``host_wait_too_long``) before sleeping, and the request it was for is
+    not sent (nothing at all before a first request; at a redirect hop the
+    request before it was sent, ``nothing_sent`` false). Waits in
+    poll slices for another request in flight count towards it, so a queued
+    request may spend up to the ceiling before it is skipped. In a Night
+    Replay the ceiling does not apply (:func:`_replaying`).
+    With ``remaining_seconds`` a wait is also checked against the time left:
+    once it has run out the request fails as ``candidate_budget_exhausted``;
+    a wait at least as long as what is left raises ``host_wait_exceeds_budget``
+    and the request it was for is not sent, as above. The socket timeout is narrowed to the time left
+    after the wait. A door refusal raises :class:`WebDoorSkippedPage`
+    (``web_door_refused``) naming the door's reason and entry.
+
+    Redirects are followed by the door, at most *max_redirects* hops; each hop
+    is checked against the Host Policy and then against the request's
+    allowed hosts and the time left, before it is sent: no hop is sent once
+    the time is up, and each is opened with a socket timeout narrowed to the
+    time left. A hop inside a Host Policy entry with a pause waits that pause
+    first (#1421), with the same wait and ceiling as any other wait of the
+    request; a hop's wait refused there skips the page after its first request
+    was sent (``nothing_sent`` false). Reading and decoding the body stay here,
+    bounded as before.
+    """
+
+    def __init__(
+        self,
+        *,
+        max_redirects: int = 3,
+        delay_seconds: float = 0.0,
+        sleeper: Callable[[float], None] = elapsed_time.sleep,
+        max_host_wait_seconds: float = MAX_HOST_WAIT_SECONDS,
+        owner: object | None = None,
+    ) -> None:
         self.max_redirects = min(max(0, max_redirects), 3)
+        self.delay_seconds = max(0.0, float(delay_seconds))
+        self.max_host_wait_seconds = max(0.0, float(max_host_wait_seconds))
+        self._sleeper = sleeper
+        self._owner = owner
 
     def request(
         self,
@@ -4210,19 +4469,79 @@ class StandardLibraryHTTPTransport:
         allowed_hosts: set[str] | None = None,
         remaining_seconds: Callable[[], float] | None = None,
     ) -> HTTPResponse:
+        canonical = canonicalize_url(url)
+        if not canonical:
+            raise BoundedHTTPError("only canonical HTTP(S) URLs may be fetched")
+        hosts = {host.casefold() for host in allowed_hosts} if allowed_hosts is not None else None
+        hostname = urlsplit(canonical).hostname
+        if hosts is not None and hostname and hostname.casefold() not in hosts:
+            raise BoundedHTTPError("URL is outside the allowed host set")
+        _request_timeout(timeout_seconds, remaining_seconds)
+        hops = self.max_redirects if max_redirects is None else min(max(0, max_redirects), self.max_redirects)
+        redirects = web_door.bounded_redirects(
+            hops,
+            allow=_allowed_hop(hosts, remaining_seconds),
+            hop_timeout=lambda: _request_timeout(timeout_seconds, remaining_seconds),
+        )
+        owner = self._owner if self._owner is not None else object()
+        try:
+            with web_door.admit(
+                canonical, self.delay_seconds, owner=owner, wait=self._wait(canonical, remaining_seconds)
+            ) as admission:
+                return self._send(
+                    admission, canonical, timeout_seconds, max_response_bytes, remaining_seconds, redirects
+                )
+        except web_door.WebDoorRefusal as refusal:
+            # Raised on entering ``admit``: nothing was sent for the page.
+            raise WebDoorSkippedPage.from_refusal(refusal, nothing_sent=True) from None
+
+    def _wait(self, url: str, remaining_seconds: Callable[[], float] | None) -> Callable[[float], None]:
+        """The door's wait for one request: the transport's sleeper, within the ceiling and the time left."""
+        waited = 0.0
+
+        def wait(seconds: float) -> None:
+            nonlocal waited
+            seconds = max(0.0, float(seconds))
+            remaining = remaining_seconds() if remaining_seconds is not None else None
+            if remaining is not None and remaining <= 0.0:
+                # Gone by the time the door waits: a refusal of the moment, as the budget's below (#1422).
+                raise of_the_moment(
+                    BoundedHTTPError("candidate deadline expired", reason_code=REASON_CANDIDATE_BUDGET_EXHAUSTED)
+                )
+            if waited + seconds > self.max_host_wait_seconds and not _replaying():
+                raise WebDoorSkippedPage(
+                    f"the host's wait would reach {waited + seconds:.1f} s, over {self.max_host_wait_seconds:g} s",
+                    reason_code=REASON_HOST_WAIT_TOO_LONG,
+                    host_policy_entry=_host_policy_entry_id(url),
+                )
+            if remaining is not None and seconds >= remaining:
+                raise WebDoorSkippedPage(
+                    f"the host's wait of {seconds:.1f} s is longer than the {remaining:.1f} s left",
+                    reason_code=REASON_HOST_WAIT_EXCEEDS_BUDGET,
+                    host_policy_entry=_host_policy_entry_id(url),
+                )
+            waited += seconds
+            self._sleeper(seconds)
+
+        return wait
+
+    def _send(
+        self,
+        admission: web_door.Admission,
+        url: str,
+        timeout_seconds: float,
+        max_response_bytes: int,
+        remaining_seconds: Callable[[], float] | None,
+        redirects: web_door.RedirectRule,
+    ) -> HTTPResponse:
+        """Open the admitted request; under a deadline, on a worker thread abandoned at the deadline."""
+        timeout = _request_timeout(timeout_seconds, remaining_seconds)
+
         def get() -> HTTPResponse:
-            return self._request(
-                url,
-                timeout_seconds=timeout_seconds,
-                max_response_bytes=max_response_bytes,
-                max_redirects=max_redirects,
-                allowed_hosts=allowed_hosts,
-                remaining_seconds=remaining_seconds,
-            )
+            return self._open(admission, url, timeout, max_response_bytes, remaining_seconds, redirects)
 
         if remaining_seconds is None:
             return get()
-        _request_timeout(timeout_seconds, remaining_seconds)
         answers: list[HTTPResponse | BaseException] = []
 
         def run() -> None:
@@ -4233,7 +4552,9 @@ class StandardLibraryHTTPTransport:
 
         # Socket timeouts cannot bound trickling headers (or redirect bodies).
         # As in Kirkus pre-collection, abandon the daemon at the deadline; any
-        # late response is closed by _request and cannot become evidence.
+        # late response is closed by _open and cannot become evidence. The
+        # admission's block ends when this returns, so the door counts the
+        # request as finished when it is given up.
         worker = threading.Thread(target=run, daemon=True)
         worker.start()
         worker.join(max(0.0, remaining_seconds()))
@@ -4244,32 +4565,18 @@ class StandardLibraryHTTPTransport:
             raise answer
         return answer
 
-    def _request(
+    def _open(
         self,
+        admission: web_door.Admission,
         url: str,
-        *,
-        timeout_seconds: float,
+        timeout: float,
         max_response_bytes: int,
-        max_redirects: int | None,
-        allowed_hosts: set[str] | None,
         remaining_seconds: Callable[[], float] | None,
+        redirects: web_door.RedirectRule,
     ) -> HTTPResponse:
-        canonical = canonicalize_url(url)
-        if not canonical:
-            raise BoundedHTTPError("only canonical HTTP(S) URLs may be fetched")
-        parsed = urlsplit(canonical)
-        hosts = {host.casefold() for host in allowed_hosts} if allowed_hosts is not None else None
-        if hosts is not None and parsed.hostname and parsed.hostname.casefold() not in hosts:
-            raise BoundedHTTPError("URL is outside the allowed host set")
-        request = Request(canonical, headers={"User-Agent": "AutoScout grounded-description/1"})
-        handler = _BoundedRedirectHandler(
-            self.max_redirects if max_redirects is None else min(max(0, max_redirects), self.max_redirects),
-            hosts,
-            remaining_seconds,
-        )
-        opener = build_opener(handler)
+        request = Request(url, headers={"User-Agent": "AutoScout grounded-description/1"})
         try:
-            response = opener.open(request, timeout=_request_timeout(timeout_seconds, remaining_seconds))
+            response = admission.open(request, timeout=timeout, redirects=redirects)
             with response:
                 headers = {
                     str(key).casefold(): str(value)
@@ -4310,17 +4617,57 @@ class StandardLibraryHTTPTransport:
                     body=b"".join(chunks)[:limit],
                     truncated=truncated,
                 )
+        except web_door.WebDoorRefusal as refusal:
+            # A cap used up as the first request starts (by another process: nothing was sent),
+            # or a redirect hop the table refuses (the first request was sent).
+            raise WebDoorSkippedPage.from_refusal(refusal, nothing_sent=admission.sent == 0) from None
+        except WebDoorSkippedPage as skipped:
+            # A wait refused at a redirect hop (#1421): the request before the hop was sent.
+            skipped.nothing_sent = admission.sent == 0
+            raise
         except HTTPError as exc:
             if remaining_seconds is not None and remaining_seconds() <= 0:
                 exc.close()
                 raise BoundedHTTPError(
                     "candidate deadline expired", reason_code=REASON_CANDIDATE_BUDGET_EXHAUSTED
                 ) from exc
+            if exc.code in web_door.REDIRECT_STATUSES:
+                # The door stopped following: the hop limit, a loop, or no target.
+                exc.close()
+                raise BoundedHTTPError("redirect limit exceeded") from exc
             raise
         except BoundedHTTPError:
             raise
         except (OSError, URLError, TimeoutError) as exc:
             raise BoundedHTTPError("bounded HTTP request failed") from exc
+
+
+def _replaying() -> bool:
+    """Whether this process is in a Night Replay (#1369).
+
+    The transport's ceiling on a host wait does not apply there (#1392): a
+    replay sends nothing to any host, so the ceiling protects nothing, and
+    each worker thread has its own virtual clock, so a thread behind another
+    by more than the ceiling would skip a page its night read instead of
+    asking the tape for it. A tape recorded since #1422 gives the door the
+    night's decisions, so there no wait of the transport decides at all.
+    """
+    from autoscout.saved_results import replaying
+
+    return replaying()
+
+
+def _allowed_hop(hosts: set[str] | None, remaining_seconds: Callable[[], float] | None) -> web_door.HopCheck:
+    """The transport's own check of a redirect hop: none once the time is up, none off the allowed hosts."""
+
+    def allow(_previous: str, following: str) -> None:
+        if remaining_seconds is not None and remaining_seconds() <= 0:
+            raise BoundedHTTPError("candidate deadline expired", reason_code=REASON_CANDIDATE_BUDGET_EXHAUSTED)
+        name = urlsplit(following).hostname or ""
+        if hosts is not None and name.casefold() not in hosts:
+            raise BoundedHTTPError("redirect left the allowed host")
+
+    return allow
 
 
 class SourceClassifier:
@@ -4631,7 +4978,10 @@ class HTTPDiscoveryProvider:
         rate_limiter: VendorRateLimiter | None = None,
     ) -> None:
         self.endpoint_template = endpoint_template
-        self.transport = transport or StandardLibraryHTTPTransport()
+        # One owner for every call of this provider (#1392): a search call is not a page read, so
+        # concurrent workers' calls to an adapter that is not on loopback are neither paced nor
+        # made to wait for one another by the Web Door.
+        self.transport = transport or StandardLibraryHTTPTransport(owner=object())
         self.classifier: SourceClassifier = classifier or SourceClassifier()
         self.max_response_bytes = max_response_bytes
         self.rate_limiter = rate_limiter
@@ -4890,6 +5240,49 @@ class _PageEvidenceParser(HTMLParser):
     # Retailers mark the same kind of container with an id instead of a class.
     # Amazon serves the publisher book description inside this one.
     _DETAIL_SUBJECT_IDS = frozenset({"bookdescription_feature_div"})
+    # Publishers such as Beacon Press print the blurb as bare text in
+    # ``<div id="description">`` (issue #1208). The id is too generic to
+    # trust on any page, so it is read only by the row evidence reading: the
+    # second reading of the row's own evidence page, which the collected row
+    # already names as this book's page, when the ordinary reading of that
+    # page finds no subject text.
+    _ROW_EVIDENCE_SUBJECT_IDS = frozenset({"description"})
+    # ASP.NET Web Forms wraps the whole page body in this one form, so
+    # ignoring it as a form drops every word of the page. Like the id above
+    # it is opened only by the row evidence reading.
+    _ROW_EVIDENCE_PAGE_FORM_IDS = frozenset({"aspnetform"})
+    # In the row evidence reading the book's author is the byline under the
+    # page heading: an "Author:" label followed by a link (issue #1208).
+    # The colon is required, and a label inside a link, a quote or a list is
+    # a tab, a menu entry or a quoted reviewer, never the byline.
+    _BYLINE_LABEL = re.compile(r"authors?\s*:")
+    _BYLINE_SEPARATOR = re.compile(r",|&|and")
+    _BYLINE_MAX_GAP = 300
+    _BYLINE_AUTHOR_ROLE = re.compile(r"\s*\(\s*authors?\s*\)\s*$", re.IGNORECASE)
+    _BYLINE_TRAILING_ROLE = re.compile(r"\([^()]*\)\s*$")
+    # Link texts that sit where the author's name would and name nobody.
+    _BYLINE_NOT_A_NAME = frozenset(
+        {
+            "about the author",
+            "about the authors",
+            "author bio",
+            "biography",
+            "more",
+            "more by this author",
+            "read more",
+            "see all",
+            "see more",
+            "view all",
+            "view profile",
+            "all authors",
+            "others",
+        }
+    )
+    _NOT_BYLINE_TAGS = frozenset({"blockquote", "q", "cite", "ul", "ol", "li", "menu", "dl", "figure"})
+    # Inside the row evidence description container only, a related-books
+    # block nested in it is another book's blurb (issue #1208). The retailer
+    # detail containers above keep their text whole, as they always have.
+    _RELATED_BLOCK_TAGS = frozenset({"div", "section", "aside", "ul"})
     # Containers that list other books. An author link inside one names
     # another book's author, never this page's book (issue #709).
     _RELATED_CONTAINER = re.compile(
@@ -4914,8 +5307,12 @@ class _PageEvidenceParser(HTMLParser):
             or bool(classes & cls._HIDDEN_CLASSES)
         )
 
-    def __init__(self) -> None:
+    def __init__(self, *, row_evidence_page: bool = False) -> None:
         super().__init__(convert_charrefs=True)
+        self._row_evidence_page = row_evidence_page
+        self._subject_ids = (
+            self._DETAIL_SUBJECT_IDS | self._ROW_EVIDENCE_SUBJECT_IDS if row_evidence_page else self._DETAIL_SUBJECT_IDS
+        )
         self.title_parts: list[str] = []
         self.og_title_parts: list[str] = []
         self.author_parts: list[str] = []
@@ -4940,6 +5337,21 @@ class _PageEvidenceParser(HTMLParser):
         self._content_depth = 0
         self._paragraph_depth = 0
         self._detail_subject_depth = 0
+        self._page_form_open = False
+        # Row evidence page only: the first heading outside related and hidden
+        # containers, and the "Author:" byline between it and the description.
+        self.heading_parts: list[str] = []
+        self.byline_author_parts: list[str] = []
+        self._heading_state = ""
+        self._byline_state = ""
+        self._byline_author: list[str] = []
+        self._byline_gap = 0
+        self._anchor_depth = 0
+        self._not_byline_depth = 0
+        # The detail container is the row evidence ``id="description"`` one.
+        self._row_description = False
+        # A related-books block opened inside the row evidence description.
+        self._related_in_detail = False
         self._jsonld_active = False
         self._jsonld_parts: list[str] = []
         self._jsonld_size = 0
@@ -4955,6 +5367,14 @@ class _PageEvidenceParser(HTMLParser):
             self._jsonld_parts = []
             self._jsonld_size = 0
             return
+        if (
+            tag == "form"
+            and self._row_evidence_page
+            and not self._ignored_depth
+            and attributes.get("id", "").strip().casefold() in self._ROW_EVIDENCE_PAGE_FORM_IDS
+        ):
+            self._page_form_open = True
+            return
         if tag in self._EXCLUDED_TAGS:
             self._ignored_depth += 1
             return
@@ -4963,22 +5383,33 @@ class _PageEvidenceParser(HTMLParser):
 
         classes = set(attributes.get("class", "").casefold().split())
         element_id = attributes.get("id", "").strip().casefold()
+        nested_in_detail = bool(self._detail_subject_depth)
         if tag == "div":
             if self._detail_subject_depth:
                 self._detail_subject_depth += 1
-            elif (classes & self._DETAIL_SUBJECT_CLASSES) or element_id in self._DETAIL_SUBJECT_IDS:
+            elif (classes & self._DETAIL_SUBJECT_CLASSES) or element_id in self._subject_ids:
                 self._detail_subject_depth = 1
+                self._row_description = not (classes & self._DETAIL_SUBJECT_CLASSES) and (
+                    element_id not in self._DETAIL_SUBJECT_IDS
+                )
+                # The byline sits above the description, never inside or after it.
+                self._close_byline()
 
+        related = bool(self._RELATED_CONTAINER.search(f"{attributes.get('class', '')} {element_id}".casefold()))
         if self._not_book_author_depth:
             if tag == self._not_book_author_tag:
                 self._not_book_author_depth += 1
-        elif tag not in self._VOID_TAGS and (
-            self._RELATED_CONTAINER.search(f"{attributes.get('class', '')} {element_id}".casefold())
-            or self._is_hidden(attributes, classes)
-        ):
+        elif tag not in self._VOID_TAGS and (related or self._is_hidden(attributes, classes)):
             # Opened by the link itself too, so a hidden link never counts.
             self._not_book_author_tag = tag
             self._not_book_author_depth = 1
+            # Another book's blurb nested in the row evidence description is
+            # not this book's subject.
+            self._related_in_detail = (
+                related and nested_in_detail and self._row_description and tag in self._RELATED_BLOCK_TAGS
+            )
+        if self._row_evidence_page:
+            self._open_heading_or_byline_tag(tag, attributes)
         if tag == "a":
             if self._author_link_depth:
                 self._author_link_depth += 1
@@ -5046,12 +5477,19 @@ class _PageEvidenceParser(HTMLParser):
             self._jsonld_size = 0
             self._ignored_depth = max(0, self._ignored_depth - 1)
             return
+        if tag == "form" and self._page_form_open and not self._ignored_depth:
+            self._page_form_open = False
+            return
         if self._ignored_depth:
             if tag in self._EXCLUDED_TAGS:
                 self._ignored_depth = max(0, self._ignored_depth - 1)
             return
         if self._not_book_author_depth and tag == self._not_book_author_tag:
             self._not_book_author_depth -= 1
+            if not self._not_book_author_depth:
+                self._related_in_detail = False
+        if self._row_evidence_page:
+            self._close_heading_or_byline_tag(tag)
         if tag == "a" and self._author_link_depth:
             self._author_link_depth -= 1
             # A link with no text (a cover image) is not the author name, so
@@ -5059,6 +5497,10 @@ class _PageEvidenceParser(HTMLParser):
             self._author_link_done = not self._author_link_depth and bool(self.author_link_parts)
         if tag == "div" and self._detail_subject_depth:
             self._detail_subject_depth = max(0, self._detail_subject_depth - 1)
+            if not self._detail_subject_depth:
+                self._row_description = False
+                # A related block left open never outlives its container.
+                self._related_in_detail = False
         if tag == "p":
             self._paragraph_depth = max(0, self._paragraph_depth - 1)
             if not self._paragraph_depth:
@@ -5087,11 +5529,13 @@ class _PageEvidenceParser(HTMLParser):
             self._identity_text_size += len(chunk)
         if self._author_link_depth and sum(len(part) for part in self.author_link_parts) < MAX_AUTHOR_EVIDENCE_TEXT:
             self.author_link_parts.append(text[:MAX_AUTHOR_EVIDENCE_TEXT])
+        if self._row_evidence_page and not self._not_book_author_depth:
+            self._read_heading_and_byline(text)
         if self._active == "title":
             self.title_parts.append(text)
         elif self._active == "book_author":
             self.book_author_parts.append(text)
-        elif self._detail_subject_depth:
+        elif self._detail_subject_depth and not self._related_in_detail:
             # Paragraph text inside a detail-subject container belongs to
             # that container. Testing detail depth before paragraph depth
             # keeps the container's <p> text in detail_subject_parts so
@@ -5102,6 +5546,111 @@ class _PageEvidenceParser(HTMLParser):
             self.detail_subject_parts.append(text)
         elif self._active == "subject" and self._paragraph_depth:
             self.paragraph_parts.append(text)
+
+    def _close_byline(self) -> None:
+        if self._byline_state:
+            self._byline_state = "closed"
+            self._byline_author = []
+
+    def _refuse_byline(self) -> None:
+        """A byline with a link that is not a person's name names nobody."""
+        self.byline_author_parts = []
+        self._byline_state = "closed"
+        self._byline_author = []
+
+    def _open_heading_or_byline_tag(self, tag: str, attributes: Mapping[str, str]) -> None:
+        if tag in self._NOT_BYLINE_TAGS:
+            self._not_byline_depth += 1
+        if tag == "a":
+            self._anchor_depth += 1
+        if self._not_book_author_depth:
+            return
+        if tag == "h1" and not self._heading_state:
+            self._heading_state = "open"
+        elif tag == "a" and self._byline_state == "armed":
+            # A link to a place on this page ("#bio") is a section, not the
+            # author's own page, so the byline is refused.
+            in_page = attributes.get("href", "").strip().startswith("#")
+            if self._not_byline_depth or in_page:
+                self._refuse_byline()
+            else:
+                self._byline_state = "author"
+
+    def _close_heading_or_byline_tag(self, tag: str) -> None:
+        if tag in self._NOT_BYLINE_TAGS:
+            self._not_byline_depth = max(0, self._not_byline_depth - 1)
+        if tag == "a":
+            self._anchor_depth = max(0, self._anchor_depth - 1)
+        if tag == "h1" and self._heading_state == "open":
+            # An <h1> always ends at its own end tag; an empty one (an image
+            # logo) leaves the next <h1> its turn.
+            if self.heading_parts:
+                self._heading_state = "done"
+                self._byline_state = "label"
+                self._byline_gap = 0
+            else:
+                self._heading_state = ""
+        if tag == "a" and self._byline_state == "author":
+            author = self._byline_name(" ".join(" ".join(self._byline_author).split()))
+            self._byline_author = []
+            if author is None:
+                self._refuse_byline()
+            elif author:
+                self.byline_author_parts.append(author[:200])
+                self._byline_state = "after_author"
+            else:
+                self._byline_state = "armed"
+
+    @classmethod
+    def _byline_name(cls, text: str) -> str | None:
+        """Return the person a byline link names, "" for an empty link, or None to refuse the byline.
+
+        A trailing "(Author)" is the role, not the name. A call to action or
+        a section label, or any other trailing role in parentheses, is not
+        a name, so the whole byline is refused.
+        """
+        name = cls._BYLINE_AUTHOR_ROLE.sub("", text).strip()
+        if not name:
+            return "" if not text else None
+        if cls._BYLINE_TRAILING_ROLE.search(name) or name.casefold() in cls._BYLINE_NOT_A_NAME:
+            return None
+        return name
+
+    def _read_heading_and_byline(self, text: str) -> None:
+        """Read the page's first non-empty heading and the byline that follows it.
+
+        A byline is an "Author:" or "Authors:" label, colon required, printed
+        outside any link, quote or list, within a subtitle's length after the
+        heading and before the description container, followed by the
+        author's name in a link; further names follow after a comma, "&" or
+        "and". Any other text inside the group closes it, so a name labelled
+        "Author:" in a blurb, a quote, a menu or a later tab is never the book
+        author. The fetcher uses the byline only when the page title names
+        this heading, so it is offered as ``heading_title``.
+        """
+        if self._heading_state == "open":
+            if sum(len(part) for part in self.heading_parts) < MAX_EVIDENCE_METADATA_TEXT:
+                self.heading_parts.append(text)
+            return
+        state = self._byline_state
+        folded = text.casefold()
+        if state == "author":
+            self._byline_author.append(text)
+        elif (
+            state in {"label", "armed"}
+            and not self._anchor_depth
+            and not self._not_byline_depth
+            and self._BYLINE_LABEL.fullmatch(folded)
+        ):
+            self._byline_state = "armed"
+        elif state == "after_author" and self._BYLINE_SEPARATOR.fullmatch(folded):
+            self._byline_state = "armed"
+        elif state == "label":
+            self._byline_gap += len(text)
+            if self._byline_gap > self._BYLINE_MAX_GAP:
+                self._close_byline()
+        elif state in {"armed", "after_author"}:
+            self._close_byline()
 
     def finish(self) -> None:
         """Commit a complete JSON-LD document when its script tag is cut off."""
@@ -5401,11 +5950,31 @@ def _structured_book_isbn(record: Mapping[str, Any]) -> str:
     plausible entry normalizes to exactly one value.  Disagreeing values
     fail closed and yield ``''``.
     """
-    raw = record.get("isbn", "")
+    own = _record_isbn_values(record.get("isbn", ""))
+    if own:
+        return next(iter(own)) if len(own) == 1 else ""
+    # A record with no ISBN of its own may print it on its editions, as
+    # Eyrolles does: ``workExample: [{"@type": "Book", "isbn": ...}]``
+    # (issue #1250).  The same one-value rule holds across every edition, so
+    # a page listing hardcover, ebook and audio ISBNs still yields ``''``.
+    editions = record.get("workExample", [])
+    if isinstance(editions, Mapping):
+        editions = [editions]
+    if not isinstance(editions, Sequence) or isinstance(editions, str | bytes | bytearray):
+        return ""
+    candidates: set[str] = set()
+    for edition in editions:
+        if isinstance(edition, Mapping):
+            candidates |= _record_isbn_values(edition.get("isbn", ""))
+    return next(iter(candidates)) if len(candidates) == 1 else ""
+
+
+def _record_isbn_values(raw: Any) -> set[str]:
+    """Return the distinct plausible normalized ISBNs of one ``isbn`` value."""
     if isinstance(raw, Sequence) and not isinstance(raw, str | bytes | bytearray):
-        candidates = {plausible for item in raw if (plausible := plausible_isbn(str(item)))}
-        return next(iter(candidates)) if len(candidates) == 1 else ""
-    return plausible_isbn(str(raw))
+        return {plausible for item in raw if (plausible := plausible_isbn(str(item)))}
+    plausible = plausible_isbn(str(raw))
+    return {plausible} if plausible else set()
 
 
 def _select_book_record(records: Sequence[Mapping[str, Any]]) -> Mapping[str, Any]:
@@ -5511,6 +6080,37 @@ def _drop_leading_site_label(title: str, *, hostname: str, site_names: Sequence[
                 changed = True
                 break
     return value
+
+
+_PAGE_TITLE_SEGMENT_DELIMITERS = (": ", " | ", " - ", " – ", " — ", " :: ")
+
+
+def _heading_named_by_page_title(
+    heading: str, page_title: str, *, hostname: str, site_names: Sequence[str] = ()
+) -> str:
+    """Return the row evidence page's heading when its own page title names it.
+
+    Beacon Press titles a product page ``Beacon Press: <book>`` and prints the
+    book in its ``<h1>`` (issue #1208). The page title is ``og:title`` when
+    present, else ``<title>``, before its site label is dropped. The heading
+    is offered only when that title, compared after NFC normalization and
+    casefolding, is the heading or starts or ends with it at a delimiter, and
+    never when the heading only names the site. The title gate accepts the
+    heading beside the page title, never instead of it. Only the row evidence
+    reading reads a heading, and its byline counts only when the heading is
+    offered.
+    """
+    value = unicodedata.normalize("NFC", " ".join(unescape(heading or "").split()))
+    title = unicodedata.normalize("NFC", " ".join(unescape(page_title or "").split())).casefold()
+    if not value or _title_is_site_label(value, hostname=hostname, site_names=site_names):
+        return ""
+    folded = value.casefold()
+    if title == folded or any(
+        title.endswith(delimiter + folded) or title.startswith(folded + delimiter)
+        for delimiter in _PAGE_TITLE_SEGMENT_DELIMITERS
+    ):
+        return value
+    return ""
 
 
 def _title_is_site_label(title: str, *, hostname: str, site_names: Sequence[str] = ()) -> bool:
@@ -5743,51 +6343,6 @@ def _og_repeats_first_body_paragraph(og_description: str, paragraphs: Sequence[s
     )
 
 
-class HostRateLimiter:
-    """Space requests to one host by a minimum interval.
-
-    Shared by the three stage workers, so the lock is what makes the spacing
-    real. The clock and the sleeper are injected so a test can prove the
-    spacing without waiting, the way the discovery adapter's limiter does.
-    """
-
-    def __init__(
-        self,
-        min_interval_seconds: float = MIN_HOST_INTERVAL_SECONDS,
-        *,
-        monotonic: Any = time.monotonic,
-        sleeper: Any = time.sleep,
-    ) -> None:
-        self.min_interval_seconds = max(0.0, float(min_interval_seconds))
-        self._monotonic = monotonic
-        self._sleeper = sleeper
-        self._lock = threading.Lock()
-        self._next_allowed: dict[str, float] = {}
-
-    def wait(self, host: str, *, request_budget: CandidateRequestBudget | None = None) -> float:
-        """Wait for host spacing without crossing a candidate deadline."""
-        key = (host or "").casefold()
-        if not self.min_interval_seconds:
-            if request_budget is not None:
-                request_budget.before_rate_limit_wait(0.0)
-            return 0.0
-        with self._lock:
-            now = float(self._monotonic())
-            allowed = self._next_allowed.get(key, now)
-            delay = max(0.0, allowed - now)
-            if request_budget is not None:
-                request_budget.before_rate_limit_wait(delay)
-            self._next_allowed[key] = max(now, allowed) + self.min_interval_seconds
-        if delay > 0.0:
-            self._sleeper(delay)
-        if request_budget is not None and request_budget.remaining_seconds() <= 0.0:
-            raise BoundedHTTPError(
-                "candidate deadline expired",
-                reason_code=REASON_CANDIDATE_BUDGET_EXHAUSTED,
-            )
-        return delay
-
-
 class BoundedHTTPFetcher:
     """Fetch and parse one classified page with bounded standard-library HTTP."""
 
@@ -5800,19 +6355,25 @@ class BoundedHTTPFetcher:
         max_redirects: int = 3,
         min_host_interval_seconds: float = MIN_HOST_INTERVAL_SECONDS,
         challenge_attempts: int = PAGE_CHALLENGE_ATTEMPTS,
-        monotonic: Any = time.monotonic,
-        sleeper: Any = time.sleep,
+        sleeper: Any = elapsed_time.sleep,
+        max_host_wait_seconds: float = MAX_HOST_WAIT_SECONDS,
     ) -> None:
-        self.transport = transport or StandardLibraryHTTPTransport(max_redirects=max_redirects)
+        # The pause between two requests to one host is the Web Door's (#1392):
+        # the fetcher's own transport declares *min_host_interval_seconds* to the
+        # door and waits with *sleeper*, at most *max_host_wait_seconds* per request;
+        # the door measures on the run's clock, so the fetcher takes no clock of its
+        # own. A given *transport* keeps its own sleeper and ceiling.
+        self.min_host_interval_seconds = max(0.0, float(min_host_interval_seconds))
+        self.transport = transport or StandardLibraryHTTPTransport(
+            max_redirects=max_redirects,
+            delay_seconds=self.min_host_interval_seconds,
+            sleeper=sleeper,
+            max_host_wait_seconds=max_host_wait_seconds,
+        )
         self.max_response_bytes = max_response_bytes
         self.timeout_seconds = timeout_seconds
         self.max_redirects = min(max(0, max_redirects), 3)
         self.challenge_attempts = max(1, int(challenge_attempts))
-        self._host_limiter = HostRateLimiter(
-            min_host_interval_seconds,
-            monotonic=monotonic,
-            sleeper=sleeper,
-        )
 
     def fetch(self, result: Mapping[str, Any] | DiscoveryResult, **kwargs: Any) -> FetchedSource:
         """Fetch one page, retrying a transient challenge response.
@@ -5832,9 +6393,14 @@ class BoundedHTTPFetcher:
         the same retained pages (issue #639). See :meth:`_fetch_once`.
         """
         last_error: BoundedHTTPError | None = None
-        for _ in range(self.challenge_attempts):
+        for attempt in range(self.challenge_attempts):
             try:
                 return self._fetch_once(result, **kwargs)
+            except WebDoorSkippedPage as skipped:
+                # A retry the Web Door refused or skipped: the page's first request was sent.
+                if attempt:
+                    skipped.nothing_sent = False
+                raise
             except BoundedHTTPError as error:
                 if getattr(error, "reason_code", "") != REASON_PAGE_CHALLENGE_NO_EVIDENCE:
                     raise
@@ -5865,23 +6431,27 @@ class BoundedHTTPFetcher:
         )
         request_budget = kwargs.get("request_budget")
         inactivity_timeout = float(kwargs.get("timeout_seconds", self.timeout_seconds))
-        if request_budget is not None:
-            request_budget.ensure_request_available("fetch")
-        self._host_limiter.wait(hostname or "", request_budget=request_budget)
         timeout = inactivity_timeout
         if request_budget is not None:
             timeout = request_budget.before_request("fetch", inactivity_timeout)
         deadline_kwargs: dict[str, Any] = (
             {"remaining_seconds": request_budget.remaining_seconds} if request_budget is not None else {}
         )
-        response = self.transport.request(
-            _without_country_redirect(url),
-            timeout_seconds=timeout,
-            max_response_bytes=max_response_bytes,
-            max_redirects=self.max_redirects,
-            allowed_hosts={hostname.casefold()} if hostname else set(),
-            **deadline_kwargs,
-        )
+        try:
+            response = self.transport.request(
+                _without_country_redirect(url),
+                timeout_seconds=timeout,
+                max_response_bytes=max_response_bytes,
+                max_redirects=self.max_redirects,
+                allowed_hosts={hostname.casefold()} if hostname else set(),
+                **deadline_kwargs,
+            )
+        except WebDoorSkippedPage as skipped:
+            # A page the door refused or skipped before sending anything takes no
+            # request from the candidate's budget (#1392).
+            if request_budget is not None and skipped.nothing_sent:
+                request_budget.give_back_request("fetch")
+            raise
         if not 200 <= response.status < 300:
             raise BoundedHTTPError("page response was not successful")
         content_type = response.headers.get("content-type", "").casefold()
@@ -5904,7 +6474,35 @@ class BoundedHTTPFetcher:
             text = body.decode(charset, errors="replace")
         except LookupError:
             text = body.decode("utf-8", errors="replace")
-        parser = _PageEvidenceParser()
+        source = self._read_page(text, discovery, url, response.url, truncated, kwargs, row_evidence_page=False)
+        if discovery.origin == "row_evidence" and _subject_reason(source):
+            # Issue #1208: the row's own evidence page that the ordinary
+            # reading cannot read at all is read a second time, in row
+            # evidence mode. Every other page keeps the ordinary reading.
+            return self._read_page(text, discovery, url, response.url, truncated, kwargs, row_evidence_page=True)
+        return source
+
+    def _read_page(
+        self,
+        text: str,
+        discovery: DiscoveryResult,
+        url: str,
+        response_url: str,
+        truncated: bool,
+        kwargs: Mapping[str, Any],
+        *,
+        row_evidence_page: bool,
+    ) -> FetchedSource:
+        """Read one fetched page into a source.
+
+        ``row_evidence_page`` turns on the row evidence reading (issue
+        #1208): the ``id="description"`` container, the ASP.NET page form,
+        the page heading and the ``Author:`` byline. ``_fetch_once`` asks for
+        it only on the row's own evidence page whose ordinary reading has no
+        subject text, the state the stage rejects as
+        ``insufficient_subject_text``.
+        """
+        parser = _PageEvidenceParser(row_evidence_page=row_evidence_page)
         try:
             parser.feed(text)
         except Exception:
@@ -5927,6 +6525,14 @@ class BoundedHTTPFetcher:
         raw_page_title = " ".join(parser.og_title_parts or parser.title_parts)
         if not raw_page_title:
             raw_page_title = " ".join(parser.title_parts)
+        # A schema.org title takes precedence, so no heading is offered beside it.
+        heading_title = (
+            ""
+            if structured_title
+            else _heading_named_by_page_title(
+                " ".join(parser.heading_parts), raw_page_title, hostname=hostname, site_names=parser.site_name_parts
+            )
+        )
         raw_page_title = _drop_leading_site_label(raw_page_title, hostname=hostname, site_names=parser.site_name_parts)
         page_title = _clean_page_title(raw_page_title)
 
@@ -5969,17 +6575,35 @@ class BoundedHTTPFetcher:
         raw_authors = structured_authors or parser.book_author_parts or ([headline_author] if headline_author else [])
         if not raw_authors:
             raw_authors = parser.author_parts
-        authors = tuple(
-            _bounded(author, 200)
-            for author in raw_authors[:10]
-            if author.strip()
-            and not _author_is_site_metadata(
-                author,
-                owner_id=discovery.owner_id,
-                hostname=hostname,
-                site_names=parser.site_name_parts,
+
+        def admitted(values: Sequence[str]) -> tuple[str, ...]:
+            return tuple(
+                _bounded(author, 200)
+                for author in values[:10]
+                if author.strip()
+                and not _author_is_site_metadata(
+                    author,
+                    owner_id=discovery.owner_id,
+                    hostname=hostname,
+                    site_names=parser.site_name_parts,
+                )
             )
-        )
+
+        authors = admitted(raw_authors)
+        # The row evidence byline (#1208) fills only an author slot that no
+        # other evidence fills once site metadata is dropped, and it follows
+        # only the heading offered as ``heading_title``.
+        byline_authors = admitted(parser.byline_author_parts) if heading_title and not authors else ()
+        authors = authors or byline_authors
+        # A schema.org title still takes precedence over the card.
+        card_book = None if structured_title else _nonfiction_fr_card_book(text, hostname)
+        if card_book is not None:
+            # Issue #1251: a Nonfiction.fr review is headed by its article
+            # headline, and the book it reviews is named only in its book card.
+            # The headline stays beside the card's title as the page heading.
+            heading_title = heading_title or title
+            title = _bounded(card_book["title"], MAX_EVIDENCE_METADATA_TEXT)
+            authors = tuple(_bounded(author, 200) for author in card_book["primary_authors"][:10])
         if truncated and not title and not authors and not subject_text:
             raise BoundedHTTPError(
                 "truncated page contained no usable book evidence",
@@ -6029,11 +6653,14 @@ class BoundedHTTPFetcher:
             # listing route's address carries the query instead.
             url_isbn=""
             if discovery.route_kind.casefold() in _GENERIC_DISCOVERY_ROUTE_KINDS
-            else _url_isbn(response.url),
+            else _url_isbn(response_url),
             source_preference=_SOURCE_PREFERENCE.get(discovery.source_kind.casefold(), 99),
             author_evidence_text=" ".join(parser.author_link_parts),
             identity_evidence_text=" ".join(parser.identity_text_parts),
-            states_book_author=bool(structured_authors or parser.book_author_parts or headline_author),
+            states_book_author=bool(
+                structured_authors or parser.book_author_parts or headline_author or byline_authors or card_book
+            ),
+            heading_title=_bounded(heading_title, MAX_EVIDENCE_METADATA_TEXT),
             classification_evidence=_classification_evidence_from_mapping(
                 discovery.classification_evidence or discovery.metadata,
                 url=url,
@@ -6044,6 +6671,24 @@ class BoundedHTTPFetcher:
                 classification=discovery.classification,
             ),
         )
+
+
+_NONFICTION_FR_HOSTS = frozenset({"nonfiction.fr", "www.nonfiction.fr"})
+
+
+def _nonfiction_fr_card_book(text: str, hostname: str) -> Mapping[str, Any] | None:
+    """The one complete book a Nonfiction.fr review page's book card names (#1251).
+
+    The card is read with the collector's own parser and completeness rule.
+    A joint review card, an incomplete card or a page on another host names
+    no book here, so it keeps the ordinary reading.
+    """
+    if hostname not in _NONFICTION_FR_HOSTS:
+        return None
+    blocks = nonfiction_fr_book_blocks(text)
+    if len(blocks) != 1 or not is_complete_nonfiction_fr_book(blocks[0]):
+        return None
+    return blocks[0]
 
 
 # Stable descriptive aliases for adapter discovery.
@@ -6551,6 +7196,7 @@ __all__ = [
     "MAX_DISPLAY_TEXT",
     "MAX_EVIDENCE_METADATA_TEXT",
     "MAX_EVIDENCE_TEXT",
+    "MAX_HOST_WAIT_SECONDS",
     "MAX_RESPONSE_BYTES",
     "MAX_SOURCE_SUBJECT_TEXT",
     "MAX_SYNTHESIS_EVIDENCE_TEXT",
@@ -6573,6 +7219,8 @@ __all__ = [
     "REASON_AUTHOR_UNVERIFIABLE",
     "REASON_CODES",
     "REASON_EVIDENCE_UNCHANGED",
+    "REASON_HOST_WAIT_EXCEEDS_BUDGET",
+    "REASON_HOST_WAIT_TOO_LONG",
     "REASON_INSUFFICIENT_DEPTH",
     "REASON_INVALID_DESCRIPTION",
     "REASON_INVALID_SOURCE",
@@ -6583,6 +7231,7 @@ __all__ = [
     "REASON_STAGE_EXECUTION_FAILURE",
     "REASON_SYNTHESIS_FAILURE",
     "REASON_TRUNCATED_PAGE_NO_EVIDENCE",
+    "REASON_WEB_DOOR_REFUSED",
     "SOURCE_INDEPENDENCE_REASON",
     "SOURCE_SUBJECT_SEPARATOR",
     "STAGE_BUDGET_SECONDS",
@@ -6603,7 +7252,6 @@ __all__ = [
     "HTTPDiscoveryProvider",
     "HTTPResponse",
     "HTTPTransport",
-    "HostRateLimiter",
     "LanguageResolution",
     "LanguageResolutionState",
     "NoNetworkDiscoveryProvider",
@@ -6623,6 +7271,7 @@ __all__ = [
     "SynthesisResult",
     "TargetResolution",
     "VendorRateLimiter",
+    "WebDoorSkippedPage",
     "accepted_evidence_urls",
     "candidate_source_language",
     "canonicalize_hostname",

@@ -31,6 +31,7 @@ from autoscout.json_io import read_json_or_default
 from autoscout.json_io import write_json
 from autoscout.state_store import Collection
 from autoscout.state_store import StateStore
+from autoscout.state_store import open_state_store
 
 SCOPE_CURRENT = "current"
 SCOPE_UNDECIDED = "undecided"
@@ -91,6 +92,37 @@ def read_history(store: StateStore) -> list[dict[str, Any]] | None:
     if not isinstance(history, list) or any(not isinstance(record, dict) for record in history):
         return None
     return history
+
+
+def read_history_without_writing(state_dir: Path) -> list[dict[str, Any]] | None:
+    """Candidate History of *state_dir*, read without changing anything, or ``None`` when it cannot be read that way.
+
+    The JSON backend's files are only read, and an SQLite database is opened
+    read-only, never migrated (:meth:`SqliteStateStore.peek_history`). A
+    directory that does not exist is not read, and one with no Candidate
+    History to read (no history file in either layout, no database) is ``None``,
+    not an empty history.
+    """
+    if not state_dir.is_dir():
+        return None
+    from autoscout.state_store.json_backend import JsonStateStore
+    from autoscout.state_store.layout import CANDIDATE_HISTORY_DIR
+    from autoscout.state_store.layout import CANDIDATE_HISTORY_FILE
+    from autoscout.state_store.sqlite_backend import SqliteStateStore
+
+    try:
+        store = open_state_store(state_dir)
+        if isinstance(store, SqliteStateStore):
+            return store.peek_history()
+        if isinstance(store, JsonStateStore):
+            # No history file in either layout is no history to read, as a missing database is on SQLite.
+            if not any((state_dir / name).exists() for name in (CANDIDATE_HISTORY_FILE, CANDIDATE_HISTORY_DIR)):
+                return None
+            return read_history(store)
+    except Exception:
+        return None
+    # A store with no read path known to write nothing: not read rather than written.
+    return None
 
 
 def history_match(
@@ -248,6 +280,7 @@ def persist_learned_fields(
     effective_date: str,
     publish_lock: Callable[[], Any] | None,
     report_outside_lock: bool = False,
+    write_report: bool = True,
 ) -> None:
     """Write what the pass learned: history and the latest snapshot, then the current snapshot, then the report.
 
@@ -259,7 +292,8 @@ def persist_learned_fields(
     ``publish_lock`` is released, and a failure to write it is recorded in
     ``result`` (``report_file: "not_written"``) instead of raised: the lock
     a weekly stage passes is the report transaction, whose marker a failed
-    diagnostic must not leave behind (#1181).
+    diagnostic must not leave behind (#1181). Without ``write_report`` no
+    report file is written at all (a by-hand pass that prints its counts, #1240).
     """
     current_path = output_dir / "scouting-candidates.json"
     aliases = load_aliases(store)
@@ -314,14 +348,14 @@ def persist_learned_fields(
             if projected["current"]:
                 write_json(current_path, current_rows)
         result["projected"] = {"current": projected["current"], "latest": projected["latest"]}
-        if not report_outside_lock:
+        if write_report and not report_outside_lock:
             write_json(output_dir / spec.report_filename, {"date": effective_date, **result})
         projected_any = any(count for count in result["projected"].values() if count)
         if (changed or projected_any or resumed) and sealed:
             spec.seal(output_dir, store)
         if pending_path.exists():
             pending_path.unlink()
-    if report_outside_lock:
+    if write_report and report_outside_lock:
         try:
             write_json(output_dir / spec.report_filename, {"date": effective_date, **result})
         except OSError:

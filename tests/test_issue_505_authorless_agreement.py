@@ -13,6 +13,7 @@ from __future__ import annotations
 import itertools
 from collections.abc import Mapping
 from collections.abc import Sequence
+from functools import cache
 from pathlib import Path
 from typing import Any
 
@@ -112,8 +113,19 @@ def _discoveries(urls: Sequence[str]) -> tuple[DiscoveryResult, ...]:
 
 
 def _fetched_sources(urls: Sequence[str]) -> list[FetchedSource]:
+    return [_fetched_source(url) for url in urls]
+
+
+@cache
+def _fetched_source(url: str) -> FetchedSource:
+    """One fixture page, fetched and read once per process (#1341).
+
+    A ``FetchedSource`` is frozen, and the fetcher keeps nothing between
+    URLs but host spacing, so the same URL always gives the same source.
+    """
     fetcher = BoundedHTTPFetcher(transport=FixtureTransport())
-    return [fetcher.fetch(result, checked_date=CHECKED_DATE) for result in _discoveries(urls)]
+    (result,) = _discoveries((url,))
+    return fetcher.fetch(result, checked_date=CHECKED_DATE)
 
 
 def _target() -> DurableTarget:

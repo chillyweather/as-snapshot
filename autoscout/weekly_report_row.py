@@ -55,6 +55,10 @@ OPTIONAL_EDITOR_FIELDNAMES = (
     "Original edition",
     # Issue #1181: the learned Russian-edition finding, a mark that never excludes the book.
     "Russian-edition finding",
+    # Issue #1241: Ourhouse's rights-request status and dates from Housedb, never the request's text.
+    "Ourhouse rights request",
+    # Issue #1323: the Amazon List Mark, one line a marketplace, the lines of one book in one cell.
+    "Amazon lists",
     "Earlier edition decision",
     # The archive backfill block a row waits in, until the editor decides on it.
     "Archive batch",

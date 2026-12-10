@@ -8,6 +8,7 @@ from typing import Any
 
 from autoscout.doctor_state_store import finding_for
 from autoscout.doctor_state_store import look_at_state_store
+from autoscout.source_failure_streaks import newly_left_out
 from autoscout.source_failure_streaks import run_view
 from autoscout.source_failure_streaks import tolerated_source_names
 from autoscout.source_run_status import is_stale_source_run
@@ -38,7 +39,8 @@ def recurring_readiness(
     only the failed and skipped sources the view does not tolerate count
     towards attention; ``skipped_source_count`` and ``failed_source_count``
     still report every one. Without the view every failed or skipped source
-    counts, as before.
+    counts, as before. A book the view names as newly left out (#1261) asks
+    for attention too, as it does in the run's outcome.
     """
     purpose = "recurring-weekly"
 
@@ -60,7 +62,7 @@ def recurring_readiness(
         ]
 
     attention_failed, attention_skipped = failed_count, skipped_count
-    pass_problem = False
+    pass_problem = left_out = False
     if source_failure_streaks is not None:
         # The view holds every attempt of the run, the capture ledger's too, so it decides alone.
         tolerated = tolerated_source_names(source_failure_streaks)
@@ -72,6 +74,8 @@ def recurring_readiness(
         attention_failed, attention_skipped = asking.count("failed"), asking.count("skipped")
         # A Kirkus, PM or PW pass problem asks for attention even when its source was served from its previous result.
         pass_problem = bool(source_failure_streaks.get("pass_problem_sources"))
+        # A book a source left out for the first time asks for attention, as in the run's outcome (#1261).
+        left_out = bool(newly_left_out(source_failure_streaks))
 
     reasons: list[str] = []
     attention_required = False
@@ -100,6 +104,12 @@ def recurring_readiness(
         if health_classification == "healthy":
             health_classification = "degraded"
         reasons.append("a Kirkus, PM or PW collection pass reported a problem")
+
+    if left_out:
+        attention_required = True
+        if health_classification == "healthy":
+            health_classification = "degraded"
+        reasons.append("a source left out a listed book it had not reported before")
 
     if ready and not attention_required:
         health_classification = "healthy"
@@ -135,6 +145,8 @@ def print_source_failure_streaks(view: Mapping[str, Any] | None) -> None:
     for entry in view.get("recovered", []):
         if isinstance(entry, Mapping):
             print(f"source_recovered={entry.get('source_name', '')}|{entry.get('failed_attempts', 0)}")
+    for entry in newly_left_out(view):
+        print(f"source_newly_left_out={entry['source_name']}|{entry['new_count']}")
 
 
 def annual_rollover_findings(output_dir: Path) -> dict[str, Any]:
@@ -345,6 +357,16 @@ def _report_artifact_health(output_dir: Path, effective_date: str | None = None)
     if russian_edition is not None:
         for line in russian_edition_health_lines(russian_edition):
             print(line)
+    # The Web Door's counts (#1391): a developer diagnostic, named only when the run logged them.
+    from autoscout.web_door_health import health_lines as web_door_health_lines
+    from autoscout.web_door_health import last_entry as web_door_entry
+
+    try:
+        web_door_lines = web_door_health_lines(web_door_entry(output_dir))
+    except Exception:  # a diagnostic never stops run health
+        web_door_lines = ["web_door_counts=unreadable"]
+    for line in web_door_lines:
+        print(line)
     print(f"collection_mode={collection_mode}")
     print(f"collection_modes={','.join(str(mode) for mode in collection_modes)}")
     print(f"ready_for_editor={str(ready).lower()}")

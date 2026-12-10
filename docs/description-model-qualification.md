@@ -1,7 +1,8 @@
 # Description model qualification (Issue #843)
 
 Grounded description synthesis is the Codex call that writes the Russian Content Description and its English Description.
-It runs on no pinned model: it inherits the operator's global Codex default.
+Until 2026-11-12 it ran on no pinned model: it inherited the operator's global Codex default.
+Since then it runs on the `description` pin, which moved to `deepseek-v4.1-flash` at effort `high` on `opencode-go` on 2026-11-26, ahead of the blind review of the qualification of 2026-11-25.
 On 2026-10-15 that default was `gpt-6-luna` while extraction ran on the pinned `gpt-5.6-luna`.
 Choosing a synthesis pin needs evidence a weekly run cannot give, so `./scripts/qualify-description-model` replays frozen evidence instead.
 
@@ -39,6 +40,7 @@ The prompt is the production `GROUNDED_SYNTHESIS_PROMPT`, and `work_items.json` 
 Each call records the model and effort the CLI reported and the token count it printed; the report records the CLI version.
 
 A candidate written `claude-api/<model>:<effort>` runs on the Claude API instead (#1149): one HTTPS request per call with `work_items.json` sent in the request, the key read from `~/.config/autoscout/claude.env`.
+A candidate written `opencode-go/<model>:<effort>`, such as `opencode-go/deepseek-v4.1-flash:high`, runs on OpenCode Go (#1065) the same way, with the key read from `~/.config/autoscout/opencode.env`; it excludes no item for PW text. Before any benchmark call the candidate is checked against the OpenCode Go model catalog, by the rule Stage 0 uses: a model the catalog does not list, an effort it does not list for the model, or a model it marks as training on requests (`go.training` true) is an input error (exit 2) naming the candidate and, for the effort, the efforts the catalog lists. A catalog that cannot be read, or an entry without the effort list or without the training flag, is an input error too: a qualification report is pin evidence and is never produced unverified.
 Its recorded model is the one the API says answered, its effort the one sent, and its token count the input and output counts together.
 Aborting the comparison closes its running requests as it kills running Codex processes.
 An item whose evidence mentions `publishersweekly.com` is refused before sending; the report lists it under "Excluded items" and does not score it.

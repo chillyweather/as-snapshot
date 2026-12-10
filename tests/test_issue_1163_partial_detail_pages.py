@@ -22,7 +22,7 @@ from urllib.error import URLError
 
 import pytest
 
-import autoscout.source_collectors as collectors
+from autoscout import web_door
 from autoscout.capture_deadline import CAPTURE_DEADLINE_KEY
 from autoscout.capture_deadline import CaptureDeadline
 from autoscout.ranking_detail_route import RankingDetailRoute
@@ -35,6 +35,7 @@ from autoscout.source_collectors.agent_model_input import model_bounded_page_dat
 from autoscout.source_page_identity import incomplete_coverage_from_run
 from autoscout.source_page_identity import incomplete_ranking_debug_for_page
 from autoscout.source_page_identity import validate_ranking_detail_pages
+from tests.door_fakes import DoorSeam
 
 SOURCE_URL = "https://cuspide.com/100-mas-vendidos/"
 ROW_COUNT = 6
@@ -177,7 +178,7 @@ def _install_site(monkeypatch: pytest.MonkeyPatch, failing: dict[int, str], row_
             return _failure(failing[index], url)
         return _Response(url, DETAIL_HTML)
 
-    monkeypatch.setattr(collectors, "urlopen", opener)
+    DoorSeam(monkeypatch).opener(opener)
     return calls
 
 
@@ -352,11 +353,11 @@ def test_a_captcha_page_is_never_skipped(monkeypatch: pytest.MonkeyPatch) -> Non
     assert calls[-1] == _detail_url(2)
 
 
-def test_an_exhausted_capture_allowance_is_never_skipped(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_an_exhausted_capture_allowance_is_never_skipped(door_seam: DoorSeam, monkeypatch: pytest.MonkeyPatch) -> None:
     calls = _install_site(monkeypatch, {})
     clock = {"now": 0.0}
     deadline = CaptureDeadline.starting_at(0.0, 10.0, lambda: clock["now"])
-    real_opener = collectors.urlopen
+    real_opener = web_door.transport
 
     def opener(request: Any, timeout: float) -> _Response:
         response = real_opener(request, timeout)
@@ -364,7 +365,7 @@ def test_an_exhausted_capture_allowance_is_never_skipped(monkeypatch: pytest.Mon
             clock["now"] = 11.0
         return response
 
-    monkeypatch.setattr(collectors, "urlopen", opener)
+    door_seam.opener(opener)
 
     with pytest.raises(CollectorRunError) as raised:
         _fetch(_source(**{CAPTURE_DEADLINE_KEY: deadline}))

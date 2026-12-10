@@ -253,8 +253,14 @@ def test_the_stage_order_places_originals_after_pm_logline_and_before_review():
     index = STAGE_ORDER.index(STAGE_NAME)
     assert STAGE_ORDER[index - 1] == "pm-logline-descriptions"
     # The work-age stage (#1138) follows, so a translation takes its original's age,
-    # then the Russian-edition stage (#1181), which needs both.
-    assert STAGE_ORDER[index + 1 :][:3] == ["work-age-completion", "russian-edition-completion", "review"]
+    # then the Russian-edition stage (#1181), which needs both. The offline Amazon List Mark stage (#1322)
+    # follows every completion stage, just before the review.
+    assert STAGE_ORDER[index + 1 :][:4] == [
+        "work-age-completion",
+        "russian-edition-completion",
+        "amazon-lists",
+        "review",
+    ]
 
 
 # ── Placement: the confirmed English title reaches the refresh ───────────

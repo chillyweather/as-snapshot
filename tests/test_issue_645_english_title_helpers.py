@@ -300,7 +300,13 @@ def test_portfolio_declares_a_language_for_every_source() -> None:
     # #955: the Publishers Weekly issue reviews source.
     # #996: PW Best Books 2026 joins; the 2025 record stays as retired.
     # #996: Goodreads Choice Awards 2026 joins; the 2025 record stays as retired.
-    assert len(config["sources"]) == 54
+    # #1271: the Yes24 weekly history bestseller list.
+    # #1272: the Kinokuniya weekly shinsho ranking.
+    # #1272: the Shinsho Taisho prize list.
+    # #1303: the Kirkus Best Nonfiction 2026 list.
+    # #1337: the NPR Books We Love 2026 list.
+    # #1338: the Smithsonian Ten Best Science Books 2026 list.
+    assert len(config["sources"]) == 60
     missing = [source["name"] for source in config["sources"] if not str(source.get("language", "")).strip()]
     assert missing == []
 

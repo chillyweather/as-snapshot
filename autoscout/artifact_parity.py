@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import argparse
 import sys
+from collections.abc import Callable
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -125,11 +126,15 @@ def compare_dirs(
     comparison: Path,
     artifacts: Sequence[str],
     stage: str = "",
+    *,
+    normalize: Callable[[str, bytes], bytes] | None = None,
 ) -> ParityResult:
     """Compare the named artifacts byte for byte. Offline and deterministic.
 
     The caller names the list. The comparator holds no default, so no call can
-    check a weaker list than it meant to.
+    check a weaker list than it meant to. *normalize*, given an artifact's
+    name and bytes, returns the bytes to compare on both sides: the Night
+    Replay of a taped night leaves out its declared volatile fields (#1363).
     """
     entries: list[ArtifactEntry] = []
     passed = 0
@@ -137,6 +142,9 @@ def compare_dirs(
     for name in artifacts:
         baseline_bytes = _read_bytes(baseline / name)
         comparison_bytes = _read_bytes(comparison / name)
+        if normalize is not None and baseline_bytes is not None and comparison_bytes is not None:
+            baseline_bytes = normalize(name, baseline_bytes)
+            comparison_bytes = normalize(name, comparison_bytes)
         if baseline_bytes is not None and comparison_bytes is not None:
             if baseline_bytes == comparison_bytes:
                 entries.append(ArtifactEntry(name, "ok"))

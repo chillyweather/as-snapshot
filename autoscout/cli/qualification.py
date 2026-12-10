@@ -1,4 +1,4 @@
-"""Model qualification and search-optimization evaluation commands: qualify-model, qualify-description-model, compare-search-optimization, preserve-search-optimization-run, editorial-fit-shadow, ranking-benchmark, work-age-report."""
+"""Model qualification and search-optimization evaluation commands: qualify-model, qualify-description-model, compare-search-optimization, preserve-search-optimization-run, editorial-fit-shadow, ranking-benchmark, reason-catalogue, work-age-report, autoscout-requests-report."""
 
 from __future__ import annotations
 
@@ -55,7 +55,7 @@ def _handle_qualify_model(args: argparse.Namespace) -> int:
 def _register_qualify_description_model(subparsers: SubParsers) -> None:
     describe_qualify_parser = subparsers.add_parser(
         "qualify-description-model",
-        help="Compare models for grounded description synthesis on frozen evidence (Issues #843, #1149).",
+        help="Compare models for grounded description synthesis on frozen evidence (Issues #843, #1149, #1065).",
     )
     describe_qualify_mode = describe_qualify_parser.add_mutually_exclusive_group(required=True)
     describe_qualify_mode.add_argument(
@@ -63,7 +63,10 @@ def _register_qualify_description_model(subparsers: SubParsers) -> None:
         action="append",
         default=[],
         dest="candidates",
-        help="Candidate as [backend/]model:effort, e.g. claude-api/claude-haiku-5-5:medium (repeatable).",
+        help=(
+            "Candidate as [backend/]model:effort, e.g. claude-api/claude-haiku-5-5:medium "
+            "or opencode-go/deepseek-v4.1-flash:high (repeatable)."
+        ),
     )
     describe_qualify_mode.add_argument(
         "--refresh-benchmark",
@@ -201,6 +204,41 @@ def _handle_ranking_benchmark(args: argparse.Namespace) -> int:
     return 0
 
 
+def _register_reason_catalogue(subparsers: SubParsers) -> None:
+    parser = subparsers.add_parser(
+        "reason-catalogue",
+        help="Draft a Reason Catalogue from the editor's notes, sort the notes into it, or print the report (#1351).",
+    )
+    actions = parser.add_subparsers(dest="reason_catalogue_action", required=True)
+    draft = actions.add_parser("draft", help="Propose a catalogue from development-period notes. Live model call.")
+    sort = actions.add_parser("sort", help="Label every note against the catalogue. Live model calls.")
+    report = actions.add_parser("report", help="Print the report from the existing labels. No model call.")
+    for action in (draft, sort):
+        action.add_argument(
+            "--catalogue", type=Path, default=None, help="The catalogue (default: configs/reason-catalogue.json)."
+        )
+    sort.add_argument("--recheck", type=int, default=0, metavar="N", help="Label N labelled notes again and compare.")
+    sort.add_argument("--seed", type=int, default=1351, help="The seed of the recheck sample (default: 1351).")
+    report.add_argument("--json", action="store_true", help="Print the report as JSON.")
+    for action in (draft, sort, report):
+        action.add_argument(
+            "--corpus-dir", type=Path, default=None, help="One decision corpus export (default: the newest)."
+        )
+
+
+def _handle_reason_catalogue(args: argparse.Namespace) -> int:
+    from autoscout.reason_catalogue import reason_catalogue_command
+
+    return reason_catalogue_command(
+        args.reason_catalogue_action,
+        corpus_dir=args.corpus_dir,
+        catalogue=getattr(args, "catalogue", None),
+        recheck_size=getattr(args, "recheck", 0),
+        seed=getattr(args, "seed", 0),
+        as_json=getattr(args, "json", False),
+    )
+
+
 def _register_work_age_report(subparsers: SubParsers) -> None:
     report_parser = subparsers.add_parser(
         "work-age-report",
@@ -228,6 +266,38 @@ def _handle_work_age_report(args: argparse.Namespace) -> int:
     print(text, end="")
     print(f"report_file={args.report_file}")
     return 0
+
+
+def _register_autoscout_requests_report(subparsers: SubParsers) -> None:
+    parser = subparsers.add_parser(
+        "autoscout-requests-report",
+        help="Count Ourhouse's rights requests that came from AutoScout and their outcome. Offline, read-only.",
+    )
+    parser.add_argument(
+        "--since",
+        type=date.fromisoformat,
+        metavar="YYYY-MM-DD",
+        default=None,
+        help="Count requests created on or after this day, YYYY-MM-DD (default: 2026-07-01).",
+    )
+    parser.add_argument("--json", action="store_true", help="Print the report as one JSON object.")
+    parser.add_argument(
+        "--state-dir",
+        type=Path,
+        default=None,
+        help="State directory whose Candidates the requests are matched with "
+        "(default: runs/current-weekly-pilot-russian). Read only.",
+    )
+
+
+def _handle_autoscout_requests_report(args: argparse.Namespace) -> int:
+    """CLI delegate for autoscout-requests-report; returns 0 on a report, 2 without its inputs."""
+    from autoscout import housedb_requests_report
+    from autoscout.repository_root import repository_root
+
+    state_dir = args.state_dir or repository_root() / "runs" / "current-weekly-pilot-russian"
+    since = args.since or housedb_requests_report.DEFAULT_SINCE
+    return housedb_requests_report.run_report(state_dir, since=since, json_output=args.json)
 
 
 def _qualify_model_command(args: argparse.Namespace) -> int:
@@ -430,5 +500,7 @@ COMMANDS: dict[str, CliCommand] = {
     ),
     "editorial-fit-shadow": CliCommand(_register_editorial_fit_shadow, _handle_editorial_fit_shadow),
     "ranking-benchmark": CliCommand(_register_ranking_benchmark, _handle_ranking_benchmark),
+    "reason-catalogue": CliCommand(_register_reason_catalogue, _handle_reason_catalogue),
     "work-age-report": CliCommand(_register_work_age_report, _handle_work_age_report),
+    "autoscout-requests-report": CliCommand(_register_autoscout_requests_report, _handle_autoscout_requests_report),
 }

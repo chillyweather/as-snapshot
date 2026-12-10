@@ -82,8 +82,44 @@ _FAILURE_ACTIONS: dict[tuple[str, str], tuple[str, str]] = {
         "move_probe_capture",
         "Move the probe capture into an allowed data capture directory.",
     ),
+    ("probe", policy.REASON_LIST_PAGE_RUN_EVIDENCE_INCOMPLETE): (
+        "reprobe_list_page_run",
+        (
+            "Probe the source again with --re-probe, --keep-captures <capture-directory> and the same "
+            "--list-page-* flags, as reprobe_arguments lists them, so the retained evidence holds every page "
+            "of the run, then repeat the add-source preview with that evidence."
+        ),
+    ),
     ("proposal", "reason_required"): ("provide_reason", "Provide a nonblank onboarding reason."),
     ("proposal", "metadata_required"): ("provide_metadata", "Supply every required source metadata field."),
+    ("proposal", "metadata_invalid"): ("correct_metadata", "Correct the named source metadata field."),
+    ("proposal", "award_list_not_annual"): (
+        "declare_award_list_annual",
+        (
+            "Declare check_frequency and refresh_cadence both as annual, keeping --annual-edition, "
+            "then repeat the add-source preview."
+        ),
+    ),
+    ("proposal", "annual_url_stability_invalid"): (
+        "correct_url_stability",
+        "Start --url-stability with stable or year-specific, then repeat the add-source preview.",
+    ),
+    ("proposal", "annual_cadence_invalid"): (
+        "correct_annual_cadence",
+        "Declare check_frequency and refresh_cadence both exactly as annual, then repeat the add-source preview.",
+    ),
+    ("proposal", "annual_edition_required"): (
+        "declare_annual_edition",
+        "Pass --annual-edition with the source's edition object, then repeat the add-source preview.",
+    ),
+    ("proposal", "annual_edition_invalid"): (
+        "correct_annual_edition",
+        "Correct the named annual_edition field, then repeat the add-source preview.",
+    ),
+    ("proposal", "annual_edition_not_annual"): (
+        "remove_annual_edition",
+        "Remove --annual-edition from this source that is not annual, then repeat the add-source preview.",
+    ),
     ("proposal", "invalid_slug"): ("fix_slug", "Use a lowercase filesystem-safe source slug."),
     ("proposal", "confirmation_token_required"): (
         "provide_confirmation_token",

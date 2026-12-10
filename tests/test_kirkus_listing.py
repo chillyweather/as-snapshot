@@ -4,11 +4,13 @@ import hashlib
 import json
 import threading
 from datetime import date
+from email.message import Message
 from pathlib import Path
 
 import pytest
 
 from autoscout import kirkus_listing
+from autoscout import web_door
 from autoscout.kirkus_listing import EVIDENCE_FIELD
 from autoscout.kirkus_listing import FAMILY
 from autoscout.kirkus_listing import ORIGIN
@@ -28,6 +30,9 @@ from autoscout.kirkus_listing import read_seen_items
 from autoscout.kirkus_listing import validate_bundle
 from autoscout.kirkus_listing import validate_collection
 from autoscout.kirkus_listing import validate_declaration
+from tests.door_fakes import DoorSeam
+from tests.pacing_clock import Pauses
+from tests.pacing_clock import moving_pause
 
 FIXTURES = Path(__file__).parent / "fixtures/kirkus"
 LISTING = {number: (FIXTURES / f"listing-{number}.html").read_text(encoding="utf-8") for number in (1, 2, 3)}
@@ -171,9 +176,23 @@ def review_page(url, facts=None):
     )
 
 
+@pytest.fixture(autouse=True)
+def _pacing_clock(pacing_clock):
+    """The Web Door's Kirkus floor is measured on a pacing clock the fake pauses move (#1389)."""
+    return pacing_clock
+
+
+def fetch_admitted(url, allowance=None):
+    """The pre-collection step's ``fetch_page`` alone, inside the Web Door admission a pass gives it (#1389)."""
+    import autoscout.kirkus_precollection as step
+
+    with web_door.admit(url, owner=object(), wait=moving_pause):
+        return step.fetch_page(url, allowance)
+
+
 def site(listing=None, pages=None, refuse=()):
     """A fetch function over the fixtures, the requests it saw, and the pauses kept between them."""
-    requests, pauses = [], []
+    requests, pauses = [], Pauses()
     listing = LISTING if listing is None else listing
 
     def fetch(url):
@@ -505,7 +524,7 @@ def test_a_refused_listing_page_fails_the_pass():
 @pytest.mark.parametrize(
     ("status", "truncated", "resolved", "reason"),
     [
-        (503, False, None, "kirkus_http"),
+        (403, False, None, "kirkus_http"),
         (200, True, None, "kirkus_response_bounds"),
         (200, False, ORIGIN + "/discover-books/", "kirkus_wrong_target"),
     ],
@@ -520,6 +539,104 @@ def test_transport_refusal_stops_requests(status, truncated, resolved, reason):
     with pytest.raises(KirkusError) as error:
         collect(SOURCE, REFERENCE, fetch, lambda seconds: None)
     assert error.value.reason_code == reason and requests == [listing_page_url(1)]
+
+
+def flaky_site(failures):
+    """The fixture site, but each URL in *failures* first answers the statuses listed for it (None: no answer)."""
+    fetch, requests, pauses = site()
+    waiting = {url: list(statuses) for url, statuses in failures.items()}
+
+    def flaky(url):
+        if waiting.get(url):
+            requests.append(url)
+            return {"body": "", "status": waiting[url].pop(0), "resolved_url": url}
+        return fetch(url)
+
+    return flaky, requests, pauses
+
+
+@pytest.mark.parametrize("status", [None, 502, 504])
+def test_a_listing_page_with_no_answer_or_a_5xx_is_requested_once_more_after_the_delay(status):
+    fetch, requests, pauses = flaky_site({listing_page_url(2): [status]})
+    collection = collect(SOURCE, REFERENCE, fetch, pauses.append)
+    assert requests[:4] == [listing_page_url(1), listing_page_url(2), listing_page_url(2), listing_page_url(3)]
+    assert requests[4:] == [row["review_url"] for row in LISTED]
+    # One request more than a clean pass, and the declared delay comes before the retry as before any request.
+    assert pauses == [20.0] * (len(requests) - 1)
+    assert collection["stop_reason"] == "" and len(collection["rows"]) == 12
+
+
+def test_a_listing_page_that_fails_on_its_retry_fails_the_pass():
+    fetch, requests, pauses = flaky_site({listing_page_url(2): [503, 503]})
+    with pytest.raises(KirkusError) as error:
+        collect(SOURCE, REFERENCE, fetch, pauses.append)
+    assert error.value.reason_code == "kirkus_http"
+    assert requests == [listing_page_url(1), listing_page_url(2), listing_page_url(2)]
+    assert pauses == [20.0, 20.0]
+
+
+def test_a_pass_retries_at_most_one_listing_request():
+    fetch, requests, _ = flaky_site({listing_page_url(1): [None], listing_page_url(2): [None]})
+    with pytest.raises(KirkusError) as error:
+        collect(SOURCE, REFERENCE, fetch, lambda seconds: None)
+    assert error.value.reason_code == "kirkus_http"
+    assert requests == [listing_page_url(1), listing_page_url(1), listing_page_url(2)]
+
+
+def cut_off_site(urls, timed_out):
+    """The fixture site, but each URL in *urls* first answers a 200 whose body was cut short."""
+    fetch, requests, pauses = site()
+    waiting = set(urls)
+
+    def cut_off(url):
+        if url in waiting:
+            waiting.discard(url)
+            requests.append(url)
+            return {"body": "<p>slow", "status": 200, "resolved_url": url, "truncated": True, "timed_out": timed_out}
+        return fetch(url)
+
+    return cut_off, requests, pauses
+
+
+def test_a_listing_page_whose_body_ran_past_the_deadline_is_requested_once_more_after_the_delay():
+    fetch, requests, pauses = cut_off_site({listing_page_url(2)}, timed_out=True)
+    collection = collect(SOURCE, REFERENCE, fetch, pauses.append)
+    assert requests[:4] == [listing_page_url(1), listing_page_url(2), listing_page_url(2), listing_page_url(3)]
+    assert pauses == [20.0] * (len(requests) - 1)
+    assert collection["stop_reason"] == "" and len(collection["rows"]) == 12
+
+
+def test_an_oversized_or_undecodable_listing_page_is_not_requested_again():
+    fetch, requests, _ = cut_off_site({listing_page_url(2)}, timed_out=False)
+    with pytest.raises(KirkusError) as error:
+        collect(SOURCE, REFERENCE, fetch, lambda seconds: None)
+    assert error.value.reason_code == "kirkus_response_bounds"
+    assert requests == [listing_page_url(1), listing_page_url(2)]
+
+
+def test_a_review_page_whose_body_ran_past_the_deadline_ends_the_pass_without_a_retry():
+    slow = LISTED[4]["review_url"]
+    fetch, requests, _ = cut_off_site({slow}, timed_out=True)
+    collection = collect(SOURCE, REFERENCE, fetch, lambda seconds: None)
+    assert requests[-1] == slow and requests.count(slow) == 1
+    assert collection["stop_reason"] == "kirkus_response_bounds"
+
+
+@pytest.mark.parametrize("status", [403, 429, 404, 301])
+def test_a_refused_listing_page_is_not_requested_again(status):
+    fetch, requests, _ = flaky_site({listing_page_url(2): [status]})
+    with pytest.raises(KirkusError) as error:
+        collect(SOURCE, REFERENCE, fetch, lambda seconds: None)
+    assert error.value.reason_code == "kirkus_http"
+    assert requests == [listing_page_url(1), listing_page_url(2)]
+
+
+def test_a_review_page_with_no_answer_ends_the_pass_without_a_retry():
+    silent = LISTED[4]["review_url"]
+    fetch, requests, _ = flaky_site({silent: [None]})
+    collection = collect(SOURCE, REFERENCE, fetch, lambda seconds: None)
+    assert requests[-1] == silent and requests.count(silent) == 1
+    assert collection["stop_reason"] == "kirkus_http"
 
 
 @pytest.mark.parametrize(
@@ -810,7 +927,7 @@ def _live_source(tmp_path, collection=None, seen=None):
     }
 
 
-def test_the_weekly_run_requests_nothing_and_reads_the_pre_collected_result(tmp_path, monkeypatch):
+def test_the_weekly_run_requests_nothing_and_reads_the_pre_collected_result(door_seam: DoorSeam, tmp_path, monkeypatch):
     import autoscout.source_collectors.agent_fetch as agent
     from autoscout.source_collectors.base import CollectorRunError
 
@@ -818,7 +935,7 @@ def test_the_weekly_run_requests_nothing_and_reads_the_pre_collected_result(tmp_
         raise AssertionError("the weekly run must not request Kirkus")
 
     monkeypatch.setattr(agent, "_fetch_bounded_page", no_request)
-    monkeypatch.setattr("autoscout.source_collectors.urlopen", no_request)
+    door_seam.opener(no_request)
     collection, _, _ = collected()
     seen = {"seen_guids": [{"guid": "9780807023433", "first_seen_date": "2026-10-06"}]}
     source = _live_source(tmp_path, collection, seen)
@@ -956,13 +1073,11 @@ def _clock(day):
     return Clock
 
 
-def test_probe_is_one_delayed_pass_that_retains_a_replayable_bundle(tmp_path, monkeypatch):
+def test_probe_is_one_delayed_pass_that_retains_a_replayable_bundle(door_seam: DoorSeam, tmp_path, monkeypatch):
     import autoscout.source_probe as probe
 
     fetch, expected, _ = site()
-    collection, _, _ = collected()
-    bundle = capture(SOURCE, REFERENCE, collection)
-    observed, pauses = [], []
+    observed, pauses = [], Pauses()
 
     def opener(request, **kwargs):
         observed.append((request.get_method(), request.full_url))
@@ -970,13 +1085,13 @@ def test_probe_is_one_delayed_pass_that_retains_a_replayable_bundle(tmp_path, mo
 
     monkeypatch.setattr(probe, "date", _clock(REFERENCE))
     monkeypatch.setattr(kirkus_listing, "default_pause", pauses.append)
+    door_seam.opener(opener)
     report, code = probe.run_source_candidate_probe(
         [SOURCE_URL],
         [SOURCE["name"]],
         ["media/curated list"],
         contract_families=[FAMILY],
         contract_metadata=[SOURCE],
-        opener=opener,
         keep_captures=tmp_path / "captures",
         ledger_path=tmp_path / "ledger.json",
         feasibility_dir=tmp_path / "drafts",
@@ -984,6 +1099,10 @@ def test_probe_is_one_delayed_pass_that_retains_a_replayable_bundle(tmp_path, mo
     assert code == 0, report
     assert observed == [("GET", url) for url in expected]
     assert pauses == [20.0] * (len(observed) - 1)
+    # The expected bundle is a second pass on the same host, so it runs after the probe's,
+    # whose first request the host pacing would otherwise hold back (#1316).
+    collection, _, _ = collected()
+    bundle = capture(SOURCE, REFERENCE, collection)
     retained = json.loads(next((tmp_path / "captures").glob("*.json")).read_text())
     assert retained[EVIDENCE_FIELD] == bundle
     assert "Verdict sentence" not in json.dumps(retained)
@@ -1059,8 +1178,6 @@ def test_a_review_page_read_again_because_its_card_changed_is_counted_as_a_reque
 def test_the_pre_collection_step_decodes_a_compressed_response(monkeypatch):
     import gzip
 
-    import autoscout.kirkus_precollection as step
-
     class Compressed:
         status = 200
 
@@ -1080,10 +1197,8 @@ def test_the_pre_collection_step_decodes_a_compressed_response(monkeypatch):
         def geturl(self):
             return self.url
 
-    monkeypatch.setattr(
-        kirkus_listing, "open_without_redirect", lambda request, *, timeout: Compressed(request.full_url)
-    )
-    observed = step.fetch_page(listing_page_url(1))
+    monkeypatch.setattr(web_door, "transport", lambda request, timeout, handlers=(): Compressed(request.full_url))
+    observed = fetch_admitted(listing_page_url(1))
     assert observed["status"] == 200 and observed["truncated"] is False
     assert len(parse_listing_page(observed["body"])) == 6
 
@@ -1091,19 +1206,23 @@ def test_the_pre_collection_step_decodes_a_compressed_response(monkeypatch):
 def test_the_live_probe_and_the_pre_collection_step_follow_no_redirect(tmp_path, monkeypatch):
     import urllib.error
 
-    import autoscout.kirkus_precollection as step
     import autoscout.source_probe as probe
 
     opened = []
 
-    def redirected(request, *, timeout):
-        opened.append(request.full_url)
-        raise urllib.error.HTTPError(request.full_url, 301, "Moved Permanently", {}, None)
+    # The target is on Kirkus's own host, so only the redirect rule keeps it from being requested.
+    moved_to = "https://www.kirkusreviews.com/moved-elsewhere/"
 
-    monkeypatch.setattr(kirkus_listing, "open_without_redirect", redirected)
-    monkeypatch.setattr(kirkus_listing, "default_pause", lambda seconds: None)
+    def redirected(request, timeout, handlers=()):
+        opened.append(request.full_url)
+        headers = Message()
+        headers["Location"] = moved_to
+        raise urllib.error.HTTPError(request.full_url, 301, "Moved Permanently", headers, None)
+
+    monkeypatch.setattr(web_door, "transport", redirected)
+    monkeypatch.setattr(kirkus_listing, "default_pause", moving_pause)
     monkeypatch.setattr(probe, "date", _clock(REFERENCE))
-    # With no injected transport the probe uses the transport that follows no redirect.
+    # With no injected transport the probe opens through the Web Door, which follows no redirect here.
     report, code = probe.run_source_candidate_probe(
         [SOURCE_URL],
         [SOURCE["name"]],
@@ -1115,23 +1234,24 @@ def test_the_live_probe_and_the_pre_collection_step_follow_no_redirect(tmp_path,
     )
     assert code == 1 and report["candidates"][0]["reason_code"] == "kirkus_http"
     assert opened == [listing_page_url(1)]
-    assert step.fetch_page(listing_page_url(1))["status"] == 301
-    # A redirect is answered as an error: the handler hands urllib no second request.
-    assert kirkus_listing._NoRedirect().redirect_request(None, None, 301, "", {}, SOURCE_URL) is None
+    assert moved_to not in opened
+    assert fetch_admitted(listing_page_url(1))["status"] == 301
+    # A redirect is answered as an error: the door's handler hands urllib no second request.
+    assert web_door._OneHop().redirect_request(None, None, 301, "", {}, SOURCE_URL) is None
 
 
-def test_probe_reports_a_named_refusal(tmp_path, monkeypatch):
+def test_probe_reports_a_named_refusal(door_seam: DoorSeam, tmp_path, monkeypatch):
     import autoscout.source_probe as probe
 
     monkeypatch.setattr(probe, "date", _clock(REFERENCE))
     monkeypatch.setattr(kirkus_listing, "default_pause", lambda seconds: None)
+    door_seam.opener(lambda request, **kwargs: _Response(request.full_url, LISTING[3]))
     report, code = probe.run_source_candidate_probe(
         [SOURCE_URL],
         [SOURCE["name"]],
         ["media/curated list"],
         contract_families=[FAMILY],
         contract_metadata=[SOURCE],
-        opener=lambda request, **kwargs: _Response(request.full_url, LISTING[3]),
         ledger_path=tmp_path / "ledger.json",
         feasibility_dir=tmp_path / "drafts",
     )
@@ -1324,7 +1444,7 @@ def test_the_weekly_stage_reports_a_refused_listing_without_raising(tmp_path):
     report = weekly_stage(config, tmp_path / "run", REFERENCE, fetch=fetch, pause=lambda seconds: None)
     assert report["status"] == "not_collected" and report["reason_code"] == "kirkus_http"
     assert not (tmp_path / "state" / "kirkus-collection.json").exists()
-    # The attempt says which refusal it was; a pass that got no answer at all says "none".
+    # The attempt says which refusal it was; a pass that got no answer at all says "timeout".
     attempt = json.loads((tmp_path / "state" / "kirkus-collection-attempt.json").read_text())
     assert attempt["http_status"] == "429"
 
@@ -1335,7 +1455,7 @@ def test_the_weekly_stage_reports_a_refused_listing_without_raising(tmp_path):
     assert report["status"] == "not_collected" and report["exception_type"] == "RuntimeError"
 
 
-def test_a_listing_that_got_no_answer_records_none_as_its_status(tmp_path):
+def test_a_listing_that_got_no_answer_records_timeout_as_its_status(tmp_path):
     from autoscout.kirkus_precollection import weekly_stage
 
     config = _pass_config(tmp_path)
@@ -1346,7 +1466,99 @@ def test_a_listing_that_got_no_answer_records_none_as_its_status(tmp_path):
     report = weekly_stage(config, tmp_path / "run", REFERENCE, fetch=silent, pause=lambda seconds: None)
     assert report["reason_code"] == "kirkus_http"
     attempt = json.loads((tmp_path / "state" / "kirkus-collection-attempt.json").read_text())
-    assert attempt["http_status"] == "none"
+    assert attempt["http_status"] == "timeout"
+
+
+def test_a_listing_that_answers_5xx_twice_records_its_status(tmp_path):
+    from autoscout.kirkus_precollection import weekly_stage
+
+    config = _pass_config(tmp_path)
+    fetch, requests, _ = flaky_site({listing_page_url(1): [503, 503]})
+    report = weekly_stage(config, tmp_path / "run", REFERENCE, fetch=fetch, pause=lambda seconds: None)
+    assert report["status"] == "not_collected" and report["reason_code"] == "kirkus_http"
+    assert requests == [listing_page_url(1), listing_page_url(1)]
+    attempt = json.loads((tmp_path / "state" / "kirkus-collection-attempt.json").read_text())
+    assert attempt["http_status"] == "503"
+
+
+def test_a_listing_whose_retry_did_not_fit_the_allowance_keeps_the_status_it_got(tmp_path):
+    from autoscout.kirkus_precollection import weekly_stage
+
+    config = _pass_config(tmp_path)
+    fetch, requests, _ = flaky_site({listing_page_url(1): [503]})
+    elapsed = [0.0]
+
+    def pause(seconds):
+        elapsed[0] += seconds
+        moving_pause(seconds)
+
+    # The 503 leaves ten seconds, less than the declared delay before the retry.
+    report = weekly_stage(
+        config,
+        tmp_path / "run",
+        REFERENCE,
+        fetch=fetch,
+        pause=pause,
+        monotonic=lambda: elapsed[0],
+        budget_seconds=10.0,
+    )
+    assert report["status"] == "not_collected" and report["reason_code"] == "kirkus_time_budget"
+    assert requests == [listing_page_url(1)]
+    attempt = json.loads((tmp_path / "state" / "kirkus-collection-attempt.json").read_text())
+    assert attempt["reason_code"] == "kirkus_time_budget" and attempt["http_status"] == "503"
+
+
+def test_a_pass_that_ran_out_of_time_after_a_good_answer_names_no_status(tmp_path):
+    from autoscout.kirkus_precollection import weekly_stage
+
+    config = _pass_config(tmp_path)
+    fetch, requests, _ = flaky_site({listing_page_url(1): [503]})
+    elapsed = [0.0]
+
+    def pause(seconds):
+        elapsed[0] += seconds
+        moving_pause(seconds)
+
+    # The retry answers; the pass then runs out of time before the third listing page.
+    report = weekly_stage(
+        config,
+        tmp_path / "run",
+        REFERENCE,
+        fetch=fetch,
+        pause=pause,
+        monotonic=lambda: elapsed[0],
+        budget_seconds=50.0,
+    )
+    assert report["reason_code"] == "kirkus_time_budget" and len(requests) == 3
+    attempt = json.loads((tmp_path / "state" / "kirkus-collection-attempt.json").read_text())
+    assert "http_status" not in attempt
+
+
+def test_a_listing_body_cut_off_with_no_time_for_its_retry_records_a_timeout(tmp_path):
+    from autoscout.kirkus_precollection import weekly_stage
+
+    config = _pass_config(tmp_path)
+    fetch, requests, _ = cut_off_site({listing_page_url(1)}, timed_out=True)
+    elapsed = [0.0]
+
+    def pause(seconds):
+        elapsed[0] += seconds
+        moving_pause(seconds)
+
+    # The cut-off body leaves ten seconds, less than the declared delay before the retry.
+    report = weekly_stage(
+        config,
+        tmp_path / "run",
+        REFERENCE,
+        fetch=fetch,
+        pause=pause,
+        monotonic=lambda: elapsed[0],
+        budget_seconds=10.0,
+    )
+    assert report["status"] == "not_collected" and report["reason_code"] == "kirkus_time_budget"
+    assert requests == [listing_page_url(1)]
+    attempt = json.loads((tmp_path / "state" / "kirkus-collection-attempt.json").read_text())
+    assert attempt["reason_code"] == "kirkus_time_budget" and attempt["http_status"] == "timeout"
 
 
 class _OrderedStages:
@@ -1412,14 +1624,19 @@ def test_the_weekly_command_and_the_recovery_runner_bind_the_live_kirkus_stage()
     import autoscout.doctor_recovery as recovery
     from autoscout.kirkus_precollection import ProductionKirkusPrecollectionStage
     from autoscout.weekly_workflow import bind_kirkus_precollection
+    from autoscout.weekly_workflow import bind_weekly_stages
     from autoscout.weekly_workflow import deterministic_adapters
 
     adapters = deterministic_adapters()
     assert adapters.kirkus_precollection is None
     bind_kirkus_precollection(adapters)
     assert isinstance(adapters.kirkus_precollection, ProductionKirkusPrecollectionStage)
-    assert "bind_kirkus_precollection(adapters)" in inspect.getsource(cli._run_weekly_command)
-    assert "bind_kirkus_precollection(adapters)" in inspect.getsource(recovery)
+    # Both bind the stages of a weekly run through the one function that binds them (#1363), and it binds Kirkus.
+    stages = deterministic_adapters()
+    bind_weekly_stages(stages)
+    assert isinstance(stages.kirkus_precollection, ProductionKirkusPrecollectionStage)
+    assert "bind_weekly_stages(adapters)" in inspect.getsource(cli._run_weekly_command)
+    assert "bind_weekly_stages(adapters)" in inspect.getsource(recovery)
 
 
 def test_a_failed_pass_is_still_the_pass_of_its_day_and_the_run_names_the_earlier_result_it_reads(tmp_path):
@@ -1466,6 +1683,7 @@ def test_the_weekly_stage_stops_at_its_time_allowance_and_keeps_the_pages_it_ope
 
     def pause(seconds):
         elapsed[0] += seconds
+        moving_pause(seconds)
 
     def stage(budget):
         return weekly_stage(
@@ -1557,22 +1775,26 @@ def test_a_response_that_trickles_in_cannot_hold_a_pass_past_its_allowance(tmp_p
     monkeypatch.setattr(step.time, "monotonic", lambda: clock[0])
     timeouts = []
 
-    def open_slow(request, timeout):
+    def open_slow(request, timeout, handlers=()):
         timeouts.append(timeout)
         return _TricklingResponse(clock)
 
-    monkeypatch.setattr(kirkus_listing, "open_without_redirect", open_slow)
+    monkeypatch.setattr(web_door, "transport", open_slow)
     # Alone, a request is given up after its own thirty seconds.
-    page = step.fetch_page(listing_page_url(1))
+    page = fetch_admitted(listing_page_url(1))
     assert page["truncated"] is True and page["body"] == "" and 30.0 <= clock[0] <= 32.0
+    # Cut off by its own deadline, it is told apart from an oversized body so a listing page is retried (#1289).
+    assert page["timed_out"] is True
 
     # Inside a weekly pass it is given up when the pass has no time left, and the pass ends there.
+    # The pass is a later run: it starts once its declared delay has passed since that lone request.
     clock[0] = 0.0
+    moving_pause(SOURCE["kirkus_request_delay_seconds"])
     report = step.weekly_stage(
         _pass_config(tmp_path),
         tmp_path / "run",
         REFERENCE,
-        pause=lambda seconds: None,
+        pause=moving_pause,
         monotonic=lambda: clock[0],
         budget_seconds=12.0,
     )
@@ -1587,16 +1809,104 @@ def test_a_response_whose_headers_never_arrive_is_given_up_at_the_request_deadli
 
     release = threading.Event()
 
-    def open_stalled(request, timeout):
+    def open_stalled(request, timeout, handlers=()):
         release.wait(30)
         raise OSError("closed")
 
-    monkeypatch.setattr(kirkus_listing, "open_without_redirect", open_stalled)
+    monkeypatch.setattr(web_door, "transport", open_stalled)
     monkeypatch.setattr(step, "REQUEST_TIMEOUT_SECONDS", 0.05)
+    # The request is still stalled when the grace after the deadline ends, whatever its length.
+    monkeypatch.setattr(step, "ABANDON_GRACE_SECONDS", 0.1)
     try:
         # The socket timeout bounds one receive; the deadline bounds the request, headers included.
-        assert step.fetch_page(listing_page_url(1))["status"] is None
+        assert fetch_admitted(listing_page_url(1))["status"] is None
         # A pass with less time left than one request gives the request only that.
-        assert step.fetch_page(listing_page_url(1), lambda: 0.0)["status"] is None
+        assert fetch_admitted(listing_page_url(1), lambda: 0.0)["status"] is None
     finally:
         release.set()
+
+
+def test_a_listing_request_given_up_while_still_running_is_never_retried(monkeypatch):
+    import autoscout.kirkus_precollection as step
+
+    release = threading.Event()
+    sent = []
+
+    def open_stalled(request, timeout, handlers=()):
+        sent.append(request.full_url)
+        release.wait(30)
+        raise OSError("closed")
+
+    monkeypatch.setattr(web_door, "transport", open_stalled)
+    monkeypatch.setattr(step, "REQUEST_TIMEOUT_SECONDS", 0.05)
+    monkeypatch.setattr(step, "ABANDON_GRACE_SECONDS", 0.1)
+    pauses = Pauses()
+    try:
+        assert fetch_admitted(listing_page_url(1))["abandoned"] is True
+        sent.clear()
+        # The pass below is a later run: it starts once its declared delay has passed since that lone request.
+        moving_pause(SOURCE["kirkus_request_delay_seconds"])
+        # It may still reach the site, so the pass fails as before #1289 and sends nothing more.
+        with pytest.raises(KirkusError) as error:
+            collect(SOURCE, REFERENCE, step.fetch_page, pauses.append)
+        assert error.value.reason_code == "kirkus_http"
+        assert sent == [listing_page_url(1)] and pauses == []
+    finally:
+        release.set()
+
+
+def test_a_request_given_up_with_no_pass_time_left_gets_no_grace(monkeypatch):
+    import autoscout.kirkus_precollection as step
+
+    release = threading.Event()
+
+    def open_stalled(request, timeout, handlers=()):
+        release.wait(30)
+        raise OSError("closed")
+
+    monkeypatch.setattr(web_door, "transport", open_stalled)
+    monkeypatch.setattr(step, "ABANDON_GRACE_SECONDS", 30.0)
+    finished = threading.Event()
+    try:
+        threading.Thread(target=lambda: (fetch_admitted(listing_page_url(1), lambda: 0.0), finished.set())).start()
+        assert finished.wait(5)
+    finally:
+        release.set()
+
+
+def test_a_request_whose_own_timeout_fires_within_the_grace_is_retried_after_the_delay(monkeypatch):
+    import autoscout.kirkus_precollection as step
+
+    def open_slow(request, timeout, handlers=()):
+        # Past the request's deadline, within the grace: the request finished with no answer.
+        threading.Event().wait(0.15)
+        raise TimeoutError("timed out")
+
+    monkeypatch.setattr(web_door, "transport", open_slow)
+    monkeypatch.setattr(step, "REQUEST_TIMEOUT_SECONDS", 0.05)
+    fixture, requests, pauses = site()
+    calls = []
+
+    def fetch(url):
+        calls.append(url)
+        return step.fetch_page(url) if len(calls) == 1 else fixture(url)
+
+    collection = collect(SOURCE, REFERENCE, fetch, pauses.append)
+    assert calls[:3] == [listing_page_url(1), listing_page_url(1), listing_page_url(2)]
+    assert pauses == [20.0] * (len(calls) - 1)
+    assert collection["stop_reason"] == ""
+
+
+def test_a_review_page_given_up_while_still_running_ends_the_pass_with_no_further_request():
+    stalled = LISTED[4]["review_url"]
+    fixture, requests, _ = site()
+
+    def fetch(url):
+        if url == stalled:
+            requests.append(url)
+            return {"body": "", "status": None, "resolved_url": url, "truncated": False, "abandoned": True}
+        return fixture(url)
+
+    collection = collect(SOURCE, REFERENCE, fetch, lambda seconds: None)
+    assert requests[-1] == stalled and requests.count(stalled) == 1
+    assert collection["stop_reason"] == "kirkus_http"

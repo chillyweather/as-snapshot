@@ -346,6 +346,7 @@ def test_production_shaped_synthesis_receives_remaining_stage_budget(tmp_path: P
     assert 0 < calls[0] < 90.0
 
 
+@pytest.mark.usefixtures("pin_on_codex_cli")
 def test_codex_agent_uses_remaining_timeout_and_skips_nonpositive_bound(monkeypatch: pytest.MonkeyPatch) -> None:
     import subprocess
     from types import SimpleNamespace

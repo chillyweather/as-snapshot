@@ -45,8 +45,31 @@ view names those sources (``pass_problem_sources``), together with any of
 them whose collection is older than its age limit (``*_stale_collection``),
 so the doctor and run-health judge them as the run does.
 
+**A left-out book asks for attention once** (#1261). A source whose
+incomplete coverage is only books it named as left out (Kirkus, whose
+coverage record carries ``left_out_keys``, one short digest per book, and
+``left_out_only``) asks for attention on a run in which one of those books
+was not reported before; on a later run date with the same books, or fewer,
+it asks for nothing. The record keeps, per left-out key, the date it was
+first reported (``left_out_reported``): after a successful attempt it holds
+exactly that run's left-out keys, so a book that leaves the listing is
+forgotten and is new again if it is left out later. A run in which the source
+failed or was not attempted leaves it alone. Like a failure and a recovery, a
+key first reported on the run date is new again for a second run on that date
+(a resumed operation, a manual run), so both runs of the date agree. The view
+lists those sources (``left_out_books``) with the number of left-out and of
+newly left-out books, so the outcome, run-health, the doctor and the morning
+report read one fact. Every other incomplete coverage asks for attention on
+every run, whatever this record says: a pass cut short, a pass that failed
+and reads an earlier result, a ranking page short of rows. A source is
+left-out-only only when every record of it the run hands in (the main
+capture, the late Kirkus capture and the replay ledger, before one record
+per source is kept) that reports incomplete coverage is left-out-only, so
+one ledger can never quiet what another reports.
+
 Every value the module writes is a source name, a date, an integer or a
-reason token; never a book title and never prose from a page.
+reason token (a left-out key is a hex digest of the book's review link); never
+a book title and never prose from a page.
 """
 
 from __future__ import annotations
@@ -70,10 +93,10 @@ FAILURE = "failure"
 NOT_ATTEMPTED = "not_attempted"
 
 _SUCCESS_STATUSES = frozenset({"collected", "precollected", "codex-captured"})
-# A skip with one of these codes is no attempt: ``ranking_freshness.NOT_YET_REFRESHED_SKIP_STATUS``
-# and ``source_page_identity.BETWEEN_EDITIONS_SAFE_STATUS``, spelled out to keep this module light
-# enough for the doctor and the morning report (a test keeps them equal).
-DELIBERATE_SKIP_CODES = frozenset({"ranking_list_not_yet_refreshed", "between_editions"})
+# A skip with one of these codes is no attempt: ``ranking_freshness.NOT_YET_REFRESHED_SKIP_STATUS``,
+# ``source_page_identity.BETWEEN_EDITIONS_SAFE_STATUS`` and ``amazon_list_reporting.NO_PASS_DUE``, spelled
+# out to keep this module light enough for the doctor and the morning report (a test keeps them equal).
+DELIBERATE_SKIP_CODES = frozenset({"ranking_list_not_yet_refreshed", "between_editions", "amazon_no_pass_due"})
 # A Kirkus, PM or PW collection older than its age limit: issues or emails are being missed now (#1117), so the
 # source asks for attention like a problem its pass reported, whatever its streak.
 STALE_PASS_COLLECTION_CODES = frozenset({"kirkus_stale_collection", "pm_stale_collection", "pw_stale_collection"})
@@ -82,6 +105,9 @@ _REASON_TOKEN = re.compile(r"[a-z][a-z0-9_]{1,63}")
 # The review's fixed Russian reasons (``source_problem_notes``); a stored phrase is shown only when it is one of these.
 _REASON_PHRASES = frozenset(
     {
+        "AutoScout не обращается к сайту по своим правилам доступа",
+        "очередь запросов к сайту не уложилась в отведённое время",
+        "сайт отказал другому источнику на нём, этот источник не запрашивали",
         "между сезонами: новый список ещё не опубликован",
         "список не обновился с прошлого запуска",
         "новый выпуск списка ещё не вышел",
@@ -97,6 +123,16 @@ _REASON_PHRASES = frozenset(
     }
 )
 _DATE = re.compile(r"\d{4}-\d{2}-\d{2}")
+# A left-out book's key: a short hex digest of its review link, never a title (``kirkus_listing.left_out_key``).
+_LEFT_OUT_KEY = re.compile(r"[0-9a-f]{16}")
+# The coverage-record fields that name the left-out books and whether they are the whole shortfall.
+LEFT_OUT_KEYS_FIELD = "left_out_keys"
+LEFT_OUT_ONLY_FIELD = "left_out_only"
+
+
+def _count(view: Mapping[str, Any], key: str) -> int:
+    value = view.get(key)
+    return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else 0
 
 
 def threshold_error(value: object) -> str:
@@ -157,6 +193,8 @@ class Streak:
     # The date a streak at or over the threshold ended, and its length, so a second run that date repeats it.
     recovered_on: str | None = None
     recovered_after: int = 0
+    # Each left-out book of the last successful attempt, by key, with the date it was first reported (#1261).
+    left_out_reported: tuple[tuple[str, str], ...] = ()
 
     def to_record(self) -> dict[str, Any]:
         record: dict[str, Any] = {
@@ -170,6 +208,8 @@ class Streak:
         if self.recovered_on is not None:
             record["recovered_on"] = self.recovered_on
             record["recovered_after"] = self.recovered_after
+        if self.left_out_reported:
+            record["left_out_reported"] = dict(self.left_out_reported)
         return record
 
     @classmethod
@@ -183,6 +223,19 @@ class Streak:
         recovered_on = date_or_none(record.get("recovered_on"))
         if not isinstance(recovered_after, int) or isinstance(recovered_after, bool) or recovered_after < 1:
             recovered_on, recovered_after = None, 0
+        # A record written before #1261 has no left-out keys: it reads as none reported.
+        reported = record.get("left_out_reported")
+        left_out = (
+            tuple(
+                sorted(
+                    (key, day)
+                    for key, day in reported.items()
+                    if isinstance(key, str) and _LEFT_OUT_KEY.fullmatch(key) and date_or_none(day)
+                )
+            )
+            if isinstance(reported, Mapping)
+            else ()
+        )
         return cls(
             source_name=str(record.get("source_name", "")),
             consecutive_failures=count if isinstance(count, int) and not isinstance(count, bool) and count > 0 else 0,
@@ -192,7 +245,28 @@ class Streak:
             last_reason_code=code if isinstance(code, str) and _REASON_TOKEN.fullmatch(code) else "",
             recovered_on=recovered_on,
             recovered_after=recovered_after if recovered_on is not None else 0,
+            left_out_reported=left_out,
         )
+
+
+def left_out_keys(source_run: Mapping[str, Any]) -> list[str]:
+    """The keys of the books a successful source run names as left out, in order, once each; [] for none."""
+    debug = source_run.get("debug_metadata")
+    keys = debug.get(LEFT_OUT_KEYS_FIELD) if isinstance(debug, Mapping) else None
+    if not isinstance(keys, list):
+        return []
+    return list(dict.fromkeys(key for key in keys if isinstance(key, str) and _LEFT_OUT_KEY.fullmatch(key)))
+
+
+def _left_out_only(source_run: Mapping[str, Any]) -> bool:
+    debug = source_run.get("debug_metadata")
+    return isinstance(debug, Mapping) and debug.get(LEFT_OUT_ONLY_FIELD) is True
+
+
+def _short_of_more_than_left_out(source_run: Mapping[str, Any]) -> bool:
+    """Whether a source run reports incomplete coverage that is not only books named as left out."""
+    debug = source_run.get("debug_metadata")
+    return isinstance(debug, Mapping) and debug.get("incomplete_ranking") is True and not _left_out_only(source_run)
 
 
 @dataclass(frozen=True)
@@ -226,14 +300,21 @@ def update_streaks(
     }
     failing: list[dict[str, Any]] = []
     recovered: list[dict[str, Any]] = []
+    left_out: list[dict[str, Any]] = []
     attempts = {SUCCESS: 0, FAILURE: 0}
     passes = {str(name) for name in pass_problem_sources if str(name).strip()}
-    # One record per source name, the last one: the ledgers come capture first and replay last.
+    # One record per source name, the last one: the caller hands in every ledger record first and the merged
+    # and synthetic records last, so those decide the counts, the streaks and recoveries.
     by_name: dict[str, Mapping[str, Any]] = {}
+    # A source is quiet only when every record of it that reports incomplete coverage is left-out-only: the
+    # replay record of a run whose Kirkus pass failed knows nothing of that failure, its capture record does.
+    short_of_more: set[str] = set()
     for source_run in source_runs:
         if isinstance(source_run, Mapping) and str(source_run.get("source_name", "")).strip():
             by_name.pop(str(source_run.get("source_name", "")), None)
             by_name[str(source_run.get("source_name", ""))] = source_run
+            if _short_of_more_than_left_out(source_run):
+                short_of_more.add(str(source_run.get("source_name", "")))
     for name, source_run in by_name.items():
         status = str(source_run.get("status", "")).strip()
         kind = attempt_kind(source_run)
@@ -254,12 +335,26 @@ def update_streaks(
                         "last_failure_date": previous.last_failure_date,
                     }
                 )
+            keys = left_out_keys(source_run)
+            reported = dict(previous.left_out_reported)
+            # A key first reported on this date is new again, so a second run of the date agrees with the first.
+            new = [key for key in keys if reported.get(key, run_date) == run_date]
+            if keys:
+                left_out.append(
+                    {
+                        "source_name": name,
+                        "left_out_count": len(keys),
+                        "new_count": len(new),
+                        "only_left_out": _left_out_only(source_run) and name not in short_of_more,
+                    }
+                )
             streaks[name] = Streak(
                 name,
                 last_failure_date=previous.last_failure_date,
                 last_success_date=run_date,
                 recovered_on=recovered_on,
                 recovered_after=recovered_after,
+                left_out_reported=tuple(sorted((key, reported.get(key, run_date)) for key in keys)),
             )
             continue
         current = previous
@@ -273,6 +368,7 @@ def update_streaks(
                 last_failure_date=run_date,
                 last_success_date=previous.last_success_date,
                 last_reason_code=reason_code(source_run),
+                left_out_reported=previous.left_out_reported,
             )
             streaks[name] = current
         if status in {"failed", "skipped"}:
@@ -304,6 +400,7 @@ def update_streaks(
             "pass_problem_sources": sorted(passes),
             "failing": failing,
             "recovered": recovered,
+            "left_out_books": sorted(left_out, key=lambda entry: entry["source_name"]),
         },
     )
 
@@ -324,6 +421,7 @@ def run_view(run_summary: Any) -> dict[str, Any] | None:
         **view,
         "failing": objects(view.get("failing")),
         "recovered": objects(view.get("recovered")),
+        "left_out_books": objects(view.get("left_out_books")),
         "pass_problem_sources": [str(name) for name in passes] if isinstance(passes, list) else [],
     }
 
@@ -342,16 +440,43 @@ def tolerated_source_names(view: Mapping[str, Any] | None) -> frozenset[str]:
     ) - set(view.get("pass_problem_sources") or ())
 
 
+def newly_left_out(view: Mapping[str, Any] | None) -> list[dict[str, Any]]:
+    """The view's sources that left out a book not reported on an earlier date, with that count (#1261)."""
+    if view is None:
+        return []
+    entries = view.get("left_out_books")
+    return [
+        {"source_name": str(entry.get("source_name", "")), "new_count": _count(entry, "new_count")}
+        for entry in (entries if isinstance(entries, list) else [])
+        if isinstance(entry, Mapping) and _count(entry, "new_count") and str(entry.get("source_name", "")).strip()
+    ]
+
+
+def quiet_left_out_source_names(view: Mapping[str, Any] | None) -> frozenset[str]:
+    """The sources whose incomplete coverage is only books already reported as left out on an earlier date (#1261).
+
+    Their incomplete coverage asks for no attention. None without a view.
+    """
+    if view is None:
+        return frozenset()
+    entries = view.get("left_out_books")
+    return frozenset(
+        str(entry.get("source_name", ""))
+        for entry in (entries if isinstance(entries, list) else [])
+        if isinstance(entry, Mapping) and entry.get("only_left_out") is True and not _count(entry, "new_count")
+    )
+
+
 def _asks_attention(view: Mapping[str, Any], entry: Mapping[str, Any]) -> bool:
     return bool(entry.get("broken")) or str(entry.get("source_name", "")) in set(view.get("pass_problem_sources") or ())
 
 
 def needs_attention(view: Mapping[str, Any] | None) -> bool:
     """Whether the run's sources ask for attention: a widespread failure, a source at or over the threshold,
-    or a failed source whose pass reported a problem."""
+    a failed source whose pass reported a problem, or a book left out for the first time (#1261)."""
     if view is None:
         return False
-    return bool(view.get("widespread") or view.get("pass_problem_sources")) or any(
+    return bool(view.get("widespread") or view.get("pass_problem_sources") or newly_left_out(view)) or any(
         _asks_attention(view, entry) for entry in view.get("failing", []) if isinstance(entry, Mapping)
     )
 
@@ -397,14 +522,24 @@ def recovered_ru(entry: Mapping[str, Any]) -> str:
     return f"{name} (до этого неудачных попыток подряд: {count})"
 
 
-def _count(view: Mapping[str, Any], key: str) -> int:
-    value = view.get(key)
-    return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else 0
-
-
 def view_lines_ru(view: Mapping[str, Any] | None, *, with_code: bool = False) -> list[str]:
     """The streak facts of a run as Russian lines: the lines that ask for attention, then the others."""
-    return attention_lines_ru(view, with_code=with_code) + other_lines_ru(view, with_code=with_code)
+    return (
+        attention_lines_ru(view, with_code=with_code)
+        + left_out_lines_ru(view)
+        + other_lines_ru(view, with_code=with_code)
+    )
+
+
+def newly_left_out_ru(entry: Mapping[str, Any]) -> str:
+    """One source with its count of newly left-out books; never a title."""
+    return f"{entry.get('source_name', '')} (новых пропущенных книг: {_count(entry, 'new_count')})"
+
+
+def left_out_lines_ru(view: Mapping[str, Any] | None) -> list[str]:
+    """The line naming the sources that left out a book for the first time (#1261), or none."""
+    named = [newly_left_out_ru(entry) for entry in newly_left_out(view)]
+    return [f"Впервые пропущены книги: {'; '.join(named)}."] if named else []
 
 
 def attention_lines_ru(view: Mapping[str, Any] | None, *, with_code: bool = False) -> list[str]:

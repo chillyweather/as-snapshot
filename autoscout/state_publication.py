@@ -6,7 +6,8 @@ must land both or neither. The files are published as one bundle inside the
 store transaction, so a failed publish writes no state; when the state commit
 fails after the files were published, the files are put back from versions
 kept before the publish. Putting them back renames those versions, so it
-allocates nothing and cannot fail for lack of space.
+allocates nothing and cannot fail for lack of space; when it fails for another
+reason, ``SafeArtifactRecoveryError`` says that files and state disagree.
 """
 
 from __future__ import annotations
@@ -18,6 +19,7 @@ from collections.abc import Callable
 from collections.abc import Sequence
 from pathlib import Path
 
+from autoscout.safe_artifacts import SafeArtifactRecoveryError
 from autoscout.state_store import StateStore
 
 
@@ -46,12 +48,22 @@ def prepare_rollback(paths: Sequence[Path]) -> dict[Path, Path | None]:
 
 
 def roll_back(rollback: dict[Path, Path | None]) -> None:
-    """Put the kept versions back by renaming them, which allocates nothing; remove files that were new."""
+    """Put the kept versions back by renaming them, which allocates nothing; remove files that were new.
+
+    Every file is tried. A kept version that could not be put back stays, and
+    ``SafeArtifactRecoveryError`` names its file.
+    """
+    failures: list[OSError] = []
     for path, kept in rollback.items():
-        if kept is None:
-            path.unlink(missing_ok=True)
-        else:
-            os.replace(kept, path)
+        try:
+            if kept is None:
+                path.unlink(missing_ok=True)
+            else:
+                os.replace(kept, path)
+        except OSError as error:
+            failures.append(error)
+    if failures:
+        raise SafeArtifactRecoveryError("run files were not put back: " + "; ".join(map(str, failures)))
 
 
 def discard_rollback(rollback: dict[Path, Path | None]) -> None:
@@ -71,7 +83,7 @@ def publish_files_with_state(
     *write_state* stages the canonical writes, and *publish_files* publishes
     the run's files at *destinations*. An exception from either writes no
     state; a failed state commit after the files were published restores
-    them as they were.
+    them as they were, or raises ``SafeArtifactRecoveryError`` when it cannot.
     """
     rollback = prepare_rollback(destinations)
     published = False

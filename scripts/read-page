@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+# Blessed repository launcher for reading one page through the Web Door (#1396).
+#
+# What an agent runs instead of curl or wget: one GET, through the Web Door,
+# so the Host Policy's refusals, pauses, caps and run-server-only entries
+# apply. The body goes to stdout (or --out); one JSON line on stderr.
+#   ./scripts/read-page https://example.test/page [--out page.html]
+
+set -euo pipefail
+
+# -- Resolve repository root ------------------------------------------------
+REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+
+# -- Resolve project interpreter --------------------------------------------
+declare VENV_PYTHON="${REPO_ROOT}/.venv/bin/python"
+if [[ -x "${VENV_PYTHON}" ]]; then
+    INTERPRETER="${VENV_PYTHON}"
+elif command -v python3 >/dev/null 2>&1; then
+    INTERPRETER="$(command -v python3)"
+else
+    echo "auto-scout: no usable Python interpreter found" >&2
+    echo "  checked: ${VENV_PYTHON} (not executable)" >&2
+    echo "  python3 not on PATH" >&2
+    exit 1
+fi
+
+# -- Exec canonical command -------------------------------------------------
+# The caller's working directory is kept, so a relative --out lands where the caller expects.
+export PYTHONPATH="${REPO_ROOT}${PYTHONPATH:+:${PYTHONPATH}}"
+exec "${INTERPRETER}" -m autoscout.read_page "$@"

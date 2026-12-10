@@ -1086,3 +1086,147 @@ def test_a_400_for_a_low_credit_balance_is_a_usage_limit(
 
     assert (result.status, result.failure) == (ModelCallStatus.EXIT_NONZERO, failure)
     assert len(api.requests) == 1
+
+
+# -- Issue #1382: nothing is sent or connected after an abort ----------------------
+
+
+class CompletingTls(FakeSocket):
+    """A TLS socket whose handshake completes and which records what is written to it."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.sent: list[bytes] = []
+
+    def do_handshake(self) -> None:
+        pass
+
+    def sendall(self, data: bytes) -> None:
+        self.sent.append(bytes(data))
+
+    def close(self) -> None:
+        pass
+
+
+def _connected_real_connection(
+    monkeypatch: pytest.MonkeyPatch, before_request: Callable[[], None]
+) -> tuple[Callable[[str, float], Any], CompletingTls, list[str]]:
+    """A real ``HTTPSConnection`` reached through the client's own connect, never the network.
+
+    *before_request* runs just before the connection's ``request()``, after the
+    client's last check; a reconnect by the connection itself is recorded, not made.
+    """
+    tls = CompletingTls()
+    _install_network(monkeypatch, addresses=1, connect_ok=True)
+    context = RecordingContext(tls)  # type: ignore[arg-type]
+    monkeypatch.setattr(model_client_module, "_tls_context", lambda: context)
+    reconnects: list[str] = []
+
+    def factory(host: str, timeout: float) -> Any:
+        import http.client
+
+        connection = http.client.HTTPSConnection(host, timeout=timeout)
+
+        def reconnect() -> None:
+            reconnects.append(host)
+            connection.sock = tls
+
+        original_request = connection.request
+
+        def request(*args: Any, **kwargs: Any) -> None:
+            before_request()
+            original_request(*args, **kwargs)
+
+        connection.connect = reconnect  # type: ignore[method-assign]
+        connection.request = request  # type: ignore[method-assign]
+        return connection
+
+    return factory, tls, reconnects
+
+
+def test_an_abort_just_before_the_request_sends_nothing(
+    tmp_path: Path, key_file: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    holder: list[ClaudeApiClient] = []
+    factory, tls, reconnects = _connected_real_connection(monkeypatch, lambda: holder[0].abort())
+    holder.append(ClaudeApiClient(connection_factory=factory, watchdog=_ManualWatchdog()))
+
+    result = holder[0].run(_request(tmp_path), timeout=60)
+
+    assert (result.status, result.failure) == (ModelCallStatus.NOT_STARTED, ModelFailure.ABORTED)
+    assert reconnects == [] and tls.sent == []
+
+
+def test_a_deadline_just_before_the_request_sends_nothing(
+    tmp_path: Path, key_file: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    watchdog = _ManualWatchdog()
+    factory, tls, reconnects = _connected_real_connection(monkeypatch, lambda: watchdog.actions[-1]())
+
+    result = ClaudeApiClient(connection_factory=factory, watchdog=watchdog).run(_request(tmp_path), timeout=60)
+
+    assert result.status is ModelCallStatus.TIMEOUT
+    assert reconnects == [] and tls.sent == []
+
+
+class RecordingStallingSocket(StallingSocket):
+    def __init__(self) -> None:
+        super().__init__()
+        self.connects: list[Any] = []
+
+    def connect(self, address: Any) -> None:
+        self.connects.append(address)
+        super().connect(address)
+
+
+def test_an_abort_during_the_address_lookup_starts_no_connect(
+    tmp_path: Path, key_file: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    resolving, release = threading.Event(), threading.Event()
+    sockets: list[RecordingStallingSocket] = []
+
+    def resolve(_host: str) -> list[tuple[Any, ...]]:
+        resolving.set()
+        assert release.wait(10)
+        return [(2, 1, 6, "", ("127.0.0.1", 443))]
+
+    def new_socket(_family: int, _kind: int, _proto: int) -> Any:
+        sockets.append(RecordingStallingSocket())
+        return sockets[-1]
+
+    monkeypatch.setattr(model_client_module, "_resolve", resolve)
+    monkeypatch.setattr(model_client_module, "_new_socket", new_socket)
+    client = ClaudeApiClient(connection_factory=_real_connection_factory([]), watchdog=_ManualWatchdog())
+    results: list[Any] = []
+    worker = threading.Thread(target=lambda: results.append(client.run(_request(tmp_path), timeout=5)))
+    worker.start()
+    assert resolving.wait(10)
+    client.abort()
+    release.set()
+    worker.join(10)
+
+    assert not worker.is_alive()
+    assert (results[0].status, results[0].failure) == (ModelCallStatus.NOT_STARTED, ModelFailure.ABORTED)
+    assert all(sock.connects == [] for sock in sockets)
+
+
+def test_an_abort_before_the_new_socket_is_registered_starts_no_connect(
+    tmp_path: Path, key_file: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    holder: list[ClaudeApiClient] = []
+    sockets: list[RecordingStallingSocket] = []
+
+    def new_socket(_family: int, _kind: int, _proto: int) -> Any:
+        # The abort takes its list of sockets before this one reaches the call.
+        holder[0].abort()
+        sockets.append(RecordingStallingSocket())
+        return sockets[-1]
+
+    monkeypatch.setattr(model_client_module, "_resolve", lambda _host: [(2, 1, 6, "", ("127.0.0.1", 443))])
+    monkeypatch.setattr(model_client_module, "_new_socket", new_socket)
+    holder.append(ClaudeApiClient(connection_factory=_real_connection_factory([]), watchdog=_ManualWatchdog()))
+
+    result = holder[0].run(_request(tmp_path), timeout=5)
+
+    assert (result.status, result.failure) == (ModelCallStatus.NOT_STARTED, ModelFailure.ABORTED)
+    assert sockets and sockets[0].connects == []

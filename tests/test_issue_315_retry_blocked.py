@@ -28,15 +28,29 @@ from autoscout.weekly_workflow import _build_validated_artifact_allowlist
 from autoscout.weekly_workflow import _capture_is_current
 from autoscout.weekly_workflow import _operation_id
 from autoscout.weekly_workflow import deterministic_adapters
+from tests.built_once import copy_of_built
+from tests.built_once import without_background_git_maintenance
 
 
 def _init_git_repo(path: Path) -> None:
+    """Make *path* a repository on main with one commit.
+
+    The repository holds no path, so it is built once per process and
+    copied (#1341); the copy refreshes the index's file stat data, which the
+    copy changed.
+    """
+    copy_of_built(__name__ + "._init_git_repo", _build_git_repo, path)
+    subprocess.run(["git", "update-index", "-q", "--refresh"], cwd=str(path), capture_output=True, check=True)
+
+
+def _build_git_repo(path: Path) -> None:
     subprocess.run(
         ["git", "init", "-b", "main"],
         cwd=str(path),
         capture_output=True,
         check=True,
     )
+    without_background_git_maintenance(path)
     subprocess.run(
         ["git", "config", "user.email", "test@test.test"],
         cwd=str(path),

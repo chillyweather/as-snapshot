@@ -65,10 +65,14 @@ def test_fault_surfaces_use_only_the_shared_predicates() -> None:
 
     for path in production_files:
         source = path.read_text(encoding="utf-8")
-        assert not re.search(r'(?<![A-Za-z_])==\s*["\']reused["\']', source)
-        assert not re.search(r'(?<![A-Za-z_])["\']reused["\']\s*==', source)
-        assert not re.search(r"(?<![A-Za-z_])==\s*REUSED\b", source)
-        assert not re.search(r"(?<![A-Za-z_])REUSED\s*==", source)
+        # Each pattern holds its word literally, so a module without the word
+        # cannot match it; the search itself tries every position.
+        if "reused" in source:
+            assert not re.search(r'(?<![A-Za-z_])==\s*["\']reused["\']', source)
+            assert not re.search(r'(?<![A-Za-z_])["\']reused["\']\s*==', source)
+        if "REUSED" in source:
+            assert not re.search(r"(?<![A-Za-z_])==\s*REUSED\b", source)
+            assert not re.search(r"(?<![A-Za-z_])REUSED\s*==", source)
 
     for filename in FAULT_SURFACES:
         source = (PRODUCTION_DIR / filename).read_text(encoding="utf-8")

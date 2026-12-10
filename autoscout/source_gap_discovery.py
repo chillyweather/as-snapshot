@@ -250,10 +250,14 @@ def _validated_portfolio(portfolio: Mapping[str, Any]) -> tuple[list[dict[str, A
         identity = normalized_url(url_text)
         if clean_name in names:
             raise ValueError(f"portfolio has duplicate source name '{clean_name}'")
-        if identity in identities:
+        # A retired record may share its URL: a Year-End List at a stable URL keeps
+        # its previous edition retired beside the current one (#1304).
+        retired = active is False and str(raw_source.get("lifecycle_status", "")).strip() == "retired"
+        if not retired and identity in identities:
             raise ValueError(f"portfolio has duplicate source URL '{url}'")
         names.add(clean_name)
-        identities.add(identity)
+        if not retired:
+            identities.add(identity)
         validated.append(
             {
                 "name": clean_name,

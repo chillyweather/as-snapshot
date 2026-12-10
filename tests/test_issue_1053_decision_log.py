@@ -10,14 +10,17 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+import re
 import shutil
 import subprocess
-import sys
 from datetime import date
 from pathlib import Path
 from typing import Any
 
 import pytest
+from built_once import copy_of_built
+from cli_support import run_cli
 from state_store_support import state_databases
 
 from autoscout import editor_decisions
@@ -53,7 +56,7 @@ def _read_json(path: Path) -> Any:
 
 
 def _run(*args: str) -> subprocess.CompletedProcess[str]:
-    return subprocess.run([sys.executable, "-m", "autoscout", *args], check=False, capture_output=True, text=True)
+    return run_cli(*args)
 
 
 def _tree(directory: Path) -> dict[str, bytes]:
@@ -142,11 +145,23 @@ class Scenario:
         assert result.returncode == 0, result.stdout + result.stderr
 
 
+def _run_and_describe(scenario: Scenario) -> None:
+    scenario.run_mvp()
+    scenario.edit_record("City Book", content_description=DESCRIPTION)
+
+
 @pytest.fixture
 def scenario(tmp_path: Path) -> Scenario:
     built = Scenario(tmp_path)
-    built.run_mvp()
-    built.edit_record("City Book", content_description=DESCRIPTION)
+    if os.environ.get("AUTOSCOUT_STATE_BACKEND", "json") == "json":
+        # Every test starts from a copy of one such run (#1341): it leaves no path of
+        # its directory in what it writes. Under SQLite the state lives in the test's
+        # own database, so each test runs it.
+        copy_of_built(
+            (__name__, date.today().isoformat()), lambda directory: _run_and_describe(Scenario(directory)), tmp_path
+        )
+    else:
+        _run_and_describe(built)
     return built
 
 
@@ -287,7 +302,26 @@ def test_a_feedback_preview_leaves_the_state_byte_identical(scenario: Scenario) 
     assert _tree(scenario.state_dir) == before
 
 
-def test_the_rendered_review_does_not_change_with_the_decision_log(scenario: Scenario, tmp_path: Path) -> None:
+# #1202 narrowed this rule (authorised by Dima, 2026-12-04): the log may add decision dates to
+# «Другие книги автора», nothing else.
+AUTHOR_OTHER_BOOKS_ROW = re.compile(r"(<dt>Другие книги автора</dt><dd>)(.*?)(</dd>)")
+DECISION_DATE_SUFFIX = re.compile(r" \(\d{4}-\d{2}-\d{2}\)(?=<br>|$)")
+
+
+def _without_author_book_dates(content: bytes) -> bytes:
+    try:
+        text = content.decode("utf-8")
+    except UnicodeDecodeError:
+        return content
+    undated = AUTHOR_OTHER_BOOKS_ROW.sub(
+        lambda match: match[1] + DECISION_DATE_SUFFIX.sub("", match[2]) + match[3], text
+    )
+    return undated.encode("utf-8")
+
+
+def test_the_decision_log_changes_the_rendered_review_only_by_dates_of_the_authors_other_books(
+    scenario: Scenario, tmp_path: Path
+) -> None:
     scenario.confirm("City Book", "maybe_watch", "Подождём.")
     scenario.confirm("City Book", "interested", "Берём.")
     scenario.run_mvp()
@@ -315,7 +349,16 @@ def test_the_rendered_review_does_not_change_with_the_decision_log(scenario: Sce
             str(scenario.config),
         )
         assert result.returncode == 0, result.stderr
-    assert _tree(scenario.output_dir) == _tree(without_log / "output")
+    with_log_tree = _tree(scenario.output_dir)
+    without_log_tree = _tree(without_log / "output")
+
+    line = "«City Book» — Интересно"
+    review = "weekly-review.html"
+    assert f"{line} ({date.today().isoformat()})".encode() in with_log_tree[review]
+    assert f"{line}<br>".encode() in without_log_tree[review]
+    assert {name: _without_author_book_dates(content) for name, content in with_log_tree.items()} == {
+        name: _without_author_book_dates(content) for name, content in without_log_tree.items()
+    }
 
 
 def test_consuming_the_same_row_twice_adds_one_entry() -> None:

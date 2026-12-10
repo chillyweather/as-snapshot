@@ -6,11 +6,11 @@ Covers all review probes from the main model's findings A1-A10.
 from __future__ import annotations
 
 import json
-import sys
 import tempfile
 import unittest
 from pathlib import Path
 
+from cli_support import run_cli
 from state_store_support import read_state
 from state_store_support import seed_state
 
@@ -753,8 +753,6 @@ class CrossWeekHistoricalIdentityTests(unittest.TestCase):
 
 class GuardedIdentityCorrectionPreservationTests(unittest.TestCase):
     def test_guarded_correction_preserves_history_and_feedback(self):
-        import subprocess
-
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
             state_dir = tmp_path / "state"
@@ -788,20 +786,8 @@ class GuardedIdentityCorrectionPreservationTests(unittest.TestCase):
             }
             correction_path = tmp_path / "correction.json"
             correction_path.write_text(json.dumps(correction), encoding="utf-8")
-            proc = subprocess.run(
-                [
-                    sys.executable,
-                    "-m",
-                    "autoscout",
-                    "merge-candidate-identity",
-                    "--state-dir",
-                    str(state_dir),
-                    "--correction-file",
-                    str(correction_path),
-                ],
-                capture_output=True,
-                text=True,
-                check=False,
+            proc = run_cli(
+                "merge-candidate-identity", "--state-dir", str(state_dir), "--correction-file", str(correction_path)
             )
             self.assertEqual(proc.returncode, 0)
             self.assertIn("identity_correction=applied", proc.stdout)

@@ -10,6 +10,7 @@ import json
 from pathlib import Path
 from typing import Any
 
+from built_once import built_once
 from state_store_support import seed_state
 
 from autoscout.pipeline import run_pipeline
@@ -404,6 +405,15 @@ def _build_fixture(root: Path, *, trial_enabled: bool = True) -> tuple[Path, Pat
     return out, state_dir
 
 
+def _fixture_output() -> Path:
+    """The run directory of ``_build_fixture``, built once per process (#1341).
+
+    Tests that only read the run's artifacts share it; a test about the run
+    itself (determinism, the trial switch) builds its own.
+    """
+    return built_once("issue-329-source-allocation", _build_fixture) / "run"
+
+
 def _load_review(output_dir: Path) -> Any:
     return json.loads((output_dir / "search-optimization-review.json").read_text(encoding="utf-8"))
 
@@ -420,15 +430,15 @@ def _rec(review: dict[str, Any], name: str) -> dict[str, Any]:
 
 
 class TestIssue329SourceAllocationTests:
-    def test_schema_version_is_4(self, tmp_path: Path) -> None:
-        assert _load_review(_build_fixture(tmp_path)[0])["schema_version"] == 4
+    def test_schema_version_is_4(self) -> None:
+        assert _load_review(_fixture_output())["schema_version"] == 4
 
-    def test_allocation_labels_in_artifact(self, tmp_path: Path) -> None:
-        sa = _load_review(_build_fixture(tmp_path)[0])["source_allocation"]
+    def test_allocation_labels_in_artifact(self) -> None:
+        sa = _load_review(_fixture_output())["source_allocation"]
         assert sa["allowed_recommendations"] == ALLOCATION_LABELS
 
-    def test_ten_recommendations(self, tmp_path: Path) -> None:
-        recs = _load_review(_build_fixture(tmp_path)[0])["source_allocation"]["recommendations"]
+    def test_ten_recommendations(self) -> None:
+        recs = _load_review(_fixture_output())["source_allocation"]["recommendations"]
         assert len(recs) == 10
         assert {r["source_name"] for r in recs} == {
             "ExpandSrc",
@@ -443,94 +453,94 @@ class TestIssue329SourceAllocationTests:
             "FrenchSrc",
         }
 
-    def test_every_recommendation_has_required_fields(self, tmp_path: Path) -> None:
-        for rec in _load_review(_build_fixture(tmp_path)[0])["source_allocation"]["recommendations"]:
+    def test_every_recommendation_has_required_fields(self) -> None:
+        for rec in _load_review(_fixture_output())["source_allocation"]["recommendations"]:
             for f in REQUIRED_RECOMMENDATION_FIELDS:
                 assert f in rec, f"Missing {f} in {rec['source_name']}"
 
-    def test_allocation_values_valid(self, tmp_path: Path) -> None:
+    def test_allocation_values_valid(self) -> None:
         labels = set(ALLOCATION_LABELS)
-        for rec in _load_review(_build_fixture(tmp_path)[0])["source_allocation"]["recommendations"]:
+        for rec in _load_review(_fixture_output())["source_allocation"]["recommendations"]:
             assert rec["allocation"] in labels
 
-    def test_expand(self, tmp_path: Path) -> None:
-        assert _rec(_load_review(_build_fixture(tmp_path)[0]), "ExpandSrc")["allocation"] == "expand"
+    def test_expand(self) -> None:
+        assert _rec(_load_review(_fixture_output()), "ExpandSrc")["allocation"] == "expand"
 
-    def test_unique_keep(self, tmp_path: Path) -> None:
-        assert _rec(_load_review(_build_fixture(tmp_path)[0]), "UniqueKeep")["allocation"] == "keep"
+    def test_unique_keep(self) -> None:
+        assert _rec(_load_review(_fixture_output()), "UniqueKeep")["allocation"] == "keep"
 
-    def test_cross_keep(self, tmp_path: Path) -> None:
-        r = _rec(_load_review(_build_fixture(tmp_path)[0]), "CrossKeep")
+    def test_cross_keep(self) -> None:
+        r = _rec(_load_review(_fixture_output()), "CrossKeep")
         assert r["allocation"] == "keep"
         assert r["cross_family_corroboration_rate"] >= 0.20
 
-    def test_reduce(self, tmp_path: Path) -> None:
-        assert _rec(_load_review(_build_fixture(tmp_path)[0]), "ReduceSrc")["allocation"] == "reduce"
+    def test_reduce(self) -> None:
+        assert _rec(_load_review(_fixture_output()), "ReduceSrc")["allocation"] == "reduce"
 
-    def test_established_reduce(self, tmp_path: Path) -> None:
-        r = _rec(_load_review(_build_fixture(tmp_path)[0]), "EstabSrc")
+    def test_established_reduce(self) -> None:
+        r = _rec(_load_review(_fixture_output()), "EstabSrc")
         assert r["allocation"] == "reduce"
         assert r["lifecycle_status"] == "established"
         er = r.get("exploration_retention")
         assert er is not None and er["retained"] is True
 
-    def test_prob_weak_exploration_only(self, tmp_path: Path) -> None:
-        assert _rec(_load_review(_build_fixture(tmp_path)[0]), "ProbWeak")["allocation"] == "exploration-only"
+    def test_prob_weak_exploration_only(self) -> None:
+        assert _rec(_load_review(_fixture_output()), "ProbWeak")["allocation"] == "exploration-only"
 
-    def test_prob_done_reduce(self, tmp_path: Path) -> None:
-        assert _rec(_load_review(_build_fixture(tmp_path)[0]), "ProbDone")["allocation"] == "reduce"
+    def test_prob_done_reduce(self) -> None:
+        assert _rec(_load_review(_fixture_output()), "ProbDone")["allocation"] == "reduce"
 
-    def test_insufficient_exact(self, tmp_path: Path) -> None:
-        r = _rec(_load_review(_build_fixture(tmp_path)[0]), "InsuffSrc")
+    def test_insufficient_exact(self) -> None:
+        r = _rec(_load_review(_fixture_output()), "InsuffSrc")
         assert r["allocation"] == "insufficient data"
         assert r["reviewed_count"] == 9
         assert r["confidence_class"] == "insufficient"
 
-    def test_retired_exploration_only(self, tmp_path: Path) -> None:
-        assert _rec(_load_review(_build_fixture(tmp_path)[0]), "RetiredSrc")["allocation"] == "exploration-only"
+    def test_retired_exploration_only(self) -> None:
+        assert _rec(_load_review(_fixture_output()), "RetiredSrc")["allocation"] == "exploration-only"
 
-    def test_french_equals_english(self, tmp_path: Path) -> None:
-        review = _load_review(_build_fixture(tmp_path)[0])
+    def test_french_equals_english(self) -> None:
+        review = _load_review(_fixture_output())
         fr = _rec(review, "FrenchSrc")
         uk = _rec(review, "UniqueKeep")
         assert fr["allocation"] == uk["allocation"]
         assert fr["reviewed_count"] == uk["reviewed_count"]
         assert fr["interested_count"] == uk["interested_count"]
 
-    def test_same_family_cross_family_zero(self, tmp_path: Path) -> None:
+    def test_same_family_cross_family_zero(self) -> None:
         """ExpandSrc: all award-family evidence, cross-family should be zero.
         But CrossKeep entries also have ExpandSrc evidence, giving cross-family.
         Check that EstabSrc (shared only with ExpandSrc, same family) has cross=0."""
-        r = _rec(_load_review(_build_fixture(tmp_path)[0]), "EstabSrc")
+        r = _rec(_load_review(_fixture_output()), "EstabSrc")
         assert r["cross_family_corroboration_rate"] == 0.0
 
-    def test_per_record_non_effect(self, tmp_path: Path) -> None:
-        for rec in _load_review(_build_fixture(tmp_path)[0])["source_allocation"]["recommendations"]:
+    def test_per_record_non_effect(self) -> None:
+        for rec in _load_review(_fixture_output())["source_allocation"]["recommendations"]:
             ns = rec.get("non_effect_statement", "")
             for word in ("quota", "configured", "lifecycle", "canonical", "editorial"):
                 assert word in ns.lower(), f"Missing '{word}' in {rec['source_name']}"
 
     # --- Source outcome history shadow factor ---
 
-    def test_shadow_factor_present(self, tmp_path: Path) -> None:
-        assert "source outcome history" in _load_review(_build_fixture(tmp_path)[0])["ordering_method"]["factors"]
+    def test_shadow_factor_present(self) -> None:
+        assert "source outcome history" in _load_review(_fixture_output())["ordering_method"]["factors"]
 
-    def test_candidates_count(self, tmp_path: Path) -> None:
+    def test_candidates_count(self) -> None:
         # RetiredSrc has active=False, its current candidate may be excluded.
         # Accept 7 or 8.
-        n = len(_load_review(_build_fixture(tmp_path)[0])["candidates"])
+        n = len(_load_review(_fixture_output())["candidates"])
         assert n in (7, 8), f"Expected 7-8 candidates, got {n}"
 
-    def test_expand_before_neutral_before_reduce(self, tmp_path: Path) -> None:
-        review = _load_review(_build_fixture(tmp_path)[0])
+    def test_expand_before_neutral_before_reduce(self) -> None:
+        review = _load_review(_fixture_output())
         rk = {c["identity_key"]: c["shadow_rank"] for c in review["candidates"]}
         t_exp = next(ik for ik in rk if "tied expand" in ik.lower())
         t_ins = next(ik for ik in rk if "tied insuff" in ik.lower())
         t_red = next(ik for ik in rk if "tied reduce" in ik.lower())
         assert rk[t_exp] < rk[t_ins] < rk[t_red], f"expand({rk[t_exp]}) < neutral({rk[t_ins]}) < reduce({rk[t_red]})"
 
-    def test_reduce_candidate_has_reduce_class(self, tmp_path: Path) -> None:
-        ce = _load_review(_build_fixture(tmp_path)[0])["source_outcome_history_factor"]["candidate_evidence"]
+    def test_reduce_candidate_has_reduce_class(self) -> None:
+        ce = _load_review(_fixture_output())["source_outcome_history_factor"]["candidate_evidence"]
         for ik, ev in ce.items():
             if "tied reduce" in ik.lower():
                 assert ev["outcome_class"] == "reduce"
@@ -538,8 +548,8 @@ class TestIssue329SourceAllocationTests:
                 return
         raise AssertionError("T-Reduce missing")
 
-    def test_insuff_candidate_neutral(self, tmp_path: Path) -> None:
-        ce = _load_review(_build_fixture(tmp_path)[0])["source_outcome_history_factor"]["candidate_evidence"]
+    def test_insuff_candidate_neutral(self) -> None:
+        ce = _load_review(_fixture_output())["source_outcome_history_factor"]["candidate_evidence"]
         for ik, ev in ce.items():
             if "tied insuff" in ik.lower():
                 assert ev["outcome_class"] == "insufficient data"
@@ -547,35 +557,35 @@ class TestIssue329SourceAllocationTests:
                 return
         raise AssertionError("T-Insuff missing")
 
-    def test_same_family_one_outcome(self, tmp_path: Path) -> None:
-        ce = _load_review(_build_fixture(tmp_path)[0])["source_outcome_history_factor"]["candidate_evidence"]
+    def test_same_family_one_outcome(self) -> None:
+        ce = _load_review(_fixture_output())["source_outcome_history_factor"]["candidate_evidence"]
         for ik, ev in ce.items():
             if "tied samefam" in ik.lower():
                 assert len(ev["family_outcomes"]) == 1
                 return
         raise AssertionError("T-SameFam missing")
 
-    def test_cross_family_both_visible(self, tmp_path: Path) -> None:
-        ce = _load_review(_build_fixture(tmp_path)[0])["source_outcome_history_factor"]["candidate_evidence"]
+    def test_cross_family_both_visible(self) -> None:
+        ce = _load_review(_fixture_output())["source_outcome_history_factor"]["candidate_evidence"]
         for ik, ev in ce.items():
             if "tied cross" in ik.lower():
                 assert len(ev["family_outcomes"]) >= 2
                 return
         raise AssertionError("T-Cross missing")
 
-    def test_source_outcome_full_structure(self, tmp_path: Path) -> None:
-        for c in _load_review(_build_fixture(tmp_path)[0])["candidates"]:
+    def test_source_outcome_full_structure(self) -> None:
+        for c in _load_review(_fixture_output())["candidates"]:
             so = c["source_evidence_summary"]["source_outcome"]
             for k in ("outcome_class", "ordinal", "family_outcomes", "matched_sufficient_sources", "explanation"):
                 assert k in so, f"Missing {k} in source_outcome"
 
     # --- Markdown ---
 
-    def test_markdown_section_present(self, tmp_path: Path) -> None:
-        assert "## Source Allocation Recommendations" in _load_md(_build_fixture(tmp_path)[0])
+    def test_markdown_section_present(self) -> None:
+        assert "## Source Allocation Recommendations" in _load_md(_fixture_output())
 
-    def test_markdown_14_columns(self, tmp_path: Path) -> None:
-        md = _load_md(_build_fixture(tmp_path)[0])
+    def test_markdown_14_columns(self) -> None:
+        md = _load_md(_fixture_output())
         # Find the recommendations table separator (the one with 14 columns).
         in_recs = False
         for line in md.split("\n"):
@@ -588,8 +598,8 @@ class TestIssue329SourceAllocationTests:
                 return
         raise AssertionError("Recommendations table separator not found")
 
-    def test_markdown_non_effect(self, tmp_path: Path) -> None:
-        assert "does not alter quotas" in _load_md(_build_fixture(tmp_path)[0])
+    def test_markdown_non_effect(self) -> None:
+        assert "does not alter quotas" in _load_md(_fixture_output())
 
     # --- Canonical artifacts ---
 
@@ -610,8 +620,8 @@ class TestIssue329SourceAllocationTests:
         j2 = (_build_fixture(tmp_path / "b")[0] / "search-optimization-review.json").read_bytes()
         assert j1 == j2
 
-    def test_preserves_prior(self, tmp_path: Path) -> None:
-        r = _load_review(_build_fixture(tmp_path)[0])
+    def test_preserves_prior(self) -> None:
+        r = _load_review(_fixture_output())
         assert r["ordering_method"]["kind"] == "deterministic lexicographic"
         assert "metrics" in r and "candidate_quality_diagnostics" in r
 

@@ -8,7 +8,10 @@ finalizations' fetch and push, each at its own limit.
 
 The Russian-edition stage (#1181) is not in the figure. Inside the weekly
 run it takes only what is left of it, after the time the stages after it
-may need, so it never adds to the worst case.
+may need, so it never adds to the worst case. Nor is the Ourhouse catalogue
+pass after it (#1240): it takes at most its own deadline out of what is left
+after the editorial-fit stage and publication, and the Russian-edition stage
+leaves it that time.
 """
 
 from __future__ import annotations
@@ -69,18 +72,42 @@ def worst_case_seconds() -> float:
     return stage_budgets_seconds() + RUN_STARTS * start_seconds() + publication_seconds()
 
 
-def russian_edition_reserve_seconds() -> float:
-    """The time the stages after the Russian-edition stage may need.
-
-    The editorial-fit stage's budget and publication. The refresh and the
-    review have no budget of their own and are not in the worst case either.
-    """
+def _late_reserve_seconds() -> float:
+    """The editorial-fit stage's budget and publication: what the run may need after the Housedb catalogue pass."""
     from autoscout import editorial_fit_shadow
 
     return float(editorial_fit_shadow.DEFAULT_STAGE_BUDGET_SECONDS) + publication_seconds()
 
 
-def russian_edition_seconds_left(elapsed_this_start: float) -> float:
+def _housedb_catalogue_overhead_seconds() -> float:
+    """What the catalogue pass may spend besides its lookups: its tunnel window's start and stop, its access check."""
+    from autoscout import housedb_check
+    from autoscout import housedb_tunnel
+
+    return float(housedb_tunnel.window_worst_case_seconds() + housedb_check.CHECK_DEADLINE_SECONDS)
+
+
+def housedb_catalogue_budget_seconds() -> float:
+    """The most the Ourhouse catalogue pass may spend (#1240): its window, its access check and its lookups' deadline."""
+    from autoscout import housedb_catalogue_stage
+
+    return _housedb_catalogue_overhead_seconds() + float(housedb_catalogue_stage.CATALOGUE_DEADLINE_SECONDS)
+
+
+def russian_edition_reserve_seconds(*, catalogue_eligible: bool = False) -> float:
+    """The time the stages after the Russian-edition stage may need.
+
+    The editorial-fit stage's budget and publication, and the Ourhouse
+    catalogue pass's budget (#1240) when that pass will run (Housedb configured
+    on the machine, not a resumed operation): a pass that skips takes no time.
+    The refresh and the review have no budget of their own and are not in the
+    worst case either.
+    """
+    catalogue = housedb_catalogue_budget_seconds() if catalogue_eligible else 0.0
+    return catalogue + _late_reserve_seconds()
+
+
+def russian_edition_seconds_left(elapsed_this_start: float, *, catalogue_eligible: bool = False) -> float:
     """What the Russian-edition stage may spend, *elapsed_this_start* seconds into the run's current start.
 
     The current start is the run's last: the earlier starts may have spent
@@ -89,7 +116,30 @@ def russian_edition_seconds_left(elapsed_this_start: float) -> float:
     stages after it is the stage's; never below zero.
     """
     earlier_starts = (RUN_STARTS - 1) * start_seconds()
-    left = worst_case_seconds() - earlier_starts - max(0.0, elapsed_this_start) - russian_edition_reserve_seconds()
+    left = (
+        worst_case_seconds()
+        - earlier_starts
+        - max(0.0, elapsed_this_start)
+        - russian_edition_reserve_seconds(catalogue_eligible=catalogue_eligible)
+    )
+    return max(0.0, left)
+
+
+def housedb_catalogue_seconds_left(elapsed_this_start: float) -> float:
+    """What the catalogue pass's lookups may spend, *elapsed_this_start* seconds into the run's current start.
+
+    What is left of the worst case after this start's elapsed time, the
+    reserve for the stages after the pass, and the pass's own tunnel start
+    and stop and access check; never below zero.
+    """
+    earlier_starts = (RUN_STARTS - 1) * start_seconds()
+    left = (
+        worst_case_seconds()
+        - earlier_starts
+        - max(0.0, elapsed_this_start)
+        - _late_reserve_seconds()
+        - _housedb_catalogue_overhead_seconds()
+    )
     return max(0.0, left)
 
 
@@ -98,6 +148,8 @@ __all__ = [
     "GIT_NETWORK_COMMANDS_PER_FINALIZATION",
     "GIT_NETWORK_COMMANDS_PER_START",
     "RUN_STARTS",
+    "housedb_catalogue_budget_seconds",
+    "housedb_catalogue_seconds_left",
     "publication_seconds",
     "russian_edition_reserve_seconds",
     "russian_edition_seconds_left",

@@ -56,6 +56,8 @@ _MONTHS = {
 # "September 19, 2026". The month is matched by its first three letters, so
 # one house style drifting to another does not make the week unreadable.
 _WRITTEN_DATE = re.compile(r"(?<![A-Za-z])([A-Za-z]{3,9})\.?\s+(\d{1,2}),\s*(\d{4})(?!\d)")
+# An ISO-shaped date. A note that prints one is compared as text, never rewritten.
+_ISO_SHAPED_DATE = re.compile(r"(?<!\d)\d{4}-\d{2}-\d{2}(?!\d)")
 
 
 def source_week_freshness_declared(source: Mapping[str, Any]) -> bool:
@@ -96,28 +98,63 @@ def lenient_reference_date(value: object) -> date | None:
     return parsed if parsed.isoformat() == text else None
 
 
-def source_statement_week(visible_text: str, source: Mapping[str, Any]) -> date | None:
-    """Return the first written date in the source note, or ``None``.
+def _source_statement_window(visible_text: str, source: Mapping[str, Any]) -> str:
+    """Return the visible text the source note owns, or ``""`` when it has none."""
+    statement = str(source.get("ranking_source_statement") or DEFAULT_SOURCE_STATEMENT).strip()
+    if not statement:
+        return ""
+    text = " ".join(visible_text.split())
+    start = text.casefold().find(" ".join(statement.split()).casefold())
+    if start < 0:
+        return ""
+    return text[start : start + SOURCE_STATEMENT_WINDOW]
+
+
+def source_statement_week_text(visible_text: str, source: Mapping[str, Any]) -> tuple[date, str] | None:
+    """Return the first written date in the source note and its printed text, or ``None``.
 
     The note can carry a second date, the print edition the chart appears in.
     The week comes first, so the first date is the one read.
     """
-    statement = str(source.get("ranking_source_statement") or DEFAULT_SOURCE_STATEMENT).strip()
-    if not statement:
-        return None
-    text = " ".join(visible_text.split())
-    start = text.casefold().find(" ".join(statement.split()).casefold())
-    if start < 0:
-        return None
-    for match in _WRITTEN_DATE.finditer(text[start : start + SOURCE_STATEMENT_WINDOW]):
+    for match in _WRITTEN_DATE.finditer(_source_statement_window(visible_text, source)):
         month = _MONTHS.get(match.group(1)[:3].casefold())
         if month is None:
             continue
         try:
-            return date(int(match.group(3)), month, int(match.group(2)))
+            return date(int(match.group(3)), month, int(match.group(2))), match.group(0)
         except ValueError:
             return None
     return None
+
+
+def source_statement_week(visible_text: str, source: Mapping[str, Any]) -> date | None:
+    """Return the first written date in the source note, or ``None``."""
+    stated = source_statement_week_text(visible_text, source)
+    return None if stated is None else stated[0]
+
+
+def printed_source_week(value: str, visible_text: str, source: Mapping[str, Any]) -> str:
+    """Return the note's own text of the week when *value* is that day as an ISO date (Issue #1065).
+
+    An extractor may write the week the note prints as ``Sep. 19, 2026`` as
+    ``2026-09-19``.  Grounding compares the week as text, so the ISO form would
+    be refused although it names the week the page states.  The week is read
+    by :func:`source_statement_week_text`, the reader the freshness check ages,
+    so the two cannot read different weeks.  Anything else is returned as
+    given: a value that is not a canonical ISO date, a different day, a note
+    with no readable week, or a note that prints any ISO-shaped date itself,
+    whose first written date may then be a print edition and not the week.
+    """
+    day = lenient_reference_date(value)
+    if day is None:
+        return value
+    window = _source_statement_window(visible_text, source)
+    if _ISO_SHAPED_DATE.search(window):
+        return value
+    stated = source_statement_week_text(visible_text, source)
+    if stated is None or stated[0] != day:
+        return value
+    return stated[1]
 
 
 def source_week_freshness_error(source: Mapping[str, Any], visible_text: str, reference_date: date | None) -> str:

@@ -1,0 +1,148 @@
+{
+  "capture_sha256": "840c4ef18a6400004c6579d48518484eb2b02d904b727d696b15455c46a93cd2",
+  "entries": [
+    {
+      "candidate_category": "adult nonfiction",
+      "content_description": "Практический путеводитель о культурных нормах и бытовых правилах путешествий. Книга подаёт полезные советы в лёгкой, иллюстрированной форме и делает акцент на уважительном поведении в разных странах.",
+      "evidence_note": "BookPage nonfiction review entry; travel guide with practical cultural advice.",
+      "evidence_url": "https://www.bookpage.com/reviews/dont-hike-naked-switzerland-patrick-kinsella-review/",
+      "primary_authors": [
+        "Patrick Kinsella"
+      ],
+      "signal_strength": "minor mention",
+      "signal_type": "media/curated list",
+      "source_url": "https://www.bookpage.com/reviews/dont-hike-naked-switzerland-patrick-kinsella-review/",
+      "title": "Don’t Hike Naked in Switzerland"
+    },
+    {
+      "candidate_category": "adult nonfiction",
+      "content_description": "Путеводитель по необычным и малоизвестным уголкам США. Его редакционный крючок — поиск локальных историй и странностей, раскрывающих нестандартную сторону американской культуры.",
+      "evidence_note": "BookPage nonfiction review entry; travel guide focused on unusual American places and stories.",
+      "evidence_url": "https://www.bookpage.com/reviews/america-obscura-atlas-obscura-review/",
+      "primary_authors": [
+        "Atlas Obscura"
+      ],
+      "signal_strength": "minor mention",
+      "signal_type": "media/curated list",
+      "source_url": "https://www.bookpage.com/reviews/america-obscura-atlas-obscura-review/",
+      "title": "America Obscura"
+    },
+    {
+      "candidate_category": "adult nonfiction",
+      "content_description": "Книга эколога о том, как рассказы и образы животных могут менять отношение общества к охране природы. Центральный редакционный ход — начать разговор о сохранении видов с конкретной, легко запоминающейся фигуры медведя.",
+      "evidence_note": "BookPage nonfiction review entry; conservation book by ecologist Peter S. Alagona.",
+      "evidence_url": "https://www.bookpage.com/reviews/start-bear-peter-s-alagona-review/",
+      "primary_authors": [
+        "Peter S. Alagona"
+      ],
+      "signal_strength": "minor mention",
+      "signal_type": "media/curated list",
+      "source_url": "https://www.bookpage.com/reviews/start-bear-peter-s-alagona-review/",
+      "title": "Start With a Bear"
+    },
+    {
+      "autobiographical_subject_context": {
+        "evidence_url": "https://www.bookpage.com/reviews/trash-simon-pare-poupart-review/",
+        "opening_phrase": "монреальский мусорщик Саймон Паре-Пупар",
+        "source_phrase": "Montreal garbageman Simon Paré-Poupart"
+      },
+      "candidate_category": "adult nonfiction",
+      "content_description": "Монреальский мусорщик Саймон Паре-Пупар показывает изнутри своеобразный «дикий Запад» управления отходами. Мемуарный ракурс соединяет личный опыт работы с наблюдениями о скрытой инфраструктуре городской жизни.",
+      "evidence_note": "BookPage nonfiction memoir review entry; first-person account connected to waste management.",
+      "evidence_url": "https://www.bookpage.com/reviews/trash-simon-pare-poupart-review/",
+      "primary_authors": [
+        "Simon Paré-Poupart"
+      ],
+      "signal_strength": "minor mention",
+      "signal_type": "media/curated list",
+      "source_url": "https://www.bookpage.com/reviews/trash-simon-pare-poupart-review/",
+      "title": "Trash!"
+    },
+    {
+      "autobiographical_subject_context": {
+        "evidence_url": "https://www.bookpage.com/reviews/idle-provence-eric-idle-review/",
+        "opening_phrase": "сооснователь Monty Python Эрик Айдл",
+        "source_phrase": "Monty Python co-creator Eric Idle"
+      },
+      "candidate_category": "adult nonfiction",
+      "content_description": "Сооснователь Monty Python Эрик Айдл рассказывает о французском доме и дружеских связях, которые вокруг него сложились. Книга сочетает личную мемуарную интонацию с тёплым очерком о месте, быте и сообществе.",
+      "evidence_note": "BookPage nonfiction memoir review entry; personal account of life around a French cottage.",
+      "evidence_url": "https://www.bookpage.com/reviews/idle-provence-eric-idle-review/",
+      "primary_authors": [
+        "Eric Idle"
+      ],
+      "signal_strength": "minor mention",
+      "signal_type": "media/curated list",
+      "source_url": "https://www.bookpage.com/reviews/idle-provence-eric-idle-review/",
+      "title": "Idle in Provence"
+    },
+    {
+      "candidate_category": "adult nonfiction",
+      "content_description": "Мемуары о районе, где выросла авторка, и о живой чернокожей общине, сформировавшей её память. Книга соединяет личное возвращение к прошлому с сохранением истории места и его жителей.",
+      "evidence_note": "BookPage nonfiction memoir review entry; recollection of a Black neighborhood and childhood home.",
+      "evidence_url": "https://www.bookpage.com/reviews/between-river-railroad-tracks-nicole-r-fleetwood-review/",
+      "primary_authors": [
+        "Nicole R. Fleetwood"
+      ],
+      "signal_strength": "minor mention",
+      "signal_type": "media/curated list",
+      "source_url": "https://www.bookpage.com/reviews/between-river-railroad-tracks-nicole-r-fleetwood-review/",
+      "title": "Between the River and the Railroad Tracks"
+    },
+    {
+      "candidate_category": "adult nonfiction",
+      "content_description": "Историческое исследование возвращает в центр повествования восемь женщин, связанных с Нюрнбергским процессом. Редакционный крючок книги — показать их вклад в привлечение нацистских преступников к ответственности.",
+      "evidence_note": "BookPage nonfiction history review entry; study of eight women connected to the Nuremberg trials.",
+      "evidence_url": "https://www.bookpage.com/reviews/nuremberg-women-natalie-livingstone-book-review/",
+      "primary_authors": [
+        "Natalie Livingstone"
+      ],
+      "signal_strength": "minor mention",
+      "signal_type": "media/curated list",
+      "source_url": "https://www.bookpage.com/reviews/nuremberg-women-natalie-livingstone-book-review/",
+      "title": "The Nuremberg Women"
+    },
+    {
+      "candidate_category": "adult nonfiction",
+      "content_description": "Культурная история ручки и других письменных инструментов — от пера до Apple Pencil. Книга рассчитана одновременно на увлечённых коллекционеров и читателей, которым интересно происхождение привычного предмета.",
+      "evidence_note": "BookPage nonfiction review entry; cultural history of writing instruments.",
+      "evidence_url": "https://www.bookpage.com/reviews/pen-simon-garfield-review/",
+      "primary_authors": [
+        "Simon Garfield"
+      ],
+      "signal_strength": "minor mention",
+      "signal_type": "media/curated list",
+      "source_url": "https://www.bookpage.com/reviews/pen-simon-garfield-review/",
+      "title": "The Pen"
+    },
+    {
+      "candidate_category": "adult nonfiction",
+      "content_description": "Научно-популярная книга о том, как отцовство меняет мозг и повседневное поведение мужчин. Автор рассматривает разные этапы родительства — от младенчества ребёнка до подросткового возраста.",
+      "evidence_note": "BookPage nonfiction science review entry; research-based account of fatherhood and brain changes.",
+      "evidence_url": "https://www.bookpage.com/reviews/dad-brain-darby-saxbe-review/",
+      "primary_authors": [
+        "Darby Saxbe"
+      ],
+      "signal_strength": "minor mention",
+      "signal_type": "media/curated list",
+      "source_url": "https://www.bookpage.com/reviews/dad-brain-darby-saxbe-review/",
+      "title": "Dad Brain"
+    },
+    {
+      "candidate_category": "adult nonfiction",
+      "content_description": "Кулинарная книга о кухне и сообществах вдоль границы США и Мексики. Рецепты служат入口ом к разговору о региональной культуре, смешении традиций и повседневной жизни приграничья.",
+      "evidence_note": "BookPage nonfiction review entry; cookbook centered on communities and cuisine along the U.S.-Mexico border.",
+      "evidence_url": "https://www.bookpage.com/reviews/foods-of-la-frontera-pati-jinich-review/",
+      "primary_authors": [
+        "Pati Jinich"
+      ],
+      "signal_strength": "minor mention",
+      "signal_type": "media/curated list",
+      "source_url": "https://www.bookpage.com/reviews/foods-of-la-frontera-pati-jinich-review/",
+      "title": "Foods of La Frontera"
+    }
+  ],
+  "operation_id": "445d0430db118626f385e359643e273cb2680e8dde7fab075c300fa6a54cbf37",
+  "source_name": "BookPage Nonfiction",
+  "source_url": "https://www.bookpage.com/genres/nonfiction/"
+}

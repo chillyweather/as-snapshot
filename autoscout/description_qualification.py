@@ -48,7 +48,9 @@ from typing import Protocol
 
 from autoscout.bounded_workers import DaemonThreadPool
 from autoscout.codex_features import EXTRACTION_DISABLED_FEATURES
+from autoscout.codex_model_pin import CLAUDE_API_BACKEND
 from autoscout.codex_model_pin import DEFAULT_BACKEND
+from autoscout.codex_model_pin import OPENCODE_GO_BACKEND
 from autoscout.codex_model_pin import CodexModelPin
 from autoscout.codex_model_pin import ModelPinError
 from autoscout.codex_model_pin import header_profile
@@ -83,8 +85,11 @@ from autoscout.model_client import CodexCliClient
 from autoscout.model_client import ModelCallStatus
 from autoscout.model_client import ModelFailure
 from autoscout.model_client import ModelRequest
+from autoscout.model_client import OpenCodeGoClient
+from autoscout.model_qualification import CatalogReader
 from autoscout.model_qualification import _percentile
 from autoscout.model_qualification import _slug
+from autoscout.model_qualification import opencode_catalog_refusal
 from autoscout.repository_root import repository_root
 from autoscout.state_store import StateStoreError
 from autoscout.state_store.layout import committed_candidate_history
@@ -158,7 +163,8 @@ def parse_candidate(value: str) -> CodexModelPin:
     """Return the backend, model and effort named by ``[backend/]model:effort``.
 
     Without a backend the candidate runs on the Codex CLI; ``claude-api/``
-    runs it on the Claude API (Issue #1149).
+    runs it on the Claude API (Issue #1149) and ``opencode-go/`` on OpenCode
+    Go (Issue #1065).
     """
     backend, slash, rest = str(value).strip().partition("/")
     if not slash:
@@ -694,21 +700,30 @@ def codex_synthesis_command(pin: CodexModelPin, prompt: str, response_path: Path
 
 
 class CodexSynthesisRunner:
-    """Run one synthesis work item through an isolated ``codex exec``, or on the Claude API.
+    """Run one synthesis work item through an isolated ``codex exec``, or on an API backend.
 
-    A candidate on the Claude API backend (Issue #1149) runs through
-    :class:`ClaudeApiClient` in the calling thread; ``terminate_active``
-    closes its running requests as it kills running Codex processes.
+    A candidate on the Claude API (Issue #1149) or OpenCode Go (Issue #1065)
+    runs through that backend's client in the calling thread;
+    ``terminate_active`` closes the running requests of every API backend as
+    it kills running Codex processes.
     """
 
     def __init__(
-        self, clock: Callable[[], float] = time.monotonic, *, api_client: ClaudeApiClient | None = None
+        self,
+        clock: Callable[[], float] = time.monotonic,
+        *,
+        api_client: ClaudeApiClient | None = None,
+        opencode_client: OpenCodeGoClient | None = None,
     ) -> None:
         self._clock = clock
         self._lock = threading.Lock()
         self._active: set[subprocess.Popen[bytes]] = set()
         self._closed = False
-        self._api_client = api_client if api_client is not None else ClaudeApiClient()
+        # One client per API backend, made up front so an abort reaches each.
+        self._api_clients: dict[str, ClaudeApiClient] = {
+            CLAUDE_API_BACKEND: api_client if api_client is not None else ClaudeApiClient(),
+            OPENCODE_GO_BACKEND: opencode_client if opencode_client is not None else OpenCodeGoClient(),
+        }
 
     def terminate_active(self) -> None:
         """Kill every running call and refuse new ones.
@@ -719,7 +734,8 @@ class CodexSynthesisRunner:
         with self._lock:
             self._closed = True
             active = list(self._active)
-        self._api_client.abort()
+        for client in self._api_clients.values():
+            client.abort()
         from autoscout.codex_recovery import _terminate_process_tree
 
         for process in active:
@@ -749,7 +765,7 @@ class CodexSynthesisRunner:
                 purpose="description_qualification",
             )
             started = self._clock()
-            result = self._api_client.run(request, timeout=timeout_seconds)
+            result = self._api_clients[pin.backend].run(request, timeout=timeout_seconds)
             duration = round(max(0.0, self._clock() - started), 3)
         with self._lock:
             if self._closed:
@@ -1473,8 +1489,14 @@ def qualify_description_models(
     runner: SynthesisRunner | None = None,
     progress: Callable[[int, int], None] | None = None,
     now: Callable[[], datetime] = lambda: datetime.now(UTC),
+    catalog_reader: CatalogReader | None = None,
 ) -> dict[str, Any]:
-    """Replay the benchmark on every candidate and write the comparison report."""
+    """Replay the benchmark on every candidate and write the comparison report.
+
+    Every candidate on OpenCode Go is checked against its model catalog
+    before any benchmark call (Issue #1065); ``catalog_reader`` replaces the
+    catalog read in tests.
+    """
     if repetitions < 1 or workers < 1 or per_call_timeout <= 0:
         raise QualificationInputError("repetitions, workers, and the per-call timeout must be positive")
     pins = [parse_candidate(value) for value in candidates]
@@ -1497,6 +1519,10 @@ def qualify_description_models(
     output_dir = reports_dir / stamp
     if output_dir.exists():
         raise QualificationInputError(f"report directory already exists: {output_dir.name}")
+    for pin, label in zip(pins, labels, strict=True):
+        refusal = opencode_catalog_refusal(pin, f"the candidate {label}", catalog_reader)
+        if refusal:
+            raise QualificationInputError(refusal)
     records = run_candidates(
         pins,
         loaded,

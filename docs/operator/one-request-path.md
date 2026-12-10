@@ -101,15 +101,29 @@ The Markdown review is the tabular report and includes the localized Visible Ris
 The HTML review intentionally omits a duplicate risk-status detail row.
 When an editor expands an HTML candidate, it keeps the compact risk details for category, rationale, comment, and evidence.
 This difference is intentional and does not remove the risk status from the Markdown report.
+For a book whose declared source languages are neither English nor Spanish, the HTML row shows the card's English title on a quiet line under the title, with its kind in a tooltip (#1206).
 With `editorial_fit_ordering` on in the weekly config, the books of one date are listed by the «Оценка» column (fit score, 0 to 4), and «Без решения» is one list by that score with no date sections (#1105, #1106); priority-D books come last in both, whatever their score.
+The `#` of a book is its permanent book number (#1246), not its place in the list, so the column may look shuffled; a book numbered after the `number-books` migration keeps its number through every re-render, hide, merge and backfill.
 The order changes only when a book of the review has a recorded fit score; with no recorded score the review keeps its usual order and «Без решения» stays grouped by date, even with the flag on.
+The tab «Наблюдать» (#1203), after «Обновлённые», holds a copy of every card with the decision «Наблюдать», books and rights leads alike; each stays in its own tab too, and the tab is shown only when it has a card.
+It is one table ordered by the return date: first the cards whose date is on or before the run date, earliest first, then the future dates, nearest first, then the cards without a date.
+Its «Вернуться» column, in place of «Добавлено», shows the date in the short Russian form; a date that has come is only recoloured, with the tooltip «Пора вернуться к этой книге», and the tab link adds their number in brackets after the total («Наблюдать 50(3)», with the tooltip «Пора вернуться к 3 книгам»), while the tab heading keeps only the total.
+The opened card shows the ISO day as «Вернуться к книге» above the editor's note, and `weekly-review.md` adds a «Вернуться» column only when a card has a date.
+The tab «Лучшее за <год>» (#1305), after «Наблюдать», holds a copy of every book without an editor decision that a best-of Year-End List of that year names; the year is the latest year of a best-of list among the review's books, so it reads «Лучшее за 2026» now.
+A book with a decision never appears, however many lists name it, `anticipated` lists and earlier years' lists do not count, and one list is enough.
+It is one table ordered by the number of the book's lists of that year, most-listed first; books on as many lists keep the order of «Все».
+Its «Списков» column, in place of «Добавлено», shows that number, and its «Источник» column names the lists as plain text, by their short names, with the full names in the tooltip.
+The line under the heading reads «В списках N книг: по M решение уже принято, здесь остальные K»: N books are on a list of that year, M of them have a decision, and K is the tab's count.
+The tab is seasonal: with no undecided listed book the page has no such tab. The Markdown review has no counterpart.
 
 ### Earlier edition decisions
 
 The review line «Другое издание» shows decisions and notes on linked historical records. See [candidate matching](../candidate-matching.md) for the matching rules.
+The line «Другие книги автора» lists the author's other books already in Candidate History with the editor's decisions (#1202); it never repeats a book shown under «Другое издание».
 
 An undecided card is left out of the review when every decision on its linked records is «Уже известно» or «Не подходит» (the operator's decision of 2026-11-16).
 The link must name the same book firmly: the same author by given name and surname, and titles that are equal or tied by title evidence. A link through a missing author, a shared surname alone, an initial, one title containing the other, or the same title before the colon with different subtitles (the volumes of a series) stays a hint and hides nothing.
+Two records whose Work Ages name the same catalogue work are shown as «Другое издание», but the shared work alone never hides a card (#1374).
 The run's own counts of new and updated books still include a card left out this way, as they do a card the editor hid herself.
 One linked record she marked «Интересно», «Наблюдать» or «Нужен анализ» keeps the card, with the line above: a new edition of a book she wants is news.
 The card she decided on names the editions left out under «Другие издания», the review header counts them, and `hidden-from-review.json` lists each with `hidden_by: decided_other_edition`.
@@ -178,7 +192,7 @@ A substantive description from another source or an already saved description is
 The shared deterministic validator also rejects descriptions consisting entirely of title-restatement or chart-position templates; mentioning a position within substantive Russian prose remains valid.
 The stage also admits valid-looking visible candidates whose provenance is exactly `codex-generated` because that provenance remains visibly unconfirmed.
 Valid `grounded` and `backfilled` descriptions are skipped.
-Every `editor-corrected` description is skipped and is never overwritten.
+Every `editor-corrected` description is skipped and is never overwritten; the review shows it as «Описание исправлено редактором».
 The stage also admits eligible historical visible candidates without changing their weekly update delta.
 Accepted descriptions preserve the exact durable Candidate ID, canonical identity key, provenance, applied date, and ordered evidence URLs in Candidate History and the current report.
 A failed attempt preserves a valid prior `codex-generated` description and its provenance byte-for-byte while recording a bounded reason.
@@ -200,6 +214,19 @@ Every actual request checks the monotonic deadline for its current phase immedia
 A discovery request uses the smaller of the 10-second inactivity timeout and the remaining discovery budget.
 A source request uses the smaller of the 10-second inactivity timeout and the remaining post-discovery candidate envelope.
 Host-rate-limit waits and challenge retries do not start after the relevant deadline expires.
+Every evidence page goes through the Web Door (#1392), so Amazon, Kirkus and www.npr.org pages come under their Host Policy entries.
+The door's pause for a host counts from the end of the previous request to that host, and the wait is charged to the candidate's envelope.
+One page request waits at most 12 seconds in the door in all, for another request in flight and the host's pause together (`MAX_HOST_WAIT_SECONDS`); adjudication's re-reads of cited and retained pages wait at most 30 seconds (`ADJUDICATION_MAX_HOST_WAIT_SECONDS`), since its agent call is already made.
+The page is skipped with `host_wait_too_long` when the next wait would pass that ceiling, with nothing sent when the wait was before its first request, and with the first request sent and the hop not when the wait was before a redirect hop (#1421): at once when the host's pause alone passes it, and otherwise after the one-second polls a request queued behind another worker's request has already spent, up to the ceiling; the time left stays for the candidate's other pages and its synthesis.
+The ceiling is not applied in a Night Replay, which sends nothing to any host.
+A wait under 12 seconds that does not fit the time left skips the page with `host_wait_exceeds_budget`, the same way: before a first request nothing is sent; at a redirect hop the request before it was sent.
+What a night does now:
+- An Amazon page is read only on the run server and only while the cap of 4 in 900 seconds allows it; the 90 seconds between two Amazon requests are always kept. In the grounded stage it is read when the previous Amazon request ended at least 78 seconds ago (the worker waits out the rest, at most 12 seconds) and skipped by name otherwise; in adjudication when it ended at least 60 seconds ago. So most nights read few Amazon pages.
+- A Kirkus page waits the Kirkus pause of 10 seconds after the previous Kirkus request, unless workers queue on Kirkus past the 12-second ceiling; then it is skipped by name.
+- A page on a refused host (www.npr.org, Aladin, ourhousebook.ru, Publishers Marketplace) is not fetched, and a redirect into a refused host or another entry is not followed (`web_door_refused`).
+A skipped page is named in `rejected_source_reasons` with the door's reason and entry, takes no fetch attempt when nothing was sent, is never retried, and the candidate goes on to its next page.
+When every page was skipped, the attempt ends with the skip's reason, which counts as an evidence shortfall: a repair attempt is then handed to adjudication.
+Adjudication applies the same ceiling to the pages an agent cites, drops a skipped citation by name without a retry, and treats a retained page the door refuses or skips as unchanged evidence.
 Executor queue wait before a worker starts a candidate is outside that candidate's timing and work envelope, but still consumes the overall stage wall-clock budget.
 The explicit client-side vendor-rate-limit wait is also outside candidate timing and the candidate envelope, but still consumes the overall stage wall-clock budget.
 The client/stage limiter keeps candidate timing accurate, while the loopback adapter applies an independent defense-in-depth floor for manual, concurrent, or other callers and may add a second wait when needed.

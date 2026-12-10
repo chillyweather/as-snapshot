@@ -10,7 +10,8 @@ named as the same work, this module decides what is recorded, offline:
    Robert), within Cyrillic by their first letter (Роберт Грин is not Джон
    Грин).
    :func:`wikidata_russian_name` picks the author's Russian label from a
-   Wikidata search answered in Russian.
+   Wikidata search answered in Russian; :func:`accepted_spellings` keeps
+   the model-proposed spellings that are the author's name (#1300).
 2. :func:`is_retelling` recognises summaries, abridgements and "key ideas"
    books; the marker words are data per language
    (:data:`RETELLING_MARKERS`).
@@ -24,7 +25,9 @@ named as the same work, this module decides what is recorded, offline:
    confirmed it) or ``no_find``.
 5. :func:`validate_russian_edition` checks a stored record;
    :data:`MATCH_RESPONSE_SCHEMA` and :func:`validate_match_response`
-   describe and check the model's batched answer.
+   describe and check the model's batched answer, and
+   :data:`SPELLING_RESPONSE_SCHEMA` and :func:`validate_spelling_response`
+   its batched answer of author spellings.
 
 Nothing here fetches, calls a model or touches state. The record is a
 learned field of its own: it never writes or reads the editorial
@@ -288,6 +291,44 @@ def wikidata_russian_name(hits: Sequence[WikidataHit], author: str) -> str:
     return ""
 
 
+def written_in(text: str, script: str) -> bool:
+    """True when ``text`` has letters and every one of them is of ``script`` (``"LATIN"``, ``"CYRILLIC"``), accents included."""
+    letters = [char for char in str(text or "") if char.isalpha()]
+    return bool(letters) and all(unicodedata.name(char, "").startswith(f"{script} ") for char in letters)
+
+
+_NAME_WORD = re.compile(r"[^\W\d_]+")
+_PLAIN_NAME = re.compile(r"[^\W\d_]+(?:(?:\. ?| |-|'|’)[^\W\d_]+)*")
+
+
+def accepted_spellings(proposed: Sequence[Any], author: str) -> list[str]:
+    """The proposed spellings that are Cyrillic personal names of ``author``, cleaned and distinct, in order.
+
+    A spelling is kept only when :func:`cyrillic_name` cleans it to a name
+    written as words alone (letters, with spaces, hyphens, apostrophes or
+    the full stop of an initial between them; no dates, commas or notes),
+    every letter Cyrillic («David Маколи» is refused), with no more words
+    than ``author`` (an initial is a word, so «Дэвид Маколей или Дэвид
+    Маколи» is refused for David Macaulay), and that name
+    :func:`names_correspond` with the Latin ``author``: a proposal of another
+    surname, or of another given name, is never used.
+    """
+    words = len(_NAME_WORD.findall(author))
+    kept: dict[str, str] = {}
+    for value in proposed:
+        name = cyrillic_name(value) if isinstance(value, str) else ""
+        if (
+            name
+            and _PLAIN_NAME.fullmatch(name)
+            and written_in(name, "CYRILLIC")
+            and len(_NAME_WORD.findall(name)) <= words
+            and author
+            and names_correspond(name, author)
+        ):
+            kept.setdefault(_fold(" ".join(name.split())), name)
+    return list(kept.values())
+
+
 # ── Titles ───────────────────────────────────────────────────────────────
 
 
@@ -403,14 +444,27 @@ def credits_author(entry: EditionEntry, author_name: str, latin_author: str) -> 
     )
 
 
+def _credited_spelling(entry: EditionEntry, author_name: str) -> str:
+    """The Cyrillic spelling ``entry`` is checked against: a LiveLib result's own credit, else ``author_name``.
+
+    A LiveLib result was kept because its credited author corresponds to the
+    book's Latin author; the catalogues may have answered under another
+    spelling of the same name (Вильям/Уильям), which must not erase it.
+    """
+    if entry.source == SOURCE_LIVELIB and entry.authors and entry.authors[0]:
+        return entry.authors[0]
+    return author_name
+
+
 def _passes_guards(entry: EditionEntry, author_name: str, latin_author: str, first_year: int | None) -> bool:
     if entry.language != TARGET_LANGUAGE or not russian_script_ok(entry):
         return False
     if _predates(entry, first_year):
         return False
-    if not credits_author(entry, author_name, latin_author):
+    credited = _credited_spelling(entry, author_name)
+    if not credits_author(entry, credited, latin_author):
         return False
-    return not is_retelling(entry) and not retelling_by_credit(entry, author_name)
+    return not is_retelling(entry) and not retelling_by_credit(entry, credited)
 
 
 def eligible_titles(
@@ -652,4 +706,54 @@ def validate_match_response(payload: Any, counts: Mapping[str, int]) -> dict[str
             continue
         if number is None or 1 <= number <= counts[candidate_id]:
             result[candidate_id] = number
+    return result
+
+
+# Up to this many spellings of one author are taken from the model (#1300).
+MAX_PROPOSED_SPELLINGS = 2
+
+SPELLING_RESPONSE_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "authors": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "author": {"type": "string"},
+                    "spellings": {"type": "array", "items": {"type": "string"}},
+                },
+                "required": ["author", "spellings"],
+                "additionalProperties": False,
+            },
+        }
+    },
+    "required": ["authors"],
+    "additionalProperties": False,
+}
+_SPELLING_KEYS = frozenset({"author", "spellings"})
+
+
+def validate_spelling_response(payload: Any, authors: Collection[str]) -> dict[str, list[str]] | None:
+    """The model's spellings per requested author, at most :data:`MAX_PROPOSED_SPELLINGS` each, or ``None`` on a wrong shape.
+
+    Unknown authors are ignored; a duplicate author or a spelling that is not
+    a string is a malformed response. Whether a spelling is the author's name
+    is decided later (:func:`accepted_spellings`), not here.
+    """
+    if not isinstance(payload, Mapping) or set(payload) != {"authors"} or not isinstance(payload["authors"], list):
+        return None
+    result: dict[str, list[str]] = {}
+    seen: set[str] = set()
+    for item in payload["authors"]:
+        if not isinstance(item, Mapping) or set(item) != _SPELLING_KEYS:
+            return None
+        author, spellings = item["author"], item["spellings"]
+        if not isinstance(author, str) or author in seen or not isinstance(spellings, list):
+            return None
+        if not all(isinstance(spelling, str) for spelling in spellings):
+            return None
+        seen.add(author)
+        if author in authors:
+            result[author] = list(spellings[:MAX_PROPOSED_SPELLINGS])
     return result

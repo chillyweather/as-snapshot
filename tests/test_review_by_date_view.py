@@ -90,17 +90,18 @@ def test_only_the_run_dates_section_carries_the_last_run_badge():
     assert "последний запуск" not in no_run
 
 
-def test_card_numbers_stay_page_wide():
-    """The editor cites row numbers in chat; a section does not renumber its cards."""
+def test_cards_show_the_permanent_book_number():
+    """The editor cites the # in chat; a card shows its book's stored number, not its place (#1246)."""
     rows = [
-        _row(idx=1, title="Older", first_seen_date="2026-10-01", update_delta="unchanged"),
-        _row(idx=2, title="Newer", first_seen_date="2026-10-05"),
+        _row(idx=1, book_number=7, title="Older", first_seen_date="2026-10-01", update_delta="unchanged"),
+        _row(idx=2, book_number=3, title="Newer", first_seen_date="2026-10-05"),
     ]
 
     html = build_html_review(rows, _summary(total_count=2))
 
-    assert '<span class="num c-num">2</span>' in _card(html, "Newer")
-    assert '<span class="num c-num">1</span>' in _card(html, "Older")
+    assert '<span class="num c-num">3</span>' in _card(html, "Newer")
+    assert '<span class="num c-num">7</span>' in _card(html, "Older")
+    assert 'data-pos="2"' in _card(html, "Newer")
     assert html.index("Newer") < html.index("Older")
 
 

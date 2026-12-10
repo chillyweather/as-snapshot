@@ -73,6 +73,7 @@ from autoscout.annual_rollover_evidence import AnnualEditionEvidence
 from autoscout.annual_rollover_evidence import PageObservation
 from autoscout.annual_rollover_evidence import declared_observation
 from autoscout.annual_rollover_evidence import next_edition_role
+from autoscout.annual_rollover_evidence import page_evidence_refused
 from autoscout.source_rules import is_active_source
 
 __all__ = ["AnnualEditionEvidence", "is_annual_source"]
@@ -108,6 +109,7 @@ REASON_NEWER_STAGE_PUBLISHED = "newer-stage-published"
 REASON_EDITION_MARKER_UNDECLARED = "edition-marker-undeclared"
 REASON_EVIDENCE_UNAVAILABLE = "evidence-unavailable"
 REASON_MARKER_BEFORE_WINDOW = "newer-edition-marker-before-window"
+REASON_PAGE_EVIDENCE_REFUSED = "json-book-list-page-evidence-refused"
 
 # Every verdict but these asks the operator to look at the source.
 _SETTLED_VERDICTS = frozenset({CURRENT, NOT_YET_RELEASED})
@@ -484,7 +486,16 @@ def audit_annual_source(
     if declared is not None and not reason:
         finding = _Finding(*_calendar_verdict(declared, today))
         if evidence is not None and finding.reason != REASON_EDITION_YEAR_AHEAD:
-            finding, checks = _evidence_finding(source, declared, today, evidence)
+            if page_evidence_refused(source):
+                # Its files hold review prose; only its own bounded capture may read them (Issue #1337).
+                finding = _Finding(
+                    UNABLE_TO_DETERMINE,
+                    REASON_PAGE_EVIDENCE_REFUSED,
+                    "a JSON book list is never audited from fetched or kept pages; "
+                    "check the next edition's JSON files with ./scripts/probe-source",
+                )
+            else:
+                finding, checks = _evidence_finding(source, declared, today, evidence)
     return AnnualSourceVerdict(
         source_name=str(source.get("name", "")).strip(),
         verdict=finding.verdict,

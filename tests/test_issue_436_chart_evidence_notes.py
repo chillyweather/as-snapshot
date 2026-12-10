@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import copy
 import json
+from functools import cache
 from pathlib import Path
 from typing import Any
 
@@ -23,9 +25,19 @@ AUDIBLE_CAPTURE = FIXTURE_DIR / "codex-capture-audible-bestselling-computers---t
 RUN_DATE = "2026-08-13"
 
 
+@cache
+def _configured_sources() -> dict[str, dict[str, Any]]:
+    """The pilot config's sources, validated once per process (#1341); never changed by a test."""
+    return {source["name"]: source for source in load_validated_config(CONFIG_PATH)["sources"]}
+
+
+@cache
+def _read_fixture(path: str) -> Any:
+    return json.loads(Path(path).read_text(encoding="utf-8"))
+
+
 def _source(name: str, *, stable_audible_fixture: bool = False) -> dict[str, Any]:
-    config = load_validated_config(CONFIG_PATH)
-    source = next(source for source in config["sources"] if source["name"] == name)
+    source = copy.deepcopy(_configured_sources()[name])
     if stable_audible_fixture:
         return {
             **source,
@@ -44,8 +56,9 @@ def _source(name: str, *, stable_audible_fixture: bool = False) -> dict[str, Any
 
 
 def _fixture_entry(source: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
-    page = json.loads(Path(source["source_page_fixture_file"]).read_text(encoding="utf-8"))
-    extraction = json.loads(Path(source["extraction_response_file"]).read_text(encoding="utf-8"))
+    # Each call gets its own copy of the fixtures, read once per process (#1341).
+    page = copy.deepcopy(_read_fixture(source["source_page_fixture_file"]))
+    extraction = copy.deepcopy(_read_fixture(source["extraction_response_file"]))
     entries = extraction.get("entries", extraction.get("mentions", []))
     return dict(entries[4] if source.get("audible_explicit_chart") else entries[0]), page
 

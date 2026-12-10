@@ -1,6 +1,6 @@
 # A bounded annual award list is its own contract family
 
-Issue: #577, amended by #578 and #795.
+Issue: #577, amended by #578, #795 and #1279.
 
 ## Context
 
@@ -132,9 +132,61 @@ The replay fixture retains each declared category heading, the text that states 
 A declared category label stays a bold paragraph in the fixture.
 It does not retain other categories on the same page.
 
-Four shapes are not covered.
-A row whose title and author sit in separate elements with no literal text between them cannot be described by a format.
+Four shapes were not covered.
+A row whose title and author sit in separate elements with no literal text between them cannot be described by a format; since #1279 such a row is read by `award_row_fields`, described below.
 A category whose rows are themselves headings ends at its first row.
 A row whose title and author boundary is ambiguous, for which the first separator is not the right one, and whose title is not set in one emphasis element cannot be read.
 Declared categories of different sizes cannot share one row count.
 Each needs its own declaration and is left until a source requires it.
+
+The National Book Critics Circle page is outside this family too (#1205).
+It sets every category heading inside a list item and repeats it for the winners, the finalists and the longlist, with one, four and five rows and two kinds of markup, while a source here states one count and one heading that appears once.
+Its counts also change at each stage of one edition, so a fixed count would refuse a correct page three times a year.
+That source stays on agent extraction and declares `page_category_allowlist`: code keeps an extracted book only when one row under a declared heading of the captured page states its title and author (`autoscout/page_category_allowlist.py`).
+The declaration checks which category a book stands in. It does not ground the rest of a mention and does not replace this family where this family fits.
+
+## Amendment: prize phrase, rows container and row fields (#1279)
+
+The Shinsho Taisho page (https://www.chuko.co.jp/all-label/chuokoron/shinsho_award/) is outside the shapes above.
+Its year and its headings are images, so no heading or single element states the year.
+It has no category heading.
+Places 1-3 and 4-20 use different markup, title and author sit in separate elements, and the row also prints the series.
+Its ranks are images with ties.
+
+Three optional declarations describe such a page, each replacing declarations that describe the same thing another way.
+A source that declares a new one together with one it replaces is refused by `validate_declaration`, so the scaffold, the configuration loader and the probe refuse it alike.
+
+`award_year_phrase` is the prize's name with `{year}` in it once, such as `新書大賞{year}`, and must contain literal text beside `{year}`.
+The year is read only from occurrences of that phrase in the page's visible text, after NFKC normalization, so the full-width `新書大賞２０２６` is an occurrence.
+A year anywhere else on the page, in a date, a file name or the browser title, states nothing: document metadata is not page text.
+The phrase is matched within one run of text.
+Inline markup does not end a run, so `新書大賞<time>2026</time>` is an occurrence.
+A line break or a block boundary does, so `Prize<br>2026` and `<p>Prize</p><p>2026</p>` state nothing: two lines that happen to sit next to each other are not one phrase.
+A prize name in a script that separates words with spaces must not run into another word, so `National Book Award {year}` is not stated by `International Book Award 2026`; Japanese and Chinese set words without spaces, so `新書大賞` stays an occurrence inside 「新書大賞2026」.
+The page must state the phrase at least once, every occurrence must state the same year, and that year must be `award_year`; a newer year refuses the page as superseded, as before.
+It cannot be combined with `award_year_selector`.
+The declared year is aged against the reference date as before.
+
+`award_rows_container` is a class selector naming the one element that holds the rows.
+It must match exactly one visible element, or the page is refused with `award_rows_container`.
+Rows are counted only inside it, and no heading inside it or inside a row ends anything.
+It replaces `award_category_heading`, and cannot be combined with it, with `award_additional_category_headings` or with `award_category_label_element`.
+
+`award_row_fields` is an object `{"title": <selector>, "author": <selector>}`.
+Each selector is an element name or a class selector, and the author may list alternatives separated by commas, `h5, .name`, for a page that marks its authors up two ways.
+A field selector is matched relative to the row only: a chain step may name an element inside the row, never the row itself or an element above it.
+So `.book` and `.meta > .book` can name a row's title, while `.row > .book` and `.edition > .row > .book` match nothing and refuse the page, live and in replay alike, because the replay page does not keep what sits above the row.
+In each row exactly one visible element must match each field, with visible text; a missing, doubled, blank or nested field refuses the page, and so does a row that holds another row.
+Text outside the two elements, such as the series, is part of neither.
+A field's text runs across phrasing markup, so `Learn C<code>++</code> Today` is one title, and furigana in `<rt>` and `<rp>` is not part of it, so `<ruby>漢<rt>かん</rt>字</ruby>` reads `漢字`.
+Rows read by `award_row_format` keep the text rules they had.
+The author text is split into names as before, by punctuation and the declared `award_author_conjunction`.
+Such rows are unranked and carry no identifier, so a mention that supplies a rank or an ISBN is refused.
+It replaces `award_row_format`, and cannot be combined with it, with `award_row_split_first` or with `award_row_title_element`.
+
+`award_expected_row_count` stays required and exact.
+The replay page keeps the page heading, the prize phrase with its year as a heading of its own, and the container with each row and its two field elements as the page set them, with the field texts only; the lead paragraphs and the review prose are dropped.
+Rows and fields are not rebuilt from the selectors: a row is replayed as the element the page used, and each field as the elements from the row down to it, so the author alternative that matched is the one replayed and a table cell stays a cell of its row.
+A page title inside the container is replayed inside that one container.
+An element that is both the page title and the year label is replayed once, with its text once.
+The replay page keeps the classes the page set on `<html>` and `<body>`, so a container that is the body, or a container chain that runs through it, matches the replay page as it matched the live one.

@@ -3,7 +3,11 @@
 This module is deliberately separate from the weekly workflow.
 It performs one bounded HEAD and plain GET sequence for an undeclared
 route, or each bounded declared POST page without HEAD, retry, or fallback.
-Captured evidence is evaluated by the pure Issue #334 policy seam.
+A HEAD answered 403, 405 or 501 says nothing about GET, so the one GET follows
+and judges the source (#1338); no method is ever sent twice.
+Every request goes through the Web Door (``autoscout/web_door.py``, #1393),
+which checks the Host Policy and keeps its pauses; each call states whether it
+follows redirects. Captured evidence is evaluated by the pure Issue #334 policy seam.
 The only durable files it may write are the explicit capture directory, the
 Source Candidate Ledger, and the explicit feasibility draft directory.
 """
@@ -28,11 +32,17 @@ from pathlib import Path
 from typing import Any
 from urllib.error import HTTPError
 from urllib.error import URLError
+from urllib.parse import urljoin
 from urllib.parse import urlsplit
 from urllib.parse import urlunsplit
 from urllib.request import Request
-from urllib.request import urlopen
 
+from autoscout import list_page_run
+from autoscout import web_door
+from autoscout.client_stack import FIRST_REQUEST_FIELD
+from autoscout.client_stack import FIRST_REQUEST_REFUSAL_HINT
+from autoscout.client_stack import REFUSAL_HTTP_STATUSES
+from autoscout.client_stack import refusal_debug
 from autoscout.http_decoding import MAX_RESPONSE_BYTES
 from autoscout.http_decoding import decode_bounded_http_body
 from autoscout.http_decoding import stream_http_text
@@ -41,6 +51,7 @@ from autoscout.http_evidence import declared_head_404_fallback
 from autoscout.http_evidence import validate_head_404_fallback_declaration
 from autoscout.json_io import read_json
 from autoscout.json_io import write_json
+from autoscout.ranking_contributors import foreign_ranking_contributor_error
 from autoscout.ranking_evidence import RankingPageEvidence
 from autoscout.ranking_identity import identity_heading_matches
 from autoscout.ranking_identity import ranking_identity_route
@@ -81,6 +92,7 @@ from autoscout.source_page_identity import ranking_declaration_diagnostics
 from autoscout.source_page_identity import ranking_declaration_location_is_safe
 from autoscout.source_page_identity import repeated_visible_sibling_diagnostics
 from autoscout.source_page_identity import validate_entry_scope_selector
+from autoscout.source_page_identity import validate_page_shape
 from autoscout.source_page_identity import validate_ranking_contract_metadata
 from autoscout.source_page_identity import validate_visible_title_selector
 
@@ -143,6 +155,11 @@ REASON_RANKING_PAGING = "ranking_paging"
 REASON_IDENTITY_ROUTE = "identity_route"
 REASON_RESPONSE_TOO_LARGE = "response_too_large"
 REASON_LEDGER_ERROR = "ledger_error"
+REASON_LIST_PAGE_RUN = "list_page_run"
+REASON_HEAD_REDIRECT = "head_redirect"
+REASON_GET_REDIRECT = "get_redirect"
+# A request the Web Door refused before sending it (Issue #1389).
+REASON_WEB_DOOR_REFUSED = "web_door_refused"
 
 
 @dataclass(frozen=True)
@@ -175,6 +192,7 @@ class _HTTPObservation:
     truncated: bool = False
     decode_failure: str = ""
     error: str = ""
+    location: str = ""
 
 
 @dataclass(frozen=True)
@@ -281,16 +299,38 @@ def _read_bounded(response: Any) -> tuple[str, int, bool]:
     return decoded.text, decoded.byte_count, decoded.truncated
 
 
-def _open_response(opener: Callable[..., Any], request: Request) -> Any:
-    return opener(request, timeout=REQUEST_TIMEOUT_SECONDS)
+class _ProbeSender:
+    """The probe's one way to send a request: through the Web Door (#1393).
+
+    One sender per candidate, so its requests share one run token and wait
+    with the probe's pause; no delay is declared, so an unknown host waits
+    nothing and a host in the Host Policy its entry's minimum delay. A request
+    sent inside a caller's ``web_door.admit`` (the Kirkus pass's pages, a
+    declared page run's) opens through that admission. Each call states its
+    redirect rule: without *follow_redirects* a redirect reaches the probe as
+    the HTTP answer it is; with it the door follows it, checking every hop
+    against the Host Policy.
+    """
+
+    def __init__(self) -> None:
+        self.owner = object()
+
+    def open(self, request: Request, *, timeout: float, follow_redirects: bool) -> Any:
+        redirects = web_door.FOLLOW_REDIRECTS if follow_redirects else web_door.NO_REDIRECTS
+        admission = web_door.admission_for(request.full_url)
+        if admission is not None:
+            return admission.open(request, timeout=timeout, redirects=redirects)
+        return web_door.send(request, owner=self.owner, wait=_probe_pause, timeout=timeout, redirects=redirects)
 
 
 def _request_observation(
     url: str,
     method: str,
-    opener: Callable[..., Any],
+    opener: _ProbeSender,
     consume: Callable[[Any, str], _HTTPObservation],
     ranking_request: RankingRequest = DEFAULT_RANKING_REQUEST,
+    *,
+    follow_redirects: bool,
 ) -> _HTTPObservation:
     headers = {
         "Accept": "text/html,application/xhtml+xml",
@@ -303,14 +343,19 @@ def _request_observation(
         body = ranking_request.body
     request = Request(url, data=body, method=method, headers=headers)
     try:
-        response = _open_response(opener, request)
+        response = opener.open(request, timeout=REQUEST_TIMEOUT_SECONDS, follow_redirects=follow_redirects)
+    except web_door.WebDoorRefusal:
+        # Nothing was sent; the candidate is rejected naming the refusal (``_probe_one``, Issue #1389).
+        raise
     except HTTPError as exc:
         http_status = int(exc.code) if isinstance(exc.code, int) else None
+        location = _redirect_location(exc, url) if http_status is not None and 300 <= http_status <= 399 else ""
         _close(exc)
         return _HTTPObservation(
             status=http_status,
             resolved_url=_resolved_url(exc, url),
             error=f"HTTP {http_status}",
+            location=location,
         )
     except (OSError, URLError, TimeoutError, ValueError) as exc:
         return _HTTPObservation(error=_error_text(exc))
@@ -330,16 +375,38 @@ def _request_observation(
         _close(response)
 
 
+def _redirect_location(response: Any, url: str) -> str:
+    """Return a redirect's target as scheme, host, port and path; empty when missing or unreadable.
+
+    The target is named in the reason and the ledger, so its credentials,
+    query and fragment, which may hold a token, are dropped. A page's
+    malformed header never replaces the status it was sent with.
+    """
+    try:
+        location = str(response.headers.get("Location") or "").strip()
+        if not location:
+            return ""
+        parts = urlsplit(urljoin(url, location))
+        hostname, port = parts.hostname or "", parts.port
+    except Exception:
+        return ""
+    if parts.scheme.casefold() not in {"http", "https"} or not hostname:
+        return ""
+    host = f"[{hostname}]" if ":" in hostname else hostname
+    netloc = host if port is None else f"{host}:{port}"
+    return urlunsplit((parts.scheme.casefold(), netloc, parts.path, "", ""))
+
+
 def _consume_head(response: Any, url: str) -> _HTTPObservation:
     return _HTTPObservation(status=_status(response), resolved_url=_resolved_url(response, url))
 
 
-def _consume_get(response: Any, url: str) -> _HTTPObservation:
+def _consume_get(response: Any, url: str, bound: int = MAX_RESPONSE_BYTES) -> _HTTPObservation:
     status = _status(response)
     resolved_url = _resolved_url(response, url)
     if status != 200:
         return _HTTPObservation(status=status, resolved_url=resolved_url)
-    decoded = decode_bounded_http_body(response, MAX_RESPONSE_BYTES)
+    decoded = decode_bounded_http_body(response, bound)
     return _HTTPObservation(
         status=status,
         resolved_url=resolved_url,
@@ -350,21 +417,22 @@ def _consume_get(response: Any, url: str) -> _HTTPObservation:
     )
 
 
-def _fetch_head(url: str, opener: Callable[..., Any]) -> _HTTPObservation:
-    return _request_observation(url, "HEAD", opener, _consume_head)
+def _fetch_head(url: str, opener: _ProbeSender, *, follow_redirects: bool) -> _HTTPObservation:
+    return _request_observation(url, "HEAD", opener, _consume_head, follow_redirects=follow_redirects)
 
 
-def _fetch_get(url: str, opener: Callable[..., Any]) -> _HTTPObservation:
-    return _request_observation(url, "GET", opener, _consume_get)
+def _fetch_get(url: str, opener: _ProbeSender, *, follow_redirects: bool) -> _HTTPObservation:
+    return _request_observation(url, "GET", opener, _consume_get, follow_redirects=follow_redirects)
 
 
-def _fetch_post(url: str, opener: Callable[..., Any], ranking_request: RankingRequest) -> _HTTPObservation:
+def _fetch_post(url: str, opener: _ProbeSender, ranking_request: RankingRequest) -> _HTTPObservation:
     """Issue one bounded declared form POST page for a ranking route.
 
     Each page is requested once. There is no HEAD request, retry, or method
     fallback.
     """
-    return _request_observation(url, "POST", opener, _consume_get, ranking_request)
+    # A declared form route follows its redirects, as it always has.
+    return _request_observation(url, "POST", opener, _consume_get, ranking_request, follow_redirects=True)
 
 
 def valid_http_url(value: Any) -> bool:
@@ -426,6 +494,28 @@ _DIAGNOSTIC_SENSITIVE_RE = re.compile(
     r"(?:isbn|ean|identifier|barcode|sku|sales?|units?|price|pre[cç]o|vendas?|r\$|€)", flags=re.IGNORECASE
 )
 _DIAGNOSTIC_ISBN_RE = re.compile(r"(?<![\dXx])(?:97[89](?:[-\s.]?\d){10}|\d(?:[-\s.]?\d){8}[-\s.]?[\dXx])(?![\dXx])")
+
+
+def _retained_contract_metadata(metadata: Mapping[str, Any]) -> dict[str, Any]:
+    """Return the declared contract metadata in the spelling the scaffold compares against."""
+    from autoscout.award_list import ROW_FIELDS_FIELD
+    from autoscout.award_list import normalized_row_fields
+
+    retained = dict(metadata)
+    if ROW_FIELDS_FIELD in retained:
+        retained[ROW_FIELDS_FIELD] = normalized_row_fields(retained[ROW_FIELDS_FIELD])
+    return retained
+
+
+def _contract_metadata_value_is_bounded(value: object) -> bool:
+    """Say whether one declared contract value has a shape the probe retains.
+
+    An object is allowed only as names to strings, such as the award-list
+    ``award_row_fields`` declaration (Issue #1279).
+    """
+    if isinstance(value, Mapping):
+        return all(isinstance(key, str) and isinstance(item, str) for key, item in value.items())
+    return isinstance(value, bool) or isinstance(value, str | int | list)
 
 
 def _safe_diagnostic_text(value: object, *, allow_rank: bool = False) -> str:
@@ -793,7 +883,9 @@ def _result(
     get: _HTTPObservation | None = None,
     prior: Mapping[str, Any] | None = None,
     method: str = "GET",
+    requests: Sequence[_HTTPObservation] | None = None,
 ) -> dict[str, Any]:
+    """The probe result; *requests*, when given, are the requests sent in order, for a refusal's diagnostics."""
     evidence = _http_evidence(head, get, method)
     result: dict[str, Any] = {
         "url": candidate.url,
@@ -838,14 +930,137 @@ def _result(
         result["visible_title_selector"] = candidate.visible_title_selector
     if candidate.entry_scope_selector:
         result["entry_scope_selector"] = candidate.entry_scope_selector
+    refusal = _client_refusal(head, get, requests)
+    if refusal is not None:
+        result["client_refusal"] = refusal
     return result
 
 
-def _probe_one(
+def _client_refusal(
+    head: _HTTPObservation, get: _HTTPObservation | None, sent: Sequence[_HTTPObservation] | None = None
+) -> dict[str, Any] | None:
+    """The client stack of a probe the site refused with HTTP 401, 403 or 429 (#1247); ``None`` otherwise.
+
+    The requests are the HEAD (absent on a declared POST route) and then the
+    GET or POST. The refusal is on the first request when no request before
+    it got an HTTP status other than a refusal: a HEAD that timed out or lost
+    its connection got nothing through. A contract that sends other requests
+    passes them as *sent*, in the order it sent them. It is a run diagnostic,
+    so it stays out of the ledger.
+
+    A refused HEAD followed by a GET that was not refused is no refusal of
+    the client (#1338): a GET 200 carries none, and any other GET outcome
+    gets a hint that names what the GET returned instead of the TLS cause.
+    """
+    requests = (
+        list(sent) if sent is not None else [observation for observation in (head, get) if observation is not None]
+    )
+    refused = next((index for index, item in enumerate(requests) if item.status in REFUSAL_HTTP_STATUSES), None)
+    if refused is None:
+        return None
+    if sent is None and get is not None and get.status not in REFUSAL_HTTP_STATUSES:
+        # Only the HEAD was refused: the GET that followed it judged the source.
+        if get.status == 200:
+            return None
+        refusal = refusal_debug(first_request=True)
+        refusal["hint"] = _head_only_refusal_hint(head, get)
+        return refusal
+    got_through = any(
+        item.status is not None and item.status not in REFUSAL_HTTP_STATUSES for item in requests[:refused]
+    )
+    refusal = refusal_debug(first_request=not got_through)
+    if refusal[FIRST_REQUEST_FIELD]:
+        refusal["hint"] = FIRST_REQUEST_REFUSAL_HINT
+    return refusal
+
+
+def _head_only_refusal_hint(head: _HTTPObservation, get: _HTTPObservation) -> str:
+    """Name a refused HEAD and what the GET after it returned, never a TLS cause (#1338)."""
+    answer = f"returned HTTP {get.status}" if get.status is not None else "got no HTTP status"
+    return f"only the HEAD was refused (HTTP {head.status}); the GET was tried and {answer}"
+
+
+def _probe_json_book_list(
     candidate: SourceCandidate,
-    opener: Callable[..., Any],
+    opener: _ProbeSender,
 ) -> tuple[dict[str, Any], _ProbeCapture | None]:
-    """Probe one candidate and return its result and bounded accepted evidence."""
+    """Probe a JSON book list: its index and, when declared, its detail file; never the page (Issue #1337).
+
+    The page a reader opens is the source URL and every book's evidence URL,
+    but the list is in the declared JSON files, so only they are requested,
+    the declared delay apart. A redirect is not followed: it is a wrong
+    target, never a second request. A refused request keeps its status and
+    its place in the request order, so the report says whether the site
+    refused the first request (#1247).
+    """
+    from autoscout import json_book_list
+
+    source = {**candidate.metadata, "url": candidate.url, "contract_family": candidate.contract_family}
+    empty_head = _HTTPObservation()
+    requests: list[_HTTPObservation] = []
+    # The source's own response bound, as the live capture reads it, not the shared probe bound.
+    bound = json_book_list.max_response_bytes(source)
+
+    def consume(response: Any, url: str) -> _HTTPObservation:
+        return _consume_get(response, url, bound)
+
+    def fetch_json(target: str) -> dict[str, Any]:
+        # Neither file request follows a redirect.
+        observed = _request_observation(target, "GET", opener, consume, follow_redirects=False)
+        requests.append(observed)
+        return {
+            "status": observed.status,
+            "resolved_url": observed.resolved_url,
+            "body": observed.body,
+            "truncated": observed.truncated or bool(observed.decode_failure) or bool(observed.error),
+        }
+
+    try:
+        if candidate.reference_date is None:
+            raise json_book_list.JsonBookListError(
+                "json_book_list_evidence_identity", "JSON book list probe needs a date"
+            )
+        bundle = json_book_list.capture(source, candidate.reference_date, fetch_json)
+        page = json_book_list.page_data(bundle, source)
+        verdict = json_book_list.feasibility(page, source)
+    except json_book_list.JsonBookListError as exc:
+        verdict = _verdict(OUTCOME_REJECT, exc.reason_code, str(exc))
+        last = requests[-1] if requests else None
+        return _result(candidate, verdict, head=empty_head, get=last, requests=requests), None
+    observed_bytes = bundle["index"]["body_bytes"] + bundle.get("detail", {}).get("body_bytes", 0)
+    result = _result(
+        candidate,
+        verdict,
+        head=empty_head,
+        get=_HTTPObservation(status=200, resolved_url=bundle["index"]["url"], body_bytes=observed_bytes),
+        requests=requests,
+    )
+    return result, (_ProbeCapture(RankingPageEvidence(), page) if verdict.accepted else None)
+
+
+def _probe_one(candidate: SourceCandidate) -> tuple[dict[str, Any], _ProbeCapture | None]:
+    """Probe one candidate and return its result and bounded accepted evidence.
+
+    A request the Web Door refuses rejects the candidate with
+    ``web_door_refused``, naming the door's reason code and Host Policy
+    entry, unless its contract names the refusal itself (Issue #1389).
+    Every request of the candidate goes through the Web Door with one run
+    token (``_ProbeSender``, #1393).
+    """
+    try:
+        return _probe_candidate(candidate, _ProbeSender())
+    except web_door.WebDoorRefusal as refusal:
+        reason = f"the Web Door refused a request: {refusal.describe()}"
+        return _result(
+            candidate, _verdict(OUTCOME_REJECT, REASON_WEB_DOOR_REFUSED, reason), head=_HTTPObservation()
+        ), None
+
+
+def _probe_candidate(
+    candidate: SourceCandidate,
+    opener: _ProbeSender,
+) -> tuple[dict[str, Any], _ProbeCapture | None]:
+    """Probe one candidate by its contract family; a Web Door refusal is left to ``_probe_one``."""
     empty_head = _HTTPObservation()
     if not valid_http_url(candidate.url):
         verdict = _verdict(OUTCOME_REJECT, REASON_INVALID_URL, "URL is not a valid HTTP or HTTPS URL")
@@ -860,7 +1075,7 @@ def _probe_one(
         source = {**candidate.metadata, "url": candidate.url, "contract_family": candidate.contract_family}
 
         def fetch_json(target: str) -> dict[str, Any]:
-            observed = _request_observation(target, "GET", opener, _consume_get)
+            observed = _request_observation(target, "GET", opener, _consume_get, follow_redirects=True)
             return {
                 "status": observed.status,
                 "resolved_url": observed.resolved_url,
@@ -897,7 +1112,7 @@ def _probe_one(
         source = {**candidate.metadata, "url": candidate.url, "contract_family": candidate.contract_family}
 
         def fetch_text(target: str) -> dict[str, Any]:
-            observed = _request_observation(target, "GET", opener, _consume_get)
+            observed = _request_observation(target, "GET", opener, _consume_get, follow_redirects=True)
             return {
                 "status": observed.status,
                 "resolved_url": observed.resolved_url,
@@ -929,7 +1144,7 @@ def _probe_one(
                     decode_failure=streamed.decode_failure,
                 )
 
-            observed = _request_observation(target, "GET", opener, consume_streamed)
+            observed = _request_observation(target, "GET", opener, consume_streamed, follow_redirects=True)
             # A request that failed part-way fed the scan only part of the page.
             return {
                 "status": observed.status,
@@ -967,7 +1182,7 @@ def _probe_one(
         source = {**candidate.metadata, "url": candidate.url, "contract_family": candidate.contract_family}
 
         def fetch_page(target: str) -> dict[str, Any]:
-            observed = _request_observation(target, "GET", opener, _consume_get)
+            observed = _request_observation(target, "GET", opener, _consume_get, follow_redirects=True)
             return {
                 "status": observed.status,
                 "resolved_url": observed.resolved_url,
@@ -1001,12 +1216,11 @@ def _probe_one(
 
         source = {**candidate.metadata, "url": candidate.url, "contract_family": candidate.contract_family}
 
-        # The default transport follows redirects, which would send a second request with no delay
-        # before it, to a URL this contract never chose. An injected transport is a test's.
-        listing_opener = kirkus_listing.open_without_redirect if opener is urlopen else opener
-
+        # The pass admits each request through the Web Door and the request opens with that admission,
+        # following no redirect: a followed one is a second request with no delay before it, to a URL
+        # this contract never chose.
         def fetch_listing(target: str) -> dict[str, Any]:
-            observed = _request_observation(target, "GET", listing_opener, _consume_get)
+            observed = _request_observation(target, "GET", opener, _consume_get, follow_redirects=False)
             return {
                 "status": observed.status,
                 "resolved_url": observed.resolved_url,
@@ -1039,6 +1253,9 @@ def _probe_one(
         except kirkus_listing.KirkusError as exc:
             return _result(candidate, _verdict(OUTCOME_REJECT, exc.reason_code, str(exc)), head=empty_head), None
 
+    if candidate.contract_family == "json-book-list":
+        return _probe_json_book_list(candidate, opener)
+
     http_source = {
         **candidate.metadata,
         "metadata_ranking_table": candidate.contract_family == "ranking-table",
@@ -1054,6 +1271,82 @@ def _probe_one(
             verdict = _verdict(OUTCOME_REJECT, REASON_REQUEST_FAILED, f"ranking declaration is invalid: {error}")
             return _result(candidate, verdict, head=empty_head), None
 
+    # The declaration was validated before any request (run_source_candidate_probe).
+    list_run, _list_run_error = _declared_probe_list_run(candidate)
+    if list_run is None:
+        return _probe_http(candidate, opener, http_source, None)
+    # A declared run takes its host before its first request, the HEAD, and keeps it to the stop page,
+    # each request admitted by the Web Door and following no redirect: a followed one would be a second
+    # request with no pause before it (Issue #1316). The run's token is the sender's, so the candidate's
+    # other requests under the lease (an identity page) are the run's own.
+    paced = _PacedProbeRun(run=list_run, owner=opener.owner, opener=opener)
+    with web_door.lease(candidate.url, list_run.delay_seconds, owner=paced.owner, wait=_probe_pause):
+        return _probe_http(candidate, opener, http_source, paced)
+
+
+def _probe_pause(seconds: float) -> None:
+    # Looked up at call time, so a test that replaces ``list_page_run.default_pause`` is honoured.
+    list_page_run.default_pause(seconds)
+
+
+@dataclass(frozen=True)
+class _PacedProbeRun:
+    """A declared page run the probe reads under its host lease, with the sender of its admitted requests."""
+
+    run: list_page_run.ListPageRun
+    owner: object
+    opener: _ProbeSender
+
+    def observe(self, fetch: Callable[..., _HTTPObservation], url: str) -> _HTTPObservation:
+        """Send one request of the run, admitted by the Web Door, following no redirect."""
+        with web_door.admit(url, self.run.delay_seconds, owner=self.owner, wait=_probe_pause):
+            return fetch(url, self.opener, follow_redirects=False)
+
+
+def _redirect_refusal(
+    candidate: SourceCandidate, head: _HTTPObservation, get: _HTTPObservation | None = None
+) -> dict[str, Any] | None:
+    """Refuse page 1 of a declared run when its last request answered a redirect: a wrong target, never followed."""
+    observed = head if get is None else get
+    if observed.status is None or not 300 <= observed.status <= 399:
+        return None
+    verdict = _verdict(
+        OUTCOME_REJECT,
+        list_page_run.FAILURE_WRONG_TARGET,
+        f"List page 1 answered a redirect (HTTP {observed.status})",
+    )
+    return _result(candidate, verdict, head=head, get=get)
+
+
+def _answered_redirect(
+    candidate: SourceCandidate, head: _HTTPObservation, get: _HTTPObservation | None = None
+) -> dict[str, Any] | None:
+    """Reject a HEAD or GET that answered a redirect, naming its target; the operator probes that URL instead."""
+    observed, method = (head, "HEAD") if get is None else (get, "GET")
+    if observed.status is None or not 300 <= observed.status <= 399:
+        return None
+    verdict = _verdict(
+        OUTCOME_REJECT,
+        REASON_HEAD_REDIRECT if get is None else REASON_GET_REDIRECT,
+        f"{method} answered a redirect (HTTP {observed.status}) to "
+        f"{observed.location or 'no readable Location'}; probe that URL instead",
+    )
+    return _result(candidate, verdict, head=head, get=get)
+
+
+def _probe_http(
+    candidate: SourceCandidate,
+    opener: _ProbeSender,
+    http_source: dict[str, Any],
+    paced: _PacedProbeRun | None,
+) -> tuple[dict[str, Any], _ProbeCapture | None]:
+    """Probe one candidate over plain HTTP: HEAD, GET and, for a declared page run, its later pages."""
+    list_run = paced.run if paced is not None else None
+
+    def observe(fetch: Callable[..., _HTTPObservation], url: str) -> _HTTPObservation:
+        # Neither the HEAD nor the GET follows a redirect, paced or not.
+        return fetch(url, opener, follow_redirects=False) if paced is None else paced.observe(fetch, url)
+
     ranking_request = ranking_request_from_source(candidate.metadata)
     if ranking_request.is_post:
         # A declared form route answers only its own POST. A HEAD preflight
@@ -1062,7 +1355,15 @@ def _probe_one(
         return _probe_declared_request(candidate, opener, ranking_request)
 
     allow_head_404 = declared_head_404_fallback(http_source)
-    head = _fetch_head(candidate.url, opener)
+    # Neither the HEAD nor the GET follows a redirect (#1316, #1338): a
+    # followed request reports its target's status as the candidate's, and
+    # a followed GET is a second GET. Without a declared run they go through
+    # the Web Door with the candidate's token (a run's are admitted, ``paced``).
+    head = observe(_fetch_head, candidate.url)
+    if paced is not None and (refused := _redirect_refusal(candidate, head)) is not None:
+        return refused, None
+    if (refused := _answered_redirect(candidate, head)) is not None:
+        return refused, None
     if head.error and head.status is None:
         verdict = _verdict(OUTCOME_REJECT, REASON_HEAD_REQUEST_FAILED, f"HEAD request failed: {head.error}")
         return _result(candidate, verdict, head=head), None
@@ -1083,7 +1384,15 @@ def _probe_one(
             raise ValueError("HEAD status policy returned no verdict for a denied response")
         return _result(candidate, head_verdict, head=head), None
 
-    get = _fetch_get(candidate.url, opener)
+    if list_run is not None:
+        # A declared run honours its delay between every two requests, the HEAD included (Issue #1306).
+        list_page_run.default_pause(list_run.delay_seconds)
+    # A 3xx is the GET's own answer, after a HEAD answered 200 or refused (#1338).
+    get = observe(_fetch_get, candidate.url)
+    if paced is not None and (refused := _redirect_refusal(candidate, head, get)) is not None:
+        return refused, None
+    if (refused := _answered_redirect(candidate, head, get)) is not None:
+        return refused, None
     if get.decode_failure:
         verdict = _verdict(
             OUTCOME_REJECT,
@@ -1113,7 +1422,7 @@ def _probe_one(
     if identity_error:
         verdict = _verdict(OUTCOME_REJECT, REASON_IDENTITY_ROUTE, identity_error)
         return _result(candidate, verdict, head=head, get=get), None
-    return _evaluate_response(
+    result, accepted = _evaluate_response(
         candidate,
         replace(head),
         replace(get, body=unwrapped.html),
@@ -1122,6 +1431,132 @@ def _probe_one(
             head_status=head.status, body_status=get.status, allow_head_404=allow_head_404
         ),
     )
+    if paced is None or accepted is None:
+        return result, accepted
+    return _probe_list_page_run(candidate, paced, result, accepted, unwrapped.html, get.resolved_url or candidate.url)
+
+
+def _declared_probe_list_run(candidate: SourceCandidate) -> tuple[list_page_run.ListPageRun | None, str]:
+    """Return the candidate's declared exact-book-list page run and why it is unusable (Issue #1306).
+
+    A candidate without a contract family is probed as the generic linked
+    exact list, which onboarding writes as an exact-book-list source. The
+    probe needs no declared ``expected_page_heading``: it judges every later
+    page by the heading it detects on page 1, which onboarding writes.
+    """
+    if not list_page_run.list_page_run_declared(candidate.metadata):
+        return None, ""
+    source = list_page_run.onboarding_source(
+        {**candidate.metadata, "url": candidate.url, "contract_family": candidate.contract_family}
+    )
+    if candidate.entry_scope_selector:
+        source["entry_scope_selector"] = candidate.entry_scope_selector
+    try:
+        return list_page_run.ListPageRun.from_source(source, heading_required=False), ""
+    except list_page_run.ListPageRunError as exc:
+        return None, str(exc)
+
+
+def _probe_list_page_run(
+    candidate: SourceCandidate,
+    paced: _PacedProbeRun,
+    result: dict[str, Any],
+    capture: _ProbeCapture,
+    first_html: str,
+    first_resolved_url: str,
+) -> tuple[dict[str, Any], _ProbeCapture | None]:
+    """Walk the rest of an accepted page-1 run, the declared delay apart, and retain every page (Issue #1306).
+
+    The probe reads the same run a weekly capture reads and keeps pages 2..n
+    under ``list_pages`` in the accepted capture, with how the run ended, so
+    the replay fixture made from it holds every page. Every later page, the
+    one that ends the run included, must show the identity page 1 was
+    accepted with: the declared ``expected_page_heading``, or else the
+    heading the probe detected on page 1, which onboarding writes as it. A
+    run the stop rule refuses refuses the candidate with the run's own
+    reason; a later request the site refuses carries its status and the
+    client-stack diagnostics into the report, never into the ledger.
+    """
+    identity_source: dict[str, Any] = {
+        **candidate.metadata,
+        "url": candidate.url,
+        "contract_family": candidate.contract_family,
+        "expected_page_heading": str(candidate.metadata.get("expected_page_heading", "")).strip()
+        or str(result.get("detected_heading", "")).strip(),
+        "visible_title_selector": candidate.visible_title_selector
+        or str(candidate.metadata.get("visible_title_selector", "")),
+    }
+    if not identity_source["expected_page_heading"]:
+        refused = {
+            **result,
+            "outcome": OUTCOME_REJECT,
+            "reason_code": REASON_LIST_PAGE_RUN,
+            "reason": "a list page run needs a page heading on page 1 to judge every later page by",
+        }
+        return refused, None
+    run = paced.run
+    failed: dict[str, Any] = {}
+
+    def fetch_page(number: int, page_url: str) -> tuple[str, str]:
+        if number == 1:
+            return first_html, first_resolved_url
+        # Under the run's host lease, opened with the page's Web Door admission (Issue #1316).
+        observed = _fetch_get(page_url, paced.opener, follow_redirects=False)
+        failed.update({"page_number": number, "status": observed.status})
+        if observed.status is not None and 300 <= observed.status <= 399:
+            raise list_page_run.ListPageRunError(
+                list_page_run.FAILURE_WRONG_TARGET, f"List page {number} answered a redirect (HTTP {observed.status})"
+            )
+        if observed.truncated:
+            raise list_page_run.ListPageRunError(
+                REASON_RESPONSE_TOO_LARGE, f"List page {number} exceeded the {MAX_RESPONSE_BYTES}-byte capture limit"
+            )
+        if observed.decode_failure:
+            raise list_page_run.ListPageRunError(
+                list_page_run.FAILURE_FETCH, f"List page {number} response decoding failed: {observed.decode_failure}"
+            )
+        if observed.error or observed.status != 200:
+            failure = observed.error or f"HTTP {observed.status}"
+            raise list_page_run.ListPageRunError(list_page_run.FAILURE_FETCH, f"List page {number} failed: {failure}")
+        failed.clear()
+        return observed.body, observed.resolved_url or page_url
+
+    def check_page(number: int, page_url: str, html: str) -> None:
+        if number == 1:
+            return
+        shape_error = validate_page_shape(identity_source, {"source_page": page_url, "html": html})
+        if shape_error:
+            raise list_page_run.ListPageRunError(
+                list_page_run.FAILURE_PAGE_IDENTITY, f"List page {number}: {shape_error}"
+            )
+
+    try:
+        pages, end = list_page_run.collect_list_page_run(run, fetch_page, check_page=check_page, owner=paced.owner)
+    except list_page_run.ListPageRunError as exc:
+        outcome = OUTCOME_DEFER if exc.reason_code == REASON_RESPONSE_TOO_LARGE else OUTCOME_REJECT
+        refused = {**result, "outcome": outcome, "reason_code": exc.reason_code, "reason": str(exc)}
+        if failed:
+            refused["list_page_failure"] = dict(failed)
+            if failed["status"] in REFUSAL_HTTP_STATUSES:
+                # Page 1 answered 200 first, so this refusal is never on the first request (#1247).
+                refused["client_refusal"] = refusal_debug(first_request=False)
+        return refused, None
+    retained = [
+        {
+            "page_number": page.page_number,
+            "source_page": page.source_page,
+            "html": RankingPageEvidence(rows_html=page.html)
+            .sanitized(rows_max_bytes=MAX_RESPONSE_BYTES, identity_max_bytes=MAX_RESPONSE_BYTES)
+            .rows_html,
+        }
+        for page in pages[1:]
+    ]
+    structured = {
+        **(capture.structured or {}),
+        list_page_run.LIST_PAGES_CAPTURE_FIELD: retained,
+        list_page_run.LIST_PAGE_RUN_END_FIELD: end.to_mapping(),
+    }
+    return {**result, "list_page_count": len(pages)}, replace(capture, structured=structured)
 
 
 def _evaluate_response(
@@ -1207,7 +1642,7 @@ def _evaluate_response(
 
 def _probe_declared_request(
     candidate: SourceCandidate,
-    opener: Callable[..., Any],
+    opener: _ProbeSender,
     ranking_request: RankingRequest,
 ) -> tuple[dict[str, Any], _ProbeCapture | None]:
     """Probe one candidate through its declared form POST route.
@@ -1286,7 +1721,7 @@ def _paging_failure_message(failure_kind: str, page_number: int, max_pages: int,
 
 def _collect_declared_pages(
     candidate: SourceCandidate,
-    opener: Callable[..., Any],
+    opener: _ProbeSender,
     ranking_request: RankingRequest,
     first_page: _HTTPObservation,
     first: UnwrappedResponse,
@@ -1361,7 +1796,7 @@ def _collect_declared_pages(
 
 def _verify_declared_identity(
     candidate: SourceCandidate,
-    opener: Callable[..., Any],
+    opener: _ProbeSender,
     envelope: Mapping[str, Any],
 ) -> tuple[str, str]:
     """Return the declared identity page capture and the reason it failed.
@@ -1378,7 +1813,8 @@ def _verify_declared_identity(
         return "", resolve_error
     if not valid_http_url(url):
         return "", f"resolved identity URL is not a valid HTTP or HTTPS URL: {url}"
-    observation = _fetch_get(url, opener)
+    # The identity page follows its redirects, as it always has; its resolved URL is checked below.
+    observation = _fetch_get(url, opener, follow_redirects=True)
     if observation.decode_failure:
         return "", f"identity page {url} response decoding failed: {observation.decode_failure}"
     if observation.error:
@@ -1553,9 +1989,10 @@ def _validate_ledger_entry(item: Any, version: int, *, allow_history: bool = Tru
         if any(not isinstance(key, str) for key in metadata):
             raise SourceCandidateLedgerError("ledger entry contract_metadata keys must be strings")
         for _key, value in metadata.items():
-            if not (isinstance(value, bool) or isinstance(value, str | int | list)):
+            if not _contract_metadata_value_is_bounded(value):
                 raise SourceCandidateLedgerError(
-                    "ledger entry contract_metadata values must be strings, integers, booleans, or lists"
+                    "ledger entry contract_metadata values must be strings, integers, booleans, lists, "
+                    "or objects of strings"
                 )
             if isinstance(value, list) and any(not isinstance(item, str) for item in value):
                 raise SourceCandidateLedgerError("ledger entry contract_metadata lists must contain strings")
@@ -2213,7 +2650,6 @@ def run_source_candidate_probe(
     keep_captures: Path | None = None,
     ledger_path: Path | None = None,
     feasibility_dir: Path | None = None,
-    opener: Callable[..., Any] | None = None,
     re_probe: bool = False,
 ) -> tuple[dict[str, Any], int]:
     """Probe every URL and return the structured report and exact exit code.
@@ -2268,8 +2704,11 @@ def run_source_candidate_probe(
         if not isinstance(metadata, Mapping):
             raise ValueError(f"contract metadata {index + 1} must be an object")
         for key, value in metadata.items():
-            if not isinstance(key, str) or not (isinstance(value, bool) or isinstance(value, str | int | list)):
-                raise ValueError(f"contract metadata {index + 1} values must be strings, integers, booleans, or lists")
+            if not isinstance(key, str) or not _contract_metadata_value_is_bounded(value):
+                raise ValueError(
+                    f"contract metadata {index + 1} values must be strings, integers, booleans, lists, "
+                    "or objects of strings"
+                )
             if isinstance(value, list) and any(not isinstance(item, str) for item in value):
                 raise ValueError(f"contract metadata {index + 1} lists must contain strings")
 
@@ -2284,7 +2723,7 @@ def run_source_candidate_probe(
             entry_scope_selector=_candidate_values(entry_scope_selectors, index),
             contract_family=_candidate_values(contract_families, index).casefold(),
             reference_date=probe_date,
-            metadata=dict(contract_metadata[index]) if index < len(contract_metadata) else {},
+            metadata=_retained_contract_metadata(contract_metadata[index]) if index < len(contract_metadata) else {},
         )
         for index, raw_url in enumerate(urls)
     ]
@@ -2296,17 +2735,36 @@ def run_source_candidate_probe(
                 "metadata_ranking_table": True,
                 "url": candidate.url,
                 "visible_title_selector": candidate.visible_title_selector,
-                "entry_scope_selector": candidate.entry_scope_selector,
+                "entry_scope_selector": candidate.entry_scope_selector
+                or str(candidate.metadata.get("entry_scope_selector", "")),
             }
             ranking_error = validate_ranking_contract_metadata(metadata)
             if ranking_error:
                 raise ValueError(f"contract metadata {index + 1}: {ranking_error}")
+        contributor_error = foreign_ranking_contributor_error(
+            {**dict(candidate.metadata), "contract_family": candidate.contract_family or "generic"}
+        )
+        if contributor_error:
+            raise ValueError(f"contract metadata {index + 1}: {contributor_error}")
         if candidate.contract_family == "award-list":
             from autoscout.award_list import page_declaration_error
 
             award_list_error = page_declaration_error(candidate.metadata)
             if award_list_error:
                 raise ValueError(f"contract metadata {index + 1}: {award_list_error}")
+        if candidate.contract_family == "json-book-list":
+            from autoscout.json_book_list import JsonBookListError
+            from autoscout.json_book_list import validate_declaration as validate_json_book_list_declaration
+
+            # Issue #1337: a declaration the capture would refuse is refused before any request.
+            try:
+                validate_json_book_list_declaration({**candidate.metadata, "url": candidate.url})
+            except JsonBookListError as exc:
+                raise ValueError(f"contract metadata {index + 1}: {exc}") from exc
+        # Issue #1306: a page run onboarding would refuse is refused before any family's request.
+        _list_run, list_run_error = _declared_probe_list_run(candidate)
+        if list_run_error:
+            raise ValueError(f"contract metadata {index + 1}: list page run declaration is invalid: {list_run_error}")
 
     ledger_file = ledger_path or DEFAULT_LEDGER_PATH
     ledger_destinations = _validate_ledger_targets(ledger_file)
@@ -2321,7 +2779,6 @@ def run_source_candidate_probe(
     ledger = _load_ledger(ledger_destinations[0])
     _repair_ledger_markdown(ledger_destinations, ledger)
     probe_date_text = probe_date.isoformat()
-    network = opener or urlopen
     results: list[dict[str, Any]] = []
     new_records: dict[str, dict[str, Any]] = {}
     bodies: list[tuple[SourceCandidate, dict[str, Any], _ProbeCapture]] = []
@@ -2336,7 +2793,7 @@ def run_source_candidate_probe(
             if date.fromisoformat(str(durable_prior["probe_date"])) > probe_date:
                 raise SourceCandidateLedgerError("re-probe date is earlier than the current ledger verdict")
             try:
-                result, body = _probe_one(candidate, network)
+                result, body = _probe_one(candidate)
             except Exception as exc:
                 result = _result(
                     candidate,
@@ -2365,7 +2822,7 @@ def run_source_candidate_probe(
             result = _already_evaluated_result(candidate, durable_prior)
         else:
             try:
-                result, body = _probe_one(candidate, network)
+                result, body = _probe_one(candidate)
             except Exception as exc:
                 result = _result(
                     candidate,
@@ -2432,7 +2889,6 @@ def probe_source_candidates(
     keep_captures: Path | None = None,
     ledger_path: Path | None = None,
     feasibility_dir: Path | None = None,
-    opener: Callable[..., Any] | None = None,
     re_probe: bool = False,
 ) -> int:
     """Print one JSON report for a batch and return its contract exit code."""
@@ -2449,7 +2905,6 @@ def probe_source_candidates(
             keep_captures=keep_captures,
             ledger_path=ledger_path,
             feasibility_dir=feasibility_dir,
-            opener=opener,
             re_probe=re_probe,
         )
     except (OSError, SourceCandidateLedgerError, ValueError) as exc:

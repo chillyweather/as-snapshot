@@ -5,6 +5,8 @@ import http.cookiejar
 import json
 import re
 from collections.abc import Callable
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from enum import StrEnum
 from functools import partial
@@ -15,10 +17,12 @@ from urllib.error import URLError
 from urllib.parse import urlencode
 from urllib.parse import urljoin
 from urllib.request import HTTPCookieProcessor
+from urllib.request import HTTPRedirectHandler
 from urllib.request import Request
-from urllib.request import build_opener
-from urllib.request import urlopen
 
+from autoscout import elapsed_time
+from autoscout import web_door
+from autoscout.door_decisions import RefusalOfTheMoment
 from autoscout.identity import normalize_identity_text
 from autoscout.json_io import read_json
 from autoscout.json_io import write_json
@@ -1030,10 +1034,119 @@ def recorded_litres_field_present(record: dict[str, Any], field: str) -> bool:
     return bool(str(record.get(field, "")).strip())
 
 
+# ── Requests through the Web Door (#1394) ──────────────────────────────────
+
+# The State Library's own pause between two lookups, which the Russian-edition
+# completion has kept since #1181. Its Host Policy entry (``rsl``) asks none,
+# so every lookup declares it to the Web Door: the token page of a lookup waits
+# it after the previous lookup to the State Library, whoever sent it; the
+# search that follows in the same session waits nothing more.
+RSL_LOOKUP_DELAY_SECONDS = 1.0
+
+
+class LookupWaitRefused(URLError, RefusalOfTheMoment):
+    """The Web Door's wait before a Russian-edition lookup request does not fit in the request's timeout (#1394).
+
+    A ``URLError``, so the lookup fails by name as a request that timed out
+    would, with nothing sent for it. A refusal of the moment (#1422): a taped
+    night records it and its replay gives it back.
+    """
+
+
+class _RequestTime:
+    """One request's time: the Web Door's waits for it and its socket timeout share the request's *timeout*."""
+
+    def __init__(self, timeout: float) -> None:
+        self.timeout = float(timeout)
+        self.waited = 0.0
+
+    def wait(self, seconds: float) -> None:
+        """Wait *seconds* for the door; refuse, with nothing more sent, a wait that leaves no time for the request."""
+        seconds = max(0.0, float(seconds))
+        if self.waited + seconds >= self.timeout:
+            raise LookupWaitRefused(
+                f"the Web Door's wait of {self.waited + seconds:.1f} s does not fit in the {self.timeout:g} s timeout"
+            )
+        self.waited += seconds
+        elapsed_time.sleep(seconds)
+
+    def left(self) -> float:
+        """The socket timeout after the waits so far."""
+        return self.timeout - self.waited
+
+
+@contextmanager
+def door_response(
+    request: Request,
+    timeout: float,
+    *,
+    delay_seconds: float = 0.0,
+    owner: object | None = None,
+    handlers: web_door.Handlers = (),
+) -> Iterator[Any]:
+    """Send *request* through the Web Door and yield its response, closed when the block ends.
+
+    The door keeps the Host Policy entry's pause, or *delay_seconds* when the
+    caller declares more, since the previous request to the entry, whoever
+    sent it. Its waits come out of *timeout*: a wait that would use it up
+    raises :class:`LookupWaitRefused` with nothing sent, and the socket
+    timeout is what is left after them. Redirects are followed as urllib
+    follows them, each hop checked by the door and opened with the time left;
+    a hop inside an entry with a pause waits it (#1421). A refusal by the door
+    raises its ``WebDoorRefusal``, a ``URLError``; a ``URLError`` raised before
+    anything was sent for the request is marked so (:func:`nothing_sent`).
+    The request counts as finished when the block ends, so a caller reads
+    the body inside it.
+    """
+    time = _RequestTime(timeout)
+    redirects = web_door.bounded_redirects(HTTPRedirectHandler.max_redirections, hop_timeout=time.left)
+    admission: web_door.Admission | None = None
+    try:
+        with web_door.admit(
+            request.full_url, delay_seconds, owner=owner if owner is not None else object(), wait=time.wait
+        ) as admission:
+            with admission.open(request, timeout=time.left(), redirects=redirects, handlers=handlers) as response:
+                yield response
+    except URLError as exc:
+        if admission is None or admission.sent == 0:
+            setattr(exc, _NOTHING_SENT, True)
+        raise
+
+
+_NOTHING_SENT = "_autoscout_nothing_sent"
+
+
+def nothing_sent(exc: BaseException) -> bool:
+    """Whether *exc*, raised by :func:`door_response`, came before anything was sent for the request (#1394)."""
+    return getattr(exc, _NOTHING_SENT, False) is True
+
+
+class UnsentReason(str):
+    """The failure reason of a State Library lookup for which nothing was sent (#1394).
+
+    The Web Door refused its first request, or the door's wait for it did not
+    fit in its timeout. Still a failure: never an empty answer.
+    """
+
+    __slots__ = ()
+
+
+def _decoded(response: Any, limit: int) -> str:
+    body = response.read(limit)
+    return str(body.decode(response.headers.get_content_charset() or "utf-8", errors="replace"))
+
+
 # ── Source-specific: RSL live search (unique AJAX+CSRF mechanism) ──────────
 
 
 def rsl_live_search_response(check: dict[str, Any], query: str) -> tuple[str, str]:
+    """One State Library lookup: its search page for the session's cookie and token, then the search.
+
+    Both requests go through the Web Door, the session's cookie jar handed to
+    each (and to each redirect hop) as its ``HTTPCookieProcessor``. The token
+    page declares :data:`RSL_LOOKUP_DELAY_SECONDS`; the search, the same
+    lookup's second request, declares none.
+    """
     base_url = str(check.get("url") or "https://search.rsl.ru/").strip()
     timeout = float(check.get("timeout_seconds", 10))
     # The Russian-edition completion pass (#1181) names itself; every other caller keeps this name.
@@ -1042,19 +1155,19 @@ def rsl_live_search_response(check: dict[str, Any], query: str) -> tuple[str, st
     if root_url.endswith("/ru"):
         root_url = root_url[:-3]
     cookie_jar = http.cookiejar.CookieJar()
-    opener = build_opener(HTTPCookieProcessor(cookie_jar))
+    session = object()
+    # Whether the lookup's first request is still to go out: a lookup with nothing sent fails as unsent (#1394).
+    first = True
     try:
-        bootstrap = opener.open(
-            Request(
-                f"{root_url}/ru/search",
-                headers={"User-Agent": user_agent},
-            ),
-            timeout=timeout,
-        )
-        bootstrap_text = bootstrap.read(300_000).decode(
-            bootstrap.headers.get_content_charset() or "utf-8",
-            errors="replace",
-        )
+        with door_response(
+            Request(f"{root_url}/ru/search", headers={"User-Agent": user_agent}),
+            timeout,
+            delay_seconds=RSL_LOOKUP_DELAY_SECONDS,
+            owner=session,
+            handlers=(HTTPCookieProcessor(cookie_jar),),
+        ) as bootstrap:
+            bootstrap_text = _decoded(bootstrap, 300_000)
+        first = False
         csrf = csrf_token(bootstrap_text)
         data = urlencode({"SearchFilterForm[search]": query}).encode()
         request = Request(
@@ -1066,9 +1179,8 @@ def rsl_live_search_response(check: dict[str, Any], query: str) -> tuple[str, st
                 "X-CSRF-Token": csrf,
             },
         )
-        with opener.open(request, timeout=timeout) as response:
-            body = response.read(500_000)
-            text = body.decode(response.headers.get_content_charset() or "utf-8", errors="replace")
+        with door_response(request, timeout, owner=session, handlers=(HTTPCookieProcessor(cookie_jar),)) as response:
+            text = _decoded(response, 500_000)
     except TimeoutError:
         return "", "RSL live check failed: request timed out"
     except HTTPError as exc:
@@ -1076,7 +1188,8 @@ def rsl_live_search_response(check: dict[str, Any], query: str) -> tuple[str, st
             return "", f"RSL live check blocked by HTTP {exc.code}"
         return "", f"RSL live check failed: HTTP {exc.code}"
     except URLError as exc:
-        return "", f"RSL live check failed: {exc.reason}"
+        reason = f"RSL live check failed: {exc.reason}"
+        return "", UnsentReason(reason) if first and nothing_sent(exc) else reason
     return text, _blocked_response_reason(_RSL_SPEC, text)
 
 
@@ -1099,9 +1212,8 @@ def _retailer_live_search_response(spec: _SourceSpec, check: dict[str, Any], que
                 "Accept": "text/html,application/json",
             },
         )
-        with urlopen(request, timeout=timeout) as response:
-            body = response.read(500_000)
-            text = body.decode(response.headers.get_content_charset() or "utf-8", errors="replace")
+        with door_response(request, timeout) as response:
+            text = _decoded(response, 500_000)
     except TimeoutError:
         return "", f"{spec.name} live check failed: request timed out"
     except HTTPError as exc:

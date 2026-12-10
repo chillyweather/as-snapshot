@@ -1,4 +1,5 @@
-"""Candidate identity commands: merge-candidate-identity, probable-duplicates, resolve-review-rows, migrate-candidate-history."""
+"""Candidate identity commands: merge-candidate-identity, probable-duplicates, resolve-review-rows,
+migrate-candidate-history, number-books."""
 
 from __future__ import annotations
 
@@ -8,6 +9,7 @@ from pathlib import Path
 
 from autoscout.cli.common import CliCommand
 from autoscout.cli.common import SubParsers
+from autoscout.cli.common import _review_config
 from autoscout.identity_corrections import apply_identity_correction
 
 
@@ -193,6 +195,87 @@ def _migrate_candidate_history(
     return 0
 
 
+def _register_number_books(subparsers: SubParsers) -> None:
+    parser = subparsers.add_parser(
+        "number-books",
+        help=(
+            "Give every book of Candidate History its permanent number, oldest first (#1246). "
+            "A dry run unless --apply, which also renders the review."
+        ),
+    )
+    parser.add_argument("--state-dir", type=Path, default=Path("runs/current-weekly-pilot-russian"))
+    parser.add_argument(
+        "--output-dir", type=Path, default=None, help="Where the review is rendered (default: the state directory)."
+    )
+    parser.add_argument(
+        "--config",
+        type=Path,
+        help=(
+            "Weekly configuration the review is rendered with "
+            "(default: configs/current-weekly-pilot-live.json of this checkout when it exists)."
+        ),
+    )
+    parser.add_argument(
+        "--apply", action="store_true", help="Record the numbers in the identity alias table and render the review."
+    )
+
+
+def _handle_number_books(args: argparse.Namespace) -> int:
+    return _number_books(args.state_dir, args.apply, args.output_dir or args.state_dir, _review_config(args.config))
+
+
+# The exit code of an apply whose numbers are written but whose review could not be rendered.
+REVIEW_FAILED_EXIT_CODE = 3
+
+
+def _number_books(state_dir: Path, apply: bool, output_dir: Path, config_path: Path | None) -> int:
+    """Number the books that have none, by first-seen date then durable ID; print every number given.
+
+    The dry run reads only. An apply that gives numbers renders the review
+    with them, so the review never shows the old row positions while the
+    numbers already resolve; a second run gives nothing, writes nothing and
+    renders nothing.
+    """
+    from autoscout.book_numbers import number_books
+    from autoscout.review_rendering import render_review
+    from autoscout.state_store import Collection
+    from autoscout.state_store import open_state_store
+
+    try:
+        store = open_state_store(state_dir)
+        with store.transaction():
+            history = store.read(Collection.CANDIDATE_HISTORY)
+            if not isinstance(history, list):
+                raise ValueError("candidate-history must be a JSON list")
+            table = store.read(Collection.CANDIDATE_IDENTITY_ALIASES)
+            assignments = number_books(table, history, start=True)
+            if apply and assignments:
+                store.replace(Collection.CANDIDATE_IDENTITY_ALIASES, table)
+    except (OSError, ValueError, TypeError, json.JSONDecodeError) as exc:
+        print(f"error=book_numbering: {exc}")
+        return 1
+    print(f"book_numbering={'applied' if apply else 'dry-run'}")
+    print(f"books_numbered={len(assignments)}")
+    if assignments:
+        print(f"first_number={assignments[0].number}")
+        print(f"last_number={assignments[-1].number}")
+    for item in assignments:
+        print(
+            f"book_number={item.number} candidate_id={item.candidate_id} "
+            f"first_seen_date={item.first_seen_date or '-'} title={json.dumps(item.title, ensure_ascii=False)}"
+        )
+    if not (apply and assignments):
+        return 0
+    # Positional: the review applies this configuration's retired sources (#1025).
+    if render_review(output_dir, state_dir, None, config_path, state_store=store) != 0:
+        # The numbers stay written; the next render shows them.
+        print("review_rendered=false")
+        print("status=review_failed")
+        return REVIEW_FAILED_EXIT_CODE
+    print("review_rendered=true")
+    return 0
+
+
 def _merge_candidate_identity(state_dir: Path, correction_file: Path, dry_run: bool = False) -> int:
     from autoscout.json_io import read_json_or_default
 
@@ -206,7 +289,7 @@ def _merge_candidate_identity(state_dir: Path, correction_file: Path, dry_run: b
         # A refused correction and a failed bundle write are both operator
         # findings, not tracebacks. The bundle restores every state file
         # before the error reaches here, so the same correction can be run
-        # again once the cause is fixed.
+        # again once the cause is fixed; a file it could not restore is named.
         print(f"error={exc}")
         return 1
     print(f"identity_correction={'dry-run' if dry_run else 'applied'}")
@@ -258,4 +341,5 @@ COMMANDS: dict[str, CliCommand] = {
     "probable-duplicates": CliCommand(_register_probable_duplicates, _handle_probable_duplicates),
     "resolve-review-rows": CliCommand(_register_resolve_review_rows, _handle_resolve_review_rows),
     "migrate-candidate-history": CliCommand(_register_migrate_candidate_history, _handle_migrate_candidate_history),
+    "number-books": CliCommand(_register_number_books, _handle_number_books),
 }

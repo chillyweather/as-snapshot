@@ -94,6 +94,7 @@ def test_a_usage_limit_is_told_from_other_errors() -> None:
     assert not usage_limit_in(UNSUPPORTED)
 
 
+@pytest.mark.usefixtures("pin_on_codex_cli")
 def test_adjudication_and_original_edition_completion_run_the_description_pin() -> None:
     pin = load_description_model_pin()
 

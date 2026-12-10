@@ -50,6 +50,7 @@ from urllib.parse import urlencode
 from urllib.parse import urljoin
 from urllib.parse import urlsplit
 
+from autoscout import elapsed_time
 from autoscout.candidate_schema import CandidateIsbn
 from autoscout.identity import normalize_author_display
 from autoscout.identity import normalize_author_identity
@@ -139,15 +140,14 @@ _JSON_UNICODE_ESCAPE = re.compile(r"\\u([0-9a-fA-F]{4})")
 
 def _isbn13_valid(digits: str) -> bool:
     return (
-        len(digits) == 13
-        and digits.isdigit()
+        re.fullmatch(r"[0-9]{13}", digits) is not None
         and digits[:3] in {"978", "979"}
         and sum(int(digit) * (1 if index % 2 == 0 else 3) for index, digit in enumerate(digits)) % 10 == 0
     )
 
 
 def _isbn10_valid(value: str) -> bool:
-    if not re.fullmatch(r"\d{9}[\dX]", value):
+    if not re.fullmatch(r"[0-9]{9}[0-9X]", value):
         return False
     return sum((10 - index) * (10 if char == "X" else int(char)) for index, char in enumerate(value)) % 11 == 0
 
@@ -905,14 +905,77 @@ class PageGetter(Protocol):
     def get(self, url: str, *, timeout: float | None = None) -> str | None: ...
 
 
-class BoundedPageGetter:
-    """GET one page under a whole-request deadline, a size cap and per-host spacing.
+class PageRefused(Exception):
+    """The Web Door refused a page, or skipped it for its host's wait (#1392).
 
-    The deadline covers connecting, redirects, headers and the body: the
-    shared grounded-description transport reads in chunks against it and
-    abandons a request that trickles past it. Any failure (status, timeout,
-    oversize, an unknown charset) answers ``None``: a missing ISBN is never
-    a reason to stop.
+    ``reason_code`` is the stage's reason (``web_door_refused``,
+    ``host_wait_too_long`` or ``host_wait_exceeds_budget``),
+    ``door_reason_code`` the door's own and ``host_policy_entry`` the Host
+    Policy entry that decided, each empty when none applies;
+    ``nothing_sent`` is false only when a redirect hop was refused, or its
+    wait skipped (#1421), after the first request went out. A refused page is never retried.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        reason_code: str,
+        door_reason_code: str = "",
+        host_policy_entry: str = "",
+        nothing_sent: bool = True,
+    ):
+        super().__init__(message)
+        self.reason_code = reason_code
+        self.door_reason_code = door_reason_code
+        self.host_policy_entry = host_policy_entry
+        self.nothing_sent = nothing_sent
+
+    @classmethod
+    def of(cls, skipped: Any) -> PageRefused:
+        """The refusal of a ``grounded_description.WebDoorSkippedPage``."""
+        return cls(
+            str(skipped),
+            reason_code=skipped.reason_code,
+            door_reason_code=skipped.door_reason_code,
+            host_policy_entry=skipped.host_policy_entry,
+            nothing_sent=skipped.nothing_sent,
+        )
+
+    @property
+    def out_of_time(self) -> bool:
+        """The host's wait fitted under the transport's ceiling but not in the time left (``host_wait_exceeds_budget``).
+
+        A pass with a budget of its own counts this as its budget running out, as before #1392,
+        never as a catalogue unavailable.
+        """
+        from autoscout.grounded_description import REASON_HOST_WAIT_EXCEEDS_BUDGET
+
+        return self.reason_code == REASON_HOST_WAIT_EXCEEDS_BUDGET
+
+    @property
+    def key(self) -> str:
+        """The key a report counts the refusal under: ``<reason>|<door reason>|<entry>``."""
+        return f"{self.reason_code}|{self.door_reason_code or '-'}|{self.host_policy_entry or '-'}"
+
+
+def count_refusal(refused: dict[str, int], refusal: PageRefused) -> None:
+    """Count *refusal* in a report's ``refused`` mapping."""
+    refused[refusal.key] = refused.get(refusal.key, 0) + 1
+
+
+class BoundedPageGetter:
+    """GET one page under a whole-request deadline and a size cap, through the Web Door.
+
+    The deadline covers the Web Door's wait, connecting, redirects, headers
+    and the body: the shared grounded-description transport reads in chunks
+    against it and abandons a request that trickles past it. The getter
+    declares *min_host_interval_seconds* to the door, which keeps the larger
+    of it and the host's Host Policy delay since the previous request to the
+    host finished, whichever stage sent it. A page the door refuses, or whose
+    wait is longer than the time left, raises :class:`PageRefused` by name.
+    Any other failure (status, timeout, oversize, an unknown charset) answers
+    ``None``: a missing ISBN is never a reason to stop.
     """
 
     def __init__(
@@ -922,23 +985,25 @@ class BoundedPageGetter:
         min_host_interval_seconds: float = MIN_HOST_INTERVAL_SECONDS,
         timeout_seconds: float = REQUEST_TIMEOUT_SECONDS,
         max_bytes: int = MAX_RESPONSE_BYTES,
-        monotonic: Callable[[], float] = time.monotonic,
-        sleeper: Callable[[float], None] = time.sleep,
+        monotonic: Callable[[], float] = elapsed_time.monotonic,
+        sleeper: Callable[[float], None] = elapsed_time.sleep,
     ) -> None:
-        from autoscout.grounded_description import HostRateLimiter
         from autoscout.grounded_description import StandardLibraryHTTPTransport
 
-        self._transport = transport or StandardLibraryHTTPTransport(max_redirects=3)
+        self.delay_seconds = max(0.0, float(min_host_interval_seconds))
+        self._transport = transport or StandardLibraryHTTPTransport(
+            max_redirects=3, delay_seconds=self.delay_seconds, sleeper=sleeper
+        )
         self._timeout = timeout_seconds
         self._max_bytes = max_bytes
         self._monotonic = monotonic
-        self._limiter = HostRateLimiter(min_host_interval_seconds, monotonic=monotonic, sleeper=sleeper)
 
     def get(self, url: str, *, timeout: float | None = None) -> str | None:
         """GET ``url`` within ``timeout`` seconds in all, never more than the getter's own timeout."""
+        from autoscout.grounded_description import WebDoorSkippedPage
+
         if urlsplit(url).scheme not in {"http", "https"}:
             return None
-        self._limiter.wait(_host(url))
         allowance = self._timeout if timeout is None else max(0.0, min(self._timeout, timeout))
         deadline = self._monotonic() + allowance
         try:
@@ -948,6 +1013,8 @@ class BoundedPageGetter:
                 max_response_bytes=self._max_bytes,
                 remaining_seconds=lambda: deadline - self._monotonic(),
             )
+        except WebDoorSkippedPage as skipped:
+            raise PageRefused.of(skipped) from None
         except Exception:
             return None
         if int(getattr(response, "status", 0)) != 200 or getattr(response, "truncated", False):
@@ -987,6 +1054,8 @@ class CompletionReport:
     skipped_recently_tried: int = 0
     budget_exhausted: int = 0
     lookup_unavailable: int = 0
+    # Pages the Web Door refused or skipped, by reason and Host Policy entry (#1392).
+    refused: dict[str, int] = field(default_factory=dict)
     records: list[dict[str, str]] = field(default_factory=list)
     # Identity keys of the records this pass changed: an ISBN filled or a
     # miss dated. Only these are merged back into Candidate History.
@@ -1001,6 +1070,7 @@ class CompletionReport:
             "skipped_recently_tried": self.skipped_recently_tried,
             "budget_exhausted": self.budget_exhausted,
             "lookup_unavailable": self.lookup_unavailable,
+            "refused": dict(sorted(self.refused.items())),
             "records": list(self.records),
         }
 
@@ -1106,6 +1176,7 @@ def _network_isbn(
     *,
     listing_urls: frozenset[str] = frozenset(),
     fetched: dict[str, str | None] | None = None,
+    refused: dict[str, int] | None = None,
 ) -> tuple[str, str, str]:
     cache = fetched if fetched is not None else {}
 
@@ -1115,7 +1186,18 @@ def _network_isbn(
         remaining = deadline - monotonic()
         if remaining <= 0:
             raise _BudgetExhausted
-        body = getter.get(url, timeout=remaining)
+        try:
+            body = getter.get(url, timeout=remaining)
+        except PageRefused as refusal:
+            if refusal.out_of_time:
+                raise _BudgetExhausted from None
+            # Named and skipped, never retried (#1392): a refused book page is
+            # one page fewer; a refused catalogue query is no answer. The cache
+            # lives for this pass only, so a later run asks the page again.
+            if refused is not None:
+                count_refusal(refused, refusal)
+            cache[url] = None
+            return None
         if body is None and monotonic() >= deadline:
             # The request ran into the deadline: cut short, not a miss.
             raise _BudgetExhausted
@@ -1195,7 +1277,13 @@ def complete_isbns(
             else:
                 try:
                     value, method, url = _network_isbn(
-                        record, getter, deadline, monotonic, listing_urls=listing_urls, fetched=fetched
+                        record,
+                        getter,
+                        deadline,
+                        monotonic,
+                        listing_urls=listing_urls,
+                        fetched=fetched,
+                        refused=report.refused,
                     )
                     tried_network = True
                 except _BudgetExhausted:

@@ -16,6 +16,15 @@ Rules, all closed and deterministic:
   surname token. Placeholder author text (#852) names nobody.
 * Different titles can match by containment, a published English title, a shared
   published English title, or a confirmed original title.
+* Two records whose found Work Ages name the same catalogue work (one
+  Open Library ``/works/OL<digits>W`` address; a record without a title
+  links nothing) are a ``possible_editions`` pair with the signal
+  ``same_catalogue_work`` (#1353), whether or not their authors share a
+  surname token: the catalogue already says it is one work. A pair only the
+  shared work reports also carries ``catalogue_work_only``; a pair another
+  rule reports gains ``same_catalogue_work`` and keeps its kind. The
+  different-title rules still need a shared surname. The shared work never
+  withholds a review card by itself (#1374).
 * Both records carrying an ISBN and the ISBNs differing makes the pair
   ``possible_editions`` rather than ``probable_duplicate``.
 * The given names of the shared-surname people are compared through a small
@@ -31,6 +40,7 @@ editor action: a preview with zero mutation, then the same call with
 from __future__ import annotations
 
 import json
+import re
 from datetime import date
 from itertools import combinations
 from pathlib import Path
@@ -40,6 +50,9 @@ from autoscout.author_admission import is_placeholder_author
 from autoscout.candidate_identity import candidate_id_for
 from autoscout.candidate_identity import effective_candidate_id
 from autoscout.candidate_identity import stored_candidate_id_for_alias
+from autoscout.editor_decisions import RETURN_DATE_FIELD
+from autoscout.evidence_links import SAME_EVIDENCE_URL_SIGNAL
+from autoscout.evidence_links import PerBookLinks
 from autoscout.identity import AUTHOR_LIST_SEPARATOR
 from autoscout.identity import identity_isbn
 from autoscout.identity import normalize_author_display
@@ -58,6 +71,11 @@ from autoscout.state_store import StateStore
 from autoscout.state_store import open_state_store
 from autoscout.title_evidence import clean_title
 from autoscout.title_evidence import is_valid_sourced_published_title
+from autoscout.work_age import CATALOGUE_WORK_ONLY_SIGNAL
+from autoscout.work_age import SAME_CATALOGUE_WORK_SIGNAL
+from autoscout.work_age import STATUS_FOUND
+from autoscout.work_age import open_library_work_id
+from autoscout.work_age import work_age_of
 
 STATE_PROBABLE_DUPLICATE_DISMISSALS = "probable-duplicate-dismissals.json"
 
@@ -229,6 +247,10 @@ def _record_summary(record: dict[str, Any], alias_table: dict[str, Any]) -> dict
     }
 
 
+# The conflicting fields that are an editor decision, not book content.
+EDITOR_DECISION_CONFLICT_FIELDS = frozenset({"editor_status", "editor_note", RETURN_DATE_FIELD, "visibility"})
+
+
 def _conflicting_fields(
     first: dict[str, Any], second: dict[str, Any], references: dict[Collection | str, Any]
 ) -> list[str]:
@@ -266,7 +288,7 @@ def _suggested_canonical(first: dict[str, Any], second: dict[str, Any]) -> tuple
 def _comparable_isbn(raw: object) -> str:
     """Return an ISBN in its ISBN-13 form so both printed forms of one book compare equal."""
     isbn = normalize_isbn(str(raw or "")).upper()
-    if len(isbn) == 10 and isbn[:9].isdigit() and (isbn[9].isdigit() or isbn[9] == "X"):
+    if re.fullmatch(r"[0-9]{9}[0-9X]", isbn):
         body = "978" + isbn[:9]
         check = (10 - sum(int(digit) * (1 if index % 2 == 0 else 3) for index, digit in enumerate(body)) % 10) % 10
         return body + str(check)
@@ -349,6 +371,113 @@ def _surname_tokens(record: dict[str, Any]) -> frozenset[str]:
     return frozenset(token for _given, surnames in _people(record) for token in surnames)
 
 
+def _catalogue_work(record: dict[str, Any]) -> str | None:
+    """The record's found Open Library work identifier, or None (#1353).
+
+    Only an address that names one work (``/works/<id>``) links records, and
+    a record whose title normalizes to nothing links none: the title rules
+    ignore it too.
+    """
+    if not _record_title(record):
+        return None
+    block = work_age_of(record)
+    if block is None or block["status"] != STATUS_FOUND:
+        return None
+    return open_library_work_id(block["source_url"]) or None
+
+
+_WorkLink = tuple[dict[str, Any], dict[str, Any], list[str]]
+
+
+def _catalogue_work_links(records: list[dict[str, Any]]) -> dict[tuple[str, str], _WorkLink]:
+    """Every two records that name one catalogue work, with their work signals, keyed by sorted identity keys.
+
+    Records are grouped by work address, so the cost follows the records, not
+    every pair of them.
+    """
+    by_work: dict[str, list[dict[str, Any]]] = {}
+    for record in records:
+        work = _catalogue_work(record)
+        if work is not None:
+            by_work.setdefault(work, []).append(record)
+    links: dict[tuple[str, str], _WorkLink] = {}
+    for address in sorted(by_work):
+        members = sorted(by_work[address], key=lambda record: str(record["identity_key"]))
+        for first, second in combinations(members, 2):
+            links[(str(first["identity_key"]), str(second["identity_key"]))] = (
+                first,
+                second,
+                [SAME_CATALOGUE_WORK_SIGNAL],
+            )
+    return links
+
+
+def _cross_title_candidates(
+    records: list[dict[str, Any]], work_links: dict[tuple[str, str], _WorkLink]
+) -> dict[tuple[str, str], tuple[dict[str, Any], dict[str, Any]]]:
+    """The record pairs of different titles the cross-title rules compare, keyed by sorted identity keys.
+
+    Records of different titles meet through a shared surname, so the
+    cross-title rules never compare two unrelated authors (#916), or through
+    one catalogue work whatever their authors (#1353; the caller has removed
+    the same-title work links).
+    """
+    by_surname: dict[str, list[dict[str, Any]]] = {}
+    for record in records:
+        if _record_title(record):
+            for token in _surname_tokens(record):
+                by_surname.setdefault(token, []).append(record)
+    cross: dict[tuple[str, str], tuple[dict[str, Any], dict[str, Any]]] = {}
+    for token in sorted(by_surname):
+        for first, second in combinations(by_surname[token], 2):
+            first, second = sorted((first, second), key=lambda record: str(record["identity_key"]))
+            if _record_title(first) != _record_title(second):
+                cross.setdefault((str(first["identity_key"]), str(second["identity_key"])), (first, second))
+    for key, (first, second, _signals) in work_links.items():
+        cross.setdefault(key, (first, second))
+    return cross
+
+
+def _edition_signals(first: dict[str, Any], second: dict[str, Any]) -> list[str]:
+    """The title evidence that two records of different titles are editions of one work (#916)."""
+    first_title, second_title = _record_title(first), _record_title(second)
+    first_published, second_published = _published_english_title(first), _published_english_title(second)
+    signals = []
+    if (first_published and first_published == second_title) or (second_published and second_published == first_title):
+        signals.append("translated_title")
+    if first_published and first_published == second_published:
+        signals.append("shared_english_title")
+    first_original, second_original = _confirmed_original_title(first), _confirmed_original_title(second)
+    if (first_original and first_original == second_title) or (second_original and second_original == first_title):
+        signals.append("original_title")
+    return signals
+
+
+def _same_title_with_work(signals: list[str] | None, work_signals: list[str]) -> tuple[list[str] | None, str]:
+    """The signals and kind of a same-title pair with its catalogue work signals (#1353).
+
+    Authors that disagree pair only through the work: those editions are
+    ``possible_editions``, marked as reported by the work alone.
+    """
+    if not work_signals:
+        return signals, PROBABLE_DUPLICATE
+    if signals is None:
+        return sorted({*work_signals, CATALOGUE_WORK_ONLY_SIGNAL}), POSSIBLE_EDITIONS
+    return sorted({*signals, *work_signals}), PROBABLE_DUPLICATE
+
+
+def _same_title_signals(first: dict[str, Any], second: dict[str, Any], links: PerBookLinks) -> list[str] | None:
+    """The signals of two same-title records, or None when their authors disagree.
+
+    Authors that share no surname still pair when the two records share one
+    source's per-book link: one page read with two authors (#1207).
+    """
+    signals = _author_signals(first, second)
+    if signals is None and links.shared(first, second):
+        return [SAME_EVIDENCE_URL_SIGNAL]
+    return signals
+
+
 def probable_duplicate_pairs(
     history: list[Any],
     alias_table: dict[str, Any],
@@ -361,7 +490,7 @@ def probable_duplicate_pairs(
     scouting candidates, visibility) to their records, so conflicts stored
     there are reported too. Same-title records whose authors share no surname
     are listed apart, in ``author_disagreements``: often two books, sometimes
-    a misattributed one, never a merge suggestion.
+    a misattributed one, never a merge suggestion, unless one per-book link joins them (#1207).
     """
     records = [record for record in history if isinstance(record, dict) and str(record.get("identity_key", "")).strip()]
     groups: dict[str, list[dict[str, Any]]] = {}
@@ -369,7 +498,7 @@ def probable_duplicate_pairs(
         normalized = _record_title(record)
         if normalized:
             groups.setdefault(normalized, []).append(record)
-    dismissed = _dismissed_refs(dismissals or [], alias_table)
+    dismissed, links = _dismissed_refs(dismissals or [], alias_table), PerBookLinks.of(records)
     pairs: list[dict[str, Any]] = []
     disagreements: list[dict[str, Any]] = []
     skipped = {"already_merged": 0, "dismissed": 0}
@@ -405,7 +534,7 @@ def probable_duplicate_pairs(
                 "normalized_title": title,
                 "kind": kind,
                 "signals": signals,
-                "editor_decisions_conflict": bool({"editor_status", "editor_note", "visibility"} & set(conflicting)),
+                "editor_decisions_conflict": bool(EDITOR_DECISION_CONFLICT_FIELDS & set(conflicting)),
                 # Fields merge-candidate-identity refuses to merge until
                 # they are resolved (a description through a
                 # description_resolution block, the rest through feedback).
@@ -425,10 +554,14 @@ def probable_duplicate_pairs(
             }
         )
 
+    work_links = _catalogue_work_links(records)
     for title in sorted(groups):
         members = sorted(groups[title], key=lambda record: str(record["identity_key"]))
         for first, second in combinations(members, 2):
-            signals = _author_signals(first, second)
+            work_link = work_links.pop((str(first["identity_key"]), str(second["identity_key"])), None)
+            signals, kind = _same_title_with_work(
+                _same_title_signals(first, second, links), work_link[2] if work_link else []
+            )
             if signals is None:
                 if admit(first, second, count=False):
                     disagreements.append(
@@ -440,36 +573,25 @@ def probable_duplicate_pairs(
                     )
                 continue
             if admit(first, second):
-                add_pair(title, first, second, signals, PROBABLE_DUPLICATE)
+                add_pair(title, first, second, signals, kind)
 
-    # Records of different titles meet only through a shared surname, so the
-    # cross-title rules never compare two unrelated authors (#916).
-    by_surname: dict[str, list[dict[str, Any]]] = {}
-    for record in records:
-        if _record_title(record):
-            for token in _surname_tokens(record):
-                by_surname.setdefault(token, []).append(record)
-    cross: dict[tuple[str, str], tuple[dict[str, Any], dict[str, Any]]] = {}
-    for token in sorted(by_surname):
-        for first, second in combinations(by_surname[token], 2):
-            first, second = sorted((first, second), key=lambda record: str(record["identity_key"]))
-            if _record_title(first) != _record_title(second):
-                cross.setdefault((str(first["identity_key"]), str(second["identity_key"])), (first, second))
-    for first, second in (cross[key] for key in sorted(cross)):
+    cross = _cross_title_candidates(records, work_links)
+    for key in sorted(cross):
+        first, second = cross[key]
         first_title, second_title = _record_title(first), _record_title(second)
         signals = _author_signals(first, second)
-        if signals is None:
+        work_signals = work_links[key][2] if key in work_links else []
+        work_only = sorted({*work_signals, CATALOGUE_WORK_ONLY_SIGNAL})
+        # The different-title rules compare only authors that share a surname
+        # (#916); a pair the catalogue work alone brings here is listed as such.
+        if signals is None or "shared_surname" not in signals:
+            if work_signals and admit(first, second):
+                add_pair(min(first_title, second_title), first, second, work_only, POSSIBLE_EDITIONS)
             continue
-        first_published, second_published = _published_english_title(first), _published_english_title(second)
-        edition_signals = []
-        if (first_published and first_published == second_title) or (
-            second_published and second_published == first_title
-        ):
-            edition_signals.append("translated_title")
-        if first_published and first_published == second_published:
-            edition_signals.append("shared_english_title")
-        if _confirmed_original_title(first) == second_title or _confirmed_original_title(second) == first_title:
-            edition_signals.append("original_title")
+        edition_signals = _edition_signals(first, second)
+        contained = "" if edition_signals else _contained_title(first_title, second_title)
+        if work_signals and not contained:
+            edition_signals += work_signals if edition_signals else work_only
         if edition_signals:
             if admit(first, second):
                 add_pair(
@@ -480,9 +602,10 @@ def probable_duplicate_pairs(
                     POSSIBLE_EDITIONS,
                 )
             continue
-        contained = _contained_title(first_title, second_title)
         if contained and admit(first, second):
-            add_pair(contained, first, second, sorted({*signals, "title_containment"}), PROBABLE_DUPLICATE)
+            add_pair(
+                contained, first, second, sorted({*signals, *work_signals, "title_containment"}), PROBABLE_DUPLICATE
+            )
 
     pairs.sort(key=lambda pair: (pair["normalized_title"], *pair["correction_draft"]["source_identity_keys"]))
     counts = {

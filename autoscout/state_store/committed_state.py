@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import os
 import subprocess
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from pathlib import PurePosixPath
@@ -139,3 +140,66 @@ def state_files_against_head(state_dir: Path) -> StateFilesAgainstHead:
         CANDIDATE_HISTORY_DIR if PurePosixPath(name).parts[0] == CANDIDATE_HISTORY_DIR else name for name in differing
     }
     return StateFilesAgainstHead(EDITED, repository_path, added, tuple(sorted(paths)))
+
+
+def state_commits(state_dir: Path, limit: int) -> list[str] | None:
+    """The newest *limit* commits reachable from HEAD that changed *state_dir*, newest first (#1331).
+
+    ``None`` when Git cannot say.
+    """
+    listing = _git(state_dir, "log", f"--max-count={limit}", "--format=%H", "--", ".")
+    return None if listing is None else listing.decode("ascii", errors="replace").split()
+
+
+def canonical_digest_at(state_dir: Path, commit: str) -> str | None:
+    """The state digest of *state_dir*'s canonical files as committed at *commit* (#1331).
+
+    The same digest ``stored_state_digest`` gives the working files, so it
+    can be compared with the one an export recorded. The files are read from
+    Git objects (``ls-tree`` and ``cat-file``) into a temporary directory;
+    the working tree and the index are not touched. ``None`` when Git cannot say.
+    """
+    from autoscout.state_store.json_backend import stored_state_digest
+
+    listing = _git(state_dir, "ls-tree", "-r", "-z", commit, "--", ".")
+    if listing is None:
+        return None
+    blobs: dict[str, str] = {}
+    for entry in listing.decode("utf-8", errors="surrogateescape").split("\0"):
+        meta, _, name = entry.partition("\t")
+        parts = meta.split()
+        if len(parts) == 3 and parts[1] == "blob" and _is_canonical(name):
+            blobs[name] = parts[2]
+    contents = _blob_contents(state_dir, list(blobs.values()))
+    if contents is None:
+        return None
+    with tempfile.TemporaryDirectory(prefix="autoscout-state-at-commit-") as scratch:
+        root = Path(scratch)
+        for name, blob in blobs.items():
+            target = root.joinpath(*PurePosixPath(name).parts)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(contents[blob])
+        return stored_state_digest(root)
+
+
+def _blob_contents(state_dir: Path, blob_ids: list[str]) -> dict[str, bytes] | None:
+    """The bytes of each blob, read in one ``cat-file --batch``; ``None`` when Git cannot say."""
+    if not blob_ids:
+        return {}
+    output = _git(state_dir, "cat-file", "--batch", stdin="".join(f"{blob}\n" for blob in blob_ids).encode())
+    if output is None:
+        return None
+    contents: dict[str, bytes] = {}
+    position = 0
+    for blob in blob_ids:
+        header_end = output.find(b"\n", position)
+        if header_end < 0:
+            return None
+        header = output[position:header_end].split()
+        if len(header) != 3 or header[1] != b"blob" or header[0].decode() != blob:
+            return None
+        size = int(header[2])
+        start = header_end + 1
+        contents[blob] = output[start : start + size]
+        position = start + size + 1
+    return contents

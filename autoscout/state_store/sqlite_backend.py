@@ -51,6 +51,7 @@ from typing import NamedTuple
 from autoscout.candidate_identity import empty_alias_table
 from autoscout.candidate_identity import validate_alias_table
 from autoscout.editor_decisions import DECISION_LOG_FIELD
+from autoscout.editor_decisions import RETURN_DATE_ENTRY_FIELD
 from autoscout.editorial_taste_profile import empty_profile
 from autoscout.sort_utils import sort_by_key
 from autoscout.state_store import EXPORT_BEHIND
@@ -123,6 +124,9 @@ _ALIAS_TABLES = ("candidate_identity_aliases", "candidate_identity_candidates", 
 
 # A decision log entry's fields (#1053), in the order its keys are serialized.
 _DECISION_FIELDS = ("decision_date", "description_digest", "note", "status")
+# The optional entry field of a dated maybe_watch decision (#1203): present
+# only with a string value, so the column's NULL is an entry without it.
+_RETURN_DATE_FIELD = RETURN_DATE_ENTRY_FIELD
 
 
 def _compact(value: Any) -> str:
@@ -173,22 +177,37 @@ class _HistoryRow(NamedTuple):
 
 
 def _decision_rows(candidate_id: Any, log: Any) -> tuple[tuple[str | None, ...], ...]:
-    """The decision log as table rows; anything but flat entries of exactly the four fields is refused."""
+    """The decision log as table rows, the return date last.
+
+    Anything but flat entries of exactly the four fields, with an optional
+    string return date, is refused.
+    """
     if isinstance(log, list):
         rows = []
         for entry in log:
-            if not isinstance(entry, Mapping) or set(entry) != set(_DECISION_FIELDS):
+            if not isinstance(entry, Mapping) or set(entry) - {_RETURN_DATE_FIELD} != set(_DECISION_FIELDS):
                 break
             values = tuple(entry[name] for name in _DECISION_FIELDS)
             if not all(value is None or isinstance(value, str) for value in values):
                 break
-            rows.append(values)
+            return_date = entry.get(_RETURN_DATE_FIELD)
+            if _RETURN_DATE_FIELD in entry and not isinstance(return_date, str):
+                break
+            rows.append((*values, return_date))
         else:
             return tuple(rows)
     raise StateStoreError(
         f"the decision log of Candidate History record {candidate_id!r} must be a list of entries with exactly "
-        f"{', '.join(sorted(_DECISION_FIELDS))}, each a string or null"
+        f"{', '.join(sorted(_DECISION_FIELDS))}, each a string or null, and an optional string {_RETURN_DATE_FIELD}"
     )
+
+
+def _decision_entry(row: tuple[str | None, ...]) -> dict[str, str | None]:
+    entry = dict(zip(_DECISION_FIELDS, row[: len(_DECISION_FIELDS)], strict=True))
+    return_date = row[len(_DECISION_FIELDS)] if len(row) > len(_DECISION_FIELDS) else None
+    if return_date is not None:
+        entry[_RETURN_DATE_FIELD] = return_date
+    return {key: entry[key] for key in sorted(entry)}
 
 
 def _history_row(record: Any) -> _HistoryRow:
@@ -223,7 +242,7 @@ def _assemble(record_json: str, has_decision_log: int, decisions: list[tuple[str
     record: dict[str, Any] = json.loads(record_json)
     if not has_decision_log:
         return record
-    record[DECISION_LOG_FIELD] = [dict(zip(_DECISION_FIELDS, entry, strict=True)) for entry in decisions]
+    record[DECISION_LOG_FIELD] = [_decision_entry(entry) for entry in decisions]
     return {key: record[key] for key in sorted(record)}
 
 
@@ -587,6 +606,38 @@ class SqliteStateStore:
             raise
         return conn, scratch
 
+    def peek_history(self) -> list[dict[str, Any]] | None:
+        """Candidate History records as stored, read without changing anything (#1241).
+
+        The database is opened as :meth:`inspect` opens it: read-only, no
+        migration, no WAL switch, and a missing database is not created. The
+        records come without their decision logs. ``None`` when there is no
+        database, it cannot be read, it belongs to another state directory, or
+        its schema is one this code does not know.
+        """
+        if not self._database.exists():
+            return None
+        try:
+            conn, scratch = self._connect_read_only()
+        except (sqlite3.Error, OSError):
+            return None
+        try:
+            conn.execute("PRAGMA query_only = ON")
+            conn.execute("BEGIN")
+            if not 1 <= _schema_version(conn) <= SCHEMA_VERSION:
+                return None
+            owner = conn.execute("SELECT value FROM store_meta WHERE name = 'state_dir'").fetchone()
+            if owner is not None and owner[0] != self._state_key:
+                return None
+            records = [json.loads(text) for (text,) in conn.execute("SELECT record_json FROM candidate_history")]
+        except (sqlite3.Error, ValueError, TypeError):
+            return None
+        finally:
+            conn.close()
+            if scratch is not None:
+                scratch.cleanup()
+        return records if all(isinstance(record, dict) for record in records) else None
+
     def inspect(self) -> StateInspection:
         """Compare the database with its export, changing nothing (#1076, the doctor's and run-health's look).
 
@@ -658,6 +709,29 @@ class SqliteStateStore:
             differing=tuple(differing[:MAX_DIFFERING_NAMES]),
             differing_count=len(differing),
         )
+
+    def recorded_export_digest(self) -> str | None:
+        """The state digest recorded at the last export into the state directory, changing nothing (#1331).
+
+        ``None`` without a database, without an export record, or when the
+        database cannot be read. The database is opened as by ``inspect``.
+        """
+        if not self._database.exists():
+            return None
+        try:
+            conn, scratch = self._connect_read_only()
+        except (sqlite3.Error, OSError):
+            return None
+        try:
+            conn.execute("PRAGMA query_only = ON")
+            export = _export_record(conn, self._state_key)
+        except sqlite3.Error:
+            return None
+        finally:
+            conn.close()
+            if scratch is not None:
+                scratch.cleanup()
+        return None if export is None else export[2]
 
     def read(self, collection: Collection) -> Any:
         with self._reading() as conn:
@@ -761,8 +835,9 @@ class SqliteStateStore:
 
     def _insert_decisions(self, conn: sqlite3.Connection, record_id: int, row: _HistoryRow) -> None:
         conn.executemany(
-            "INSERT INTO editor_decisions (record_id, position, decision_date, description_digest, note, status) "
-            "VALUES (?, ?, ?, ?, ?, ?)",
+            "INSERT INTO editor_decisions "
+            "(record_id, position, decision_date, description_digest, note, status, return_date) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
             [(record_id, position, *entry) for position, entry in enumerate(row.decisions)],
         )
 
@@ -1013,7 +1088,10 @@ def _is_stored(conn: sqlite3.Connection, collection: Collection) -> bool:
 def _decisions_by_record(
     conn: sqlite3.Connection, record_ids: list[int] | None
 ) -> dict[int, list[tuple[str | None, ...]]]:
-    query = "SELECT record_id, decision_date, description_digest, note, status FROM editor_decisions"
+    # A database before version 3, read as it is by the read-only inspection, has no return date column.
+    columns = {str(row[1]) for row in conn.execute("PRAGMA table_info(editor_decisions)")}
+    return_date = "return_date" if "return_date" in columns else "NULL"
+    query = f"SELECT record_id, decision_date, description_digest, note, status, {return_date} FROM editor_decisions"
     parameters: tuple[Any, ...] = ()
     if record_ids is not None:
         query += f" WHERE record_id IN ({', '.join('?' for _ in record_ids)})"

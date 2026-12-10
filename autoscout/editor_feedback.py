@@ -9,6 +9,12 @@ from pathlib import Path
 from typing import Any
 
 from autoscout.editor_decisions import EDITOR_STATUSES
+from autoscout.editor_decisions import RETURN_DATE_COLUMN
+from autoscout.editor_decisions import RETURN_DATE_FIELD
+from autoscout.editor_decisions import apply_return_date
+from autoscout.editor_decisions import parse_return_date
+from autoscout.editor_decisions import record_return_date
+from autoscout.editor_decisions import return_date_problem
 from autoscout.editor_decisions import shown_description_digest
 from autoscout.editor_decisions import stamp_confirmed_row
 from autoscout.feedback_dimensions import FeedbackDimensionError
@@ -24,6 +30,7 @@ from autoscout.state_store import open_state_store
 FEEDBACK_ID_COLUMNS = ("Candidate ID", "identity_key", "Identity key")
 FEEDBACK_STATUS_COLUMNS = ("Editor Status", "Editor status")
 FEEDBACK_NOTE_COLUMNS = ("Editor Note", "Editor note")
+FEEDBACK_RETURN_DATE_COLUMNS = (RETURN_DATE_COLUMN, "Return date", "return_date")
 SOURCE_IDEA_URL_COLUMNS = ("Source URL", "Source url", "URL", "url")
 SOURCE_IDEA_REASON_COLUMNS = ("Reason", "reason", "Why", "why")
 SOURCE_IDEA_SIGNAL_COLUMNS = (
@@ -47,9 +54,15 @@ VISIBILITY_ACTIONS = {
 
 
 def first_present(row: dict[str, Any], columns: tuple[str, ...]) -> str:
+    """The text of the first of ``columns`` the row has; a missing cell is blank.
+
+    ``csv.DictReader`` gives ``None`` for a cell a short row never reached,
+    which is no value, not the text "None".
+    """
     for column in columns:
         if column in row:
-            return str(row.get(column, ""))
+            value = row.get(column)
+            return "" if value is None else str(value)
     return ""
 
 
@@ -192,6 +205,7 @@ def ingest_feedback(
     known = KnownCandidates(store)
     staged: list[dict[str, Any]] = []
     invalid_statuses: list[dict[str, str]] = []
+    invalid_return_dates: list[tuple[int, str]] = []
     unmatched: list[str] = []
     skipped_empty = 0
 
@@ -203,13 +217,23 @@ def ingest_feedback(
             canonical_status = canonical_editor_status(raw_status)
             has_status = bool(raw_status.strip())
             has_note = bool(note)
+            raw_return_date = first_present(row, FEEDBACK_RETURN_DATE_COLUMNS)
             if not has_status and not has_note:
-                skipped_empty += 1
+                if raw_return_date.strip():
+                    # A date with no decision is refused, never dropped as an empty row.
+                    invalid_return_dates.append((index, str(return_date_problem("", raw_return_date))))
+                else:
+                    skipped_empty += 1
                 continue
 
             staged_row = stamp_confirmed_row(
                 returned_row_from_csv(row, identity_key, canonical_status, note), known.description_digest(identity_key)
             )
+            problem = return_date_problem(canonical_status, raw_return_date)
+            if problem:
+                invalid_return_dates.append((index, problem))
+            elif raw_return_date.strip():
+                staged_row[RETURN_DATE_COLUMN] = parse_return_date(raw_return_date)
             if has_status and canonical_status == "":
                 invalid_statuses.append({"row": str(index), "status": raw_status})
             if identity_key not in known:
@@ -231,8 +255,13 @@ def ingest_feedback(
             print(f"invalid_status row={item['row']} status={item['status']}")
         for identity_key in unmatched:
             print(f"unmatched identity_key={identity_key}")
+        # A refused return date is not staged; the row keeps its status and note.
+        if invalid_return_dates:
+            print(f"invalid_return_date_rows={len(invalid_return_dates)}")
+        for index, problem in invalid_return_dates:
+            print(f"invalid_return_date row={index} {problem}")
         source_idea_errors = ingest_source_ideas(source_ideas_csv, state_dir, store)
-    return 1 if invalid_statuses or unmatched or source_idea_errors else 0
+    return 1 if invalid_statuses or invalid_return_dates or unmatched or source_idea_errors else 0
 
 
 def canonical_visibility_action(value: str) -> str:
@@ -324,6 +353,7 @@ def record_feedback(
     confirmed_by_editor: bool = False,
     dimensions: dict[str, str] | None = None,
     state_store: StateStore | None = None,
+    return_date: str = "",
 ) -> int:
     """Preview (code 3, zero mutation) or stage one editor feedback record.
 
@@ -332,12 +362,21 @@ def record_feedback(
     needed) as a canonical dict. They are validated before preview, refused
     outright beside a bare refusal, and stored atomically with the verbatim
     note on confirmation.
+
+    ``return_date`` is the optional ISO day a ``maybe_watch`` decision means
+    to come back to the book (#1203); any other status with a date, or a
+    value that is no valid day, is refused.
     """
     canonical = canonical_editor_status(raw_status)
     if not canonical:
         print(f"Unsupported editor status: {raw_status}")
         print(f"Supported statuses: {', '.join(sorted(EDITOR_STATUSES))}")
         return 1
+    problem = return_date_problem(canonical, return_date)
+    if problem:
+        print(problem)
+        return 1
+    resolved_return_date = parse_return_date(return_date) or ""
     store = open_state_store(state_dir) if state_store is None else state_store
     if dimensions is None:
         dimensions = unspecified_dimensions()
@@ -357,7 +396,15 @@ def record_feedback(
 
     if not confirmed_by_editor:
         print("confirmation_required=true")
-        print_feedback_preview(details, canonical, note, dimensions, _current_review_status(identity_key, store))
+        print_feedback_preview(
+            details,
+            canonical,
+            note,
+            dimensions,
+            _current_review_status(identity_key, store),
+            resolved_return_date,
+            saved_return_dates(store).get(identity_key, ""),
+        )
         print("action=stage_pending_feedback")
         print("hint=re-run with --confirmed-by-editor to apply")
         return 3
@@ -370,16 +417,27 @@ def record_feedback(
             print(f"Unknown candidate identity: {identity_key}")
             return 1
         existing = store.read(Collection.PENDING_EDITOR_ROWS)
-        existing.append(staged_feedback_row(identity_key, canonical, note, dimensions, known))
+        existing.append(staged_feedback_row(identity_key, canonical, note, dimensions, known, resolved_return_date))
         store.replace(Collection.PENDING_EDITOR_ROWS, existing)
     print(f"recorded_feedback identity_key={identity_key} status={canonical}")
     return 0
 
 
 def print_feedback_preview(
-    details: dict[str, str], canonical: str, note: str, dimensions: dict[str, str], review_status: str
+    details: dict[str, str],
+    canonical: str,
+    note: str,
+    dimensions: dict[str, str],
+    review_status: str,
+    return_date: str = "",
+    saved_return_date: str = "",
 ) -> None:
-    """Print the preview lines of one candidate's feedback, the same for a single book and a batch row."""
+    """Print the preview lines of one candidate's feedback, the same for a single book and a batch row.
+
+    ``saved_return_date`` is the date the book has now. A confirmed decision
+    replaces it, so the preview names it and says whether the decision removes
+    or changes it (#1203).
+    """
     print(f"candidate_title={details['title']}")
     print(f"candidate_author={details['author_display']}")
     if details["english_title"]:
@@ -387,6 +445,14 @@ def print_feedback_preview(
     print(f"candidate_identity_key={details['identity_key']}")
     print(f"intended_status={canonical}")
     print(f"editor_note={note}")
+    if return_date:
+        print(f"return_date={return_date}")
+    if saved_return_date:
+        print(f"current_return_date={saved_return_date}")
+        if not return_date:
+            print("return_date_removed=true")
+        elif return_date != saved_return_date:
+            print("return_date_changed=true")
     for line in dimension_preview_lines(dimensions, canonical):
         print(line)
     if review_status:
@@ -394,10 +460,17 @@ def print_feedback_preview(
 
 
 def staged_feedback_row(
-    identity_key: str, canonical: str, note: str, dimensions: dict[str, str], known: KnownCandidates
+    identity_key: str,
+    canonical: str,
+    note: str,
+    dimensions: dict[str, str],
+    known: KnownCandidates,
+    return_date: str = "",
 ) -> dict[str, Any]:
     """The pending returned row a confirmed decision stages, stamped with today's date and the shown description's digest."""
     staged_row = returned_row_from_csv({FEEDBACK_ID_COLUMNS[0]: identity_key}, identity_key, canonical, note)
+    if return_date:
+        staged_row[RETURN_DATE_COLUMN] = return_date
     if has_specified_dimensions(dimensions):
         staged_row["Feedback Dimensions"] = dict(dimensions)
     return stamp_confirmed_row(staged_row, known.description_digest(identity_key))
@@ -406,6 +479,32 @@ def staged_feedback_row(
 def _current_review_status(identity_key: str, store: StateStore) -> str:
     """Return current review status from visibility records, if any."""
     return review_statuses(store).get(identity_key, "")
+
+
+def saved_return_dates(store: StateStore) -> dict[str, str]:
+    """Return each book's saved return date: Candidate History's, as the confirmed rows still pending leave it.
+
+    Read only. A confirmed row waits in the pending rows until a run consumes
+    it, and its date is as saved as one already on the record.
+    """
+    decisions: dict[str, dict[str, Any]] = {}
+    for record in store.read(Collection.CANDIDATE_HISTORY):
+        key = str(record.get("identity_key", "")).strip() if isinstance(record, dict) else ""
+        if key and key not in decisions:
+            decisions[key] = {
+                "editor_status": record.get("editor_status"),
+                RETURN_DATE_FIELD: record.get(RETURN_DATE_FIELD),
+            }
+    for row in store.read(Collection.PENDING_EDITOR_ROWS):
+        key = str(row.get("identity_key", "")).strip() if isinstance(row, dict) else ""
+        if not key:
+            continue
+        decision = decisions.setdefault(key, {})
+        status = str(row.get("Editor Status", "")).strip()
+        if status in EDITOR_STATUSES:
+            decision["editor_status"] = status
+        apply_return_date(decision, row)
+    return {key: saved for key, decision in decisions.items() if (saved := record_return_date(decision))}
 
 
 def review_statuses(store: StateStore) -> dict[str, str]:

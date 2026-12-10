@@ -13,11 +13,18 @@ import re
 from autoscout.html_review import build_html_review
 from autoscout.review_dates import UPDATED_WINDOW_DAYS
 from autoscout.review_dates import russian_days
-from tests.test_html_review import _row
+from tests.test_html_review import _row as _html_row
 from tests.test_html_review import _summary
 from tests.test_review_tabs import _panel
 
 REVIEW = "2026-11-14"
+
+
+def _row(**overrides):
+    """A row whose book holds the number of its place, so a card is named by one number in every tab (#1246)."""
+    row = _html_row(**overrides)
+    row.setdefault("book_number", row["idx"])
+    return row
 
 
 def _rows():

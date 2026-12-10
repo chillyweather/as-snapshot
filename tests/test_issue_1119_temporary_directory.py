@@ -20,6 +20,7 @@ import tempfile
 from pathlib import Path
 
 import pytest
+from cli_support import run_cli
 
 from autoscout.safe_artifacts import bundle_write_lock
 from autoscout.safe_artifacts import pair_write_lock
@@ -77,21 +78,24 @@ def test_taking_the_same_lock_again_adds_no_lock_file(tmp_path: Path, monkeypatc
     assert _lock_files(locks) == first
 
 
-def test_a_repeated_run_on_the_same_output_directory_adds_no_lock_file(tmp_path: Path) -> None:
+def test_a_repeated_run_on_the_same_output_directory_adds_no_lock_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """The scheduled run guards the same paths every night, so its lock files do not grow."""
     temporary = tmp_path / "temporary"
     temporary.mkdir()
     output = tmp_path / "output"
     env = {**os.environ, "TMPDIR": str(temporary)}
+    # The commands run in this process (#1341), where ``tempfile`` read TMPDIR long ago: point it at the
+    # directory a fresh process would take from the environment.
+    monkeypatch.setattr(tempfile, "tempdir", str(temporary))
 
     def run_and_render() -> None:
         for command in (
             ["run-mvp", "--config", "configs/weekly-mvp-fixture.json", "--output-dir", str(output)],
             ["render-review", "--output-dir", str(output)],
         ):
-            subprocess.run(
-                [sys.executable, "-m", "autoscout", *command], cwd=REPO_ROOT, env=env, capture_output=True, check=True
-            )
+            run_cli(*command, cwd=REPO_ROOT, env=env, check=True)
 
     run_and_render()
     first = _lock_files(temporary)

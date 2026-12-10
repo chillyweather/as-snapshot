@@ -11,6 +11,7 @@ from autoscout.source_feasibility import evaluate_source_feasibility
 from autoscout.source_page_identity import ranking_page_identity
 from autoscout.source_page_identity import validate_ranking_contract_metadata
 from autoscout.source_probe import run_source_candidate_probe
+from tests.door_fakes import DoorSeam
 
 URL = "https://example.test/non-fictie"
 REFERENCE_DATE = date(2026, 10, 6)
@@ -90,16 +91,17 @@ class Transport:
 
 def probe(tmp_path, transport, metadata=None):
     metadata = source() if metadata is None else metadata
-    return run_source_candidate_probe(
-        [URL],
-        contract_families=["ranking-table"],
-        contract_metadata=[metadata],
-        visible_title_selectors=[".board__title"],
-        opener=transport,
-        ledger_path=tmp_path / "ledger.json",
-        feasibility_dir=tmp_path / "drafts",
-        keep_captures=tmp_path / "captures",
-    )
+    with pytest.MonkeyPatch.context() as patch:
+        DoorSeam(patch).opener(transport)
+        return run_source_candidate_probe(
+            [URL],
+            contract_families=["ranking-table"],
+            contract_metadata=[metadata],
+            visible_title_selectors=[".board__title"],
+            ledger_path=tmp_path / "ledger.json",
+            feasibility_dir=tmp_path / "drafts",
+            keep_captures=tmp_path / "captures",
+        )
 
 
 def test_explicit_exception_gets_once_and_retains_accepted_proof(tmp_path):
@@ -123,7 +125,7 @@ def test_default_404_refusal_remains(tmp_path):
     assert transport.calls == ["HEAD"]
 
 
-@pytest.mark.parametrize("head", [403, 429, 500, 502, 503])
+@pytest.mark.parametrize("head", [429, 500, 502, 503])
 def test_exception_never_relaxes_other_denials(tmp_path, head):
     transport = Transport(head=head)
     report, code = probe(tmp_path, transport)

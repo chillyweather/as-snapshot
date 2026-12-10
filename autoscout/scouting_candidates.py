@@ -40,6 +40,7 @@ from autoscout.visible_risk_coverage import coverage_for_evidence
 from autoscout.visible_risk_coverage import failed_coverage
 from autoscout.visible_risk_coverage import not_run_coverage
 from autoscout.visible_risk_coverage import recorded_coverage
+from autoscout.year_end_list import new_year_end_list_reasons
 
 INELIGIBLE_CANDIDATE_CATEGORIES = {
     "fiction",
@@ -516,7 +517,15 @@ class ScoutingCandidate:
             return ", ".join(value)
         return str(value)
 
-    def material_change_reasons(self, history: dict[str, Any] | None) -> list[str]:
+    def material_change_reasons(
+        self, history: dict[str, Any] | None, year_end_list_names: frozenset[str] = frozenset()
+    ) -> list[str]:
+        """The Material Changes of this appearance against the stored *history* record.
+
+        *year_end_list_names* are the configured Year-End List sources: a
+        watched book that one of them names for the first time has changed
+        (#1304). Without them that rule never applies.
+        """
         if not history:
             return []
         reasons = []
@@ -562,6 +571,7 @@ class ScoutingCandidate:
             reasons.append("explicit reset")
         if history.get("accepted_correction_changed_identity_or_status"):
             reasons.append("accepted correction changed identity or status")
+        reasons.extend(new_year_end_list_reasons(self.data.get("source_evidence"), history, year_end_list_names))
         return reasons
 
     def editor_row(self) -> dict[str, str]:

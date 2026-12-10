@@ -27,6 +27,7 @@ from autoscout.source_page_identity import ranking_mention_is_grounded
 from autoscout.source_page_identity import ranking_rows
 from autoscout.source_page_identity import validate_page_shape
 from autoscout.source_probe import probe_source_candidates
+from tests.door_fakes import DoorSeam
 
 URL = "https://www.publishnews.com.br/ranking-nielsen/semanal/9"
 HEADING = "Lista Nielsen-PublishNews de Mais Vendidos de Não Ficção Trade de 03/08/2026 a 09/08/2026"
@@ -216,7 +217,7 @@ def test_ranking_page_shape_uses_dynamic_period_identity_and_pinned_reference_da
 
 
 def test_probe_rejection_stdout_exposes_bounded_visible_row_structure(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+    door_seam: DoorSeam, tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _pin_probe_date(monkeypatch)
     malformed_rows = (
@@ -241,13 +242,13 @@ def test_probe_rejection_stdout_exposes_bounded_visible_row_structure(
             return None
 
     metadata = {**RANKING_METADATA, "ranking_expected_raw_row_count": 2}
+    door_seam.opener(lambda _request, **_kwargs: Response())
     code = probe_source_candidates(
         [URL],
         contract_families=["ranking-table"],
         contract_metadata=[metadata],
         ledger_path=tmp_path / "ledger.json",
         feasibility_dir=tmp_path / "drafts",
-        opener=lambda _request, **_kwargs: Response(),
     )
     report = json.loads(capsys.readouterr().out)
     assert code == 1, report
@@ -263,14 +264,14 @@ def test_probe_rejection_stdout_exposes_bounded_visible_row_structure(
 
 
 def test_probe_rejects_unsupported_rank_source_before_network_or_storage(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    door_seam: DoorSeam, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
+    door_seam.opener(lambda *_args, **_kwargs: pytest.fail("network must not be called"))
     code = probe_source_candidates(
         [URL],
         contract_families=["ranking-table"],
         contract_metadata=[{**RANKING_METADATA, "ranking_rank_source": "unsupported"}],
         ledger_path=tmp_path / "ledger.json",
-        opener=lambda *_args, **_kwargs: pytest.fail("network must not be called"),
     )
     report = json.loads(capsys.readouterr().out)
     assert code == 2
@@ -279,7 +280,7 @@ def test_probe_rejects_unsupported_rank_source_before_network_or_storage(
 
 
 def test_probe_retains_document_order_metadata_in_capture_draft_and_ledger(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+    door_seam: DoorSeam, tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _pin_probe_date(monkeypatch)
     rows = _row(1, "Eu duvido você terminar este livro", "Giuliana Mafra", "9780306406157") + _row(
@@ -302,6 +303,7 @@ def test_probe_retains_document_order_metadata_in_capture_draft_and_ledger(
     captures = tmp_path / "captures"
     drafts = tmp_path / "drafts"
     ledger = tmp_path / "ledger.json"
+    door_seam.opener(lambda _request, **_kwargs: Response())
     code = probe_source_candidates(
         [URL],
         contract_families=["ranking-table"],
@@ -309,7 +311,6 @@ def test_probe_retains_document_order_metadata_in_capture_draft_and_ledger(
         keep_captures=captures,
         ledger_path=ledger,
         feasibility_dir=drafts,
-        opener=lambda _request, **_kwargs: Response(),
     )
     report = json.loads(capsys.readouterr().out)
     assert code == 0, report

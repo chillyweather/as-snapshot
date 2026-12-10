@@ -59,7 +59,7 @@ systemctl --user start autoscout-run.timer autoscout-run-retry.timer autoscout-k
 systemctl --user list-timers 'autoscout-*'
 ```
 
-Expect the three timers with a next start: 01:30 (Kirkus), 02:30 (run) and 04:30 (the second attempt, #1160) Asia/Jerusalem, printed in UTC.
+Expect the three timers with a next start: 00:05 (Kirkus), 01:00 (run) and 03:00 (the second attempt, #1160) Asia/Jerusalem, printed in UTC.
 If the server reboots while the timers are stopped they come back on their own (they stay enabled).
 Do not leave them stopped overnight by accident: a night without a run is reported nowhere, because the morning report is sent by the run.
 
@@ -357,7 +357,7 @@ journalctl --user -fu autoscout-run.service
 
 Expect `200` from the adapter (`docs/operator/run-server.md`, "Prerequisite: the grounded search adapter"); the commit `PRE` is the last JSON-backend run, to compare against. The journal follows the scan (Ctrl-C leaves it running); it takes anywhere up to two hours. It is over when `systemctl --user is-active autoscout-run.service` prints `inactive` and the journal ends with `=== doctor exit code`.
 The same morning email arrives as after a night. (Starting `./scripts/run-weekly` in a terminal also works, but without the unit's environment it needs `AUTOSCOUT_GROUNDED_DISCOVERY_ENDPOINT` exported by hand and it tries to open the review in a browser the server does not have, which makes the log end «attention-required».)
-If the run stops, the morning-report subject and the journal give the stage and the reason token. `state_backend_conflict` (a JSON selection is set somewhere), `state_store_unavailable` (the database is missing at the default path), `state_export_failed` and `state_export_mismatch` are State Store findings: use the doctor table and, if its single action does not clear it, the rollback. Anything else is an ordinary weekly-run problem, to be handled as any night's.
+If the run stops, the morning-report subject and the journal give the stage and the reason token. `state_backend_conflict` (a JSON selection is set somewhere), `state_store_unavailable` (the database is missing at the default path), `state_export_failed`, `state_export_mismatch` and the `state-import` reasons below are State Store findings: use the doctor table and, if its single action does not clear it, the rollback. Anything else is an ordinary weekly-run problem, to be handled as any night's.
 
 Then check it:
 
@@ -402,7 +402,7 @@ Then the doctor and run-health once more (step 8): the line must still say «э�
 
 ### 10. Start the timers
 
-"Stopping and starting the timers". Expect the next starts at 01:30, 02:30 and 04:30.
+"Stopping and starting the timers". Expect the next starts at 00:05, 01:00 and 03:00.
 
 ### 11. The week on SQLite
 
@@ -459,6 +459,12 @@ Expect `state_database_rollback=rolled_back` and `export=unchanged` (or `exporte
 | «В настройках указано неизвестное хранилище …», «База SQLite лежит там, где её нельзя хранить …», «Базу SQLite не удалось прочитать», «Схема базы SQLite не совпадает …», «База SQLite принадлежит другой папке состояния», «Отметка хранилища … повреждена», «Состояние не удалось сравнить …» | The store cannot be checked. | No command: stop and decide. A broken database on the server is rebuilt with `./scripts/state-database rebuild --overwrite` only after you have looked at why it broke; otherwise the rollback for a database that cannot be opened (step 12). |
 
 When a weekly run stops at `state-export` (the report's reason `state_export_failed` or `state_export_mismatch`), nothing was committed and the working tree holds that night's results. Run `./scripts/doctor`; it names the one action. After it, the doctor's next verdict (an unfinished operation or an unsaved result) is handled as for any night (`docs/agents/contracts/doctor-repair-and-recovery.md`). This path was not rehearsed, because it needs a scan.
+
+A pulled commit that changed state files (#1331). The server's database records the digest of the files at its last export. A commit made anywhere else, such as source onboarding in a worktree or a fix on another machine, changes those files without the server's database. After the run pulls it, the files carry another digest, and the export at the end of the run would refuse to write over them. So the run looks before it opens its store, at stage `state-import`:
+
+- Files as the last export left them (every usual night): nothing happens, and nothing is logged.
+- Files changed since, and a rebuild provably loses nothing: the run rebuilds the database from them, as `./scripts/state-database rebuild --overwrite` does, logs `state-import` `ok` with `exported_commit` (the commit whose state the database held) and `commits_imported`, and goes on. That needs all three of: the database has not changed since its last export; the state files are byte-identical to HEAD; and the digest recorded at that export equals the state of one of the 30 newest commits that changed the state directory, so HEAD descends from what the database held.
+- Anything else stops the run at `state-import` before it collects anything, with one of these reasons: `state_import_database_changed` (the database changed after its export: a run that did not save its state), `state_import_files_not_committed` (the files differ from HEAD), `state_import_export_not_in_history` (no recent commit holds what the database last exported), `state_import_failed` (the rebuild failed). Nothing was written but the run log. Run `./scripts/doctor` and follow the table above.
 
 `./scripts/doctor --recover` never repairs a State Store finding: which side wins is a data decision.
 

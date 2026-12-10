@@ -11,6 +11,7 @@ from typing import Any
 import pytest
 
 from autoscout import kirkus_precollection
+from autoscout import web_door
 from autoscout import weekly_workflow
 from autoscout.doctor import DiagnosisClass
 from autoscout.doctor import DoctorSeams
@@ -435,9 +436,11 @@ def test_a_kirkus_request_thread_that_dies_keeps_its_traceback(monkeypatch, caps
     def bad_status(*_args: Any, **_kwargs: Any) -> Any:
         raise http.client.BadStatusLine("garbage")
 
-    monkeypatch.setattr(kirkus_precollection.kirkus_listing, "open_without_redirect", bad_status)
+    monkeypatch.setattr(web_door, "transport", bad_status)
 
-    page = kirkus_precollection.fetch_page("https://www.kirkusreviews.com/x")
+    url = "https://www.kirkusreviews.com/x"
+    with web_door.admit(url, owner=object(), wait=lambda _seconds: None):
+        page = kirkus_precollection.fetch_page(url)
 
     assert page["status"] is None
     assert "BadStatusLine" in capsys.readouterr().err

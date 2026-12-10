@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+# Blessed repository launcher for the editor's notes on rights holders (#1259).
+#
+# Callable without spelling `python`. Resolves a usable project
+# interpreter deterministically and execs the command. `list` is read-only;
+# `add` and `remove` print a preview and change nothing unless
+# --confirmed-by-editor is given (see
+# docs/agents/contracts/rights-holder-notes.md).
+#
+# Usage (from repository root or any subdirectory):
+#   ./scripts/rights-holder-notes list [--json]
+#   ./scripts/rights-holder-notes add --group <name> --kind cannot|works --text "<words>" [--date YYYY-MM-DD] [--new-group] [--confirmed-by-editor]
+#   ./scripts/rights-holder-notes remove --id <id> [--confirmed-by-editor]
+
+set -euo pipefail
+
+# -- Resolve repository root ------------------------------------------------
+REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+
+# -- Resolve project interpreter --------------------------------------------
+# 1. The project-local virtualenv (fastest, no PATH lookup).
+declare VENV_PYTHON="${REPO_ROOT}/.venv/bin/python"
+if [[ -x "${VENV_PYTHON}" ]]; then
+    INTERPRETER="${VENV_PYTHON}"
+elif command -v python3 >/dev/null 2>&1; then
+    # 2. Host python3 (fallback).
+    INTERPRETER="$(command -v python3)"
+else
+    echo "auto-scout: no usable Python interpreter found" >&2
+    echo "  checked: ${VENV_PYTHON} (not executable)" >&2
+    echo "  python3 not on PATH" >&2
+    exit 1
+fi
+
+# -- Change to repository root before exec ----------------------------------
+cd "${REPO_ROOT}"
+
+# -- Exec canonical command -------------------------------------------------
+exec "${INTERPRETER}" -m autoscout rights-holder-notes "$@"

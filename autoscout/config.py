@@ -14,6 +14,7 @@ from __future__ import annotations
 import json
 import re
 import sys
+from collections.abc import Mapping
 from dataclasses import dataclass
 from dataclasses import field
 from pathlib import Path
@@ -29,8 +30,17 @@ from autoscout.collection_schedule import COLLECTION_WEEKDAY_FIELD
 from autoscout.collection_schedule import NEXT_DUE_DATE_FIELD
 from autoscout.collection_schedule import NOT_DUE_FIELD
 from autoscout.collection_schedule import collection_weekday_error
+from autoscout.hidden_card_categories import HIDDEN_CARD_CATEGORIES_FIELD
+from autoscout.hidden_card_categories import HIDDEN_CARD_EXCEPTIONS_FIELD
+from autoscout.hidden_card_categories import hidden_card_categories_error
 from autoscout.json_io import read_json
+from autoscout.list_page_run import validate_list_page_run_declaration
+from autoscout.ranking_contributors import foreign_ranking_contributor_error
+from autoscout.ranking_detail_route import foreign_page_allowance_error
 from autoscout.ranking_detail_route import ranking_detail_requested_fields
+from autoscout.run_tape import RUN_TAPE_CONFIG_KEY
+from autoscout.run_tape import run_tape_config_errors
+from autoscout.runtime_budget import validate_nonfiction_fr_item_limit
 from autoscout.russian_edition_settings import CONFIG_KEYS as RUSSIAN_EDITION_CONFIG_KEYS
 from autoscout.russian_edition_settings import config_errors as russian_edition_config_errors
 from autoscout.source_collectors.base import CONTRACT_FAMILIES
@@ -38,6 +48,7 @@ from autoscout.source_contribution import validate_no_entries_declaration
 from autoscout.source_failure_streaks import THRESHOLD_CONFIG_KEY as STREAK_THRESHOLD_CONFIG_KEY
 from autoscout.source_failure_streaks import threshold_error as streak_threshold_error
 from autoscout.source_metadata import EXACT_BOOK_LIST_FIELDS
+from autoscout.source_metadata import PAGE_CATEGORY_ALLOWLIST_FIELD
 from autoscout.source_metadata import RANKING_FIELD_SPECS_BY_NAME
 from autoscout.source_metadata import RANKING_RANK_SOURCES
 from autoscout.source_metadata import RANKING_TABLE_FIELDS
@@ -53,6 +64,8 @@ from autoscout.source_week_freshness import validate_source_week_freshness_decla
 from autoscout.state_store import STATE_BACKEND_CONFIG_KEY
 from autoscout.state_store import STATE_BACKENDS
 from autoscout.state_store import STATE_DATABASE_CONFIG_KEY
+from autoscout.year_end_list import LIST_KIND_FIELD
+from autoscout.year_end_list import validate_list_kind_declaration
 
 # The Amazon Charts marketplace is a host-and-language pair: the German
 # chart must declare language de on www.amazon.de, and the English charts
@@ -93,6 +106,8 @@ _TOP_LEVEL_KNOWN_KEYS: set[str] = {
     "russian_edition_checks",
     # Issue #1181: the weekly run's Russian-edition stage and its limits. Off unless true.
     *RUSSIAN_EDITION_CONFIG_KEYS,
+    # Issue #1362: record the night's model calls on a Run Tape. Off unless {"record": true}.
+    RUN_TAPE_CONFIG_KEY,
     "weekly_portfolio",
     # Issue #1057: the weekday annual and monthly sources are collected on.
     COLLECTION_WEEKDAY_FIELD,
@@ -171,6 +186,7 @@ _SOURCE_KNOWN_KEYS: set[str] = {
     "between_editions_page_heading",
     "between_editions_reason",
     ANNUAL_EDITION_FIELD,
+    LIST_KIND_FIELD,
     "source_week_max_age_days",
     "codex_artifact_dir",
     "collector_mentions",
@@ -181,6 +197,9 @@ _SOURCE_KNOWN_KEYS: set[str] = {
     "enable_real_backend",
     "expected_page_heading",
     "expected_sort_label",
+    PAGE_CATEGORY_ALLOWLIST_FIELD,
+    HIDDEN_CARD_CATEGORIES_FIELD,
+    HIDDEN_CARD_EXCEPTIONS_FIELD,
     "headline_card_titles",
     "children_byline_markers",
     "eligibility_outside_knowledge",
@@ -279,6 +298,9 @@ _SOURCE_KNOWN_KEYS: set[str] = {
 
 _SOURCE_REQUIRED_KEYS: set[str] = {"name"}
 
+# Alias source fields and the canonical field each must equal when both are supplied.
+SOURCE_FIELD_ALIASES: dict[str, str] = {"signal_family": "family", "refresh_cadence": "check_frequency"}
+
 _SOURCE_KEY_TYPES: dict[str, type | tuple[type, ...]] = {
     "name": str,
     "family": str,
@@ -299,6 +321,9 @@ _SOURCE_KEY_TYPES: dict[str, type | tuple[type, ...]] = {
     "enable_live": bool,
     "expected_page_heading": str,
     "expected_sort_label": str,
+    PAGE_CATEGORY_ALLOWLIST_FIELD: list,
+    HIDDEN_CARD_CATEGORIES_FIELD: list,
+    HIDDEN_CARD_EXCEPTIONS_FIELD: list,
     "headline_card_titles": bool,
     "children_byline_markers": list,
     "eligibility_outside_knowledge": bool,
@@ -315,6 +340,7 @@ _SOURCE_KEY_TYPES: dict[str, type | tuple[type, ...]] = {
     "between_editions_page_heading": str,
     "between_editions_reason": str,
     ANNUAL_EDITION_FIELD: dict,
+    LIST_KIND_FIELD: str,
     "source_week_max_age_days": int,
     "extraction_backend": str,
     "enable_real_backend": bool,
@@ -384,7 +410,7 @@ _SOURCE_KEY_TYPES: dict[str, type | tuple[type, ...]] = {
     **{field: str for field in SOURCE_LAYOUT_FIELDS},
     "contract_family": str,
     **{
-        field: {"bool": bool, "list": list, "int": int, "string": str}[spec.value_kind]
+        field: {"bool": bool, "list": list, "int": int, "string": str, "object": dict}[spec.value_kind]
         for field, spec in RANKING_FIELD_SPECS_BY_NAME.items()
     },
     **{
@@ -479,6 +505,9 @@ class SourceConfig:
     url_stability: str = ""
     extraction_notes: str = ""
     expected_page_heading: str = ""
+    page_category_allowlist: list[str] = field(default_factory=list)
+    hidden_card_categories: list[str] = field(default_factory=list)
+    hidden_card_exceptions: list[dict[str, str]] = field(default_factory=list)
     headline_card_titles: bool = False
     children_byline_markers: list[str] = field(default_factory=list)
     eligibility_outside_knowledge: bool = False
@@ -660,6 +689,8 @@ def _validate_top_level(raw: Any, *, advisory_stage_keys: bool = True) -> list[s
         errors.append(f"top-level config: {streak_error}")
     if advisory_stage_keys:
         errors.extend(f"top-level config: {error}" for error in russian_edition_config_errors(raw))
+        # The recorder logs a bad value as its own problem and leaves the night untaped (#1362).
+        errors.extend(f"top-level config: {error}" for error in run_tape_config_errors(raw))
     if isinstance(raw.get(STATE_BACKEND_CONFIG_KEY), str) and raw[STATE_BACKEND_CONFIG_KEY] not in STATE_BACKENDS:
         errors.append(
             f"top-level config: '{STATE_BACKEND_CONFIG_KEY}' must be one of {', '.join(STATE_BACKENDS)}, "
@@ -790,6 +821,16 @@ def _validate_source(source: Any, index: int, label: str) -> list[str]:
             validate_ipc_top40_declaration(source)
         except IpcTop40Error as exc:
             errors.append(f"{label}: {exc}")
+    if contract == "json-book-list":
+        from autoscout.json_book_list import JsonBookListError
+        from autoscout.json_book_list import validate_declaration as validate_json_book_list_declaration
+        from autoscout.json_book_list import validate_heading as validate_json_book_list_heading
+
+        try:
+            validate_json_book_list_declaration(source)
+            validate_json_book_list_heading(source, required=True)
+        except JsonBookListError as exc:
+            errors.append(f"{label}: {exc}")
     if contract == "perlentaucher-daily-digest":
         from autoscout.perlentaucher_digest import PerlentaucherError
         from autoscout.perlentaucher_digest import validate_declaration as validate_perlentaucher_declaration
@@ -828,6 +869,14 @@ def _validate_source(source: Any, index: int, label: str) -> list[str]:
         award_list_error = validate_award_list_declaration(source)
         if award_list_error:
             errors.append(f"{label}: {award_list_error}")
+    from autoscout.page_category_allowlist import validate_declaration as validate_page_category_declaration
+
+    page_category_error = validate_page_category_declaration(source)
+    if page_category_error:
+        errors.append(f"{label}: {page_category_error}")
+    hidden_cards_error = hidden_card_categories_error(source)
+    if hidden_cards_error:
+        errors.append(f"{label}: {hidden_cards_error}")
     if contract == "ranking-table" and source.get("metadata_exact_book_list") is True:
         errors.append(f"{label}: ranking-table must not set metadata_exact_book_list")
     ranking_contract = contract == "ranking-table" or (
@@ -848,6 +897,18 @@ def _validate_source(source: Any, index: int, label: str) -> list[str]:
             ranking_error = str(exc)
         if ranking_error:
             errors.append(f"{label}: {ranking_error}")
+    contributor_error = foreign_ranking_contributor_error(source)
+    if contributor_error:
+        errors.append(f"{label}: {contributor_error}")
+    page_allowance_error = foreign_page_allowance_error(source)
+    if page_allowance_error:
+        errors.append(f"{label}: {page_allowance_error}")
+    list_page_error = validate_list_page_run_declaration(source)
+    if list_page_error:
+        errors.append(f"{label}: {list_page_error}")
+    item_limit_error = validate_nonfiction_fr_item_limit(source)
+    if item_limit_error:
+        errors.append(f"{label}: {item_limit_error}")
     no_entries_error = validate_no_entries_declaration(source)
     if no_entries_error:
         errors.append(f"{label}: {no_entries_error}")
@@ -857,6 +918,9 @@ def _validate_source(source: Any, index: int, label: str) -> list[str]:
     annual_edition_error = validate_annual_edition_declaration(source)
     if annual_edition_error:
         errors.append(f"{label}: {annual_edition_error}")
+    list_kind_error = validate_list_kind_declaration(source)
+    if list_kind_error:
+        errors.append(f"{label}: {list_kind_error}")
     source_week_error = validate_source_week_freshness_declaration(source)
     if source_week_error:
         errors.append(f"{label}: {source_week_error}")
@@ -867,9 +931,10 @@ def _validate_source(source: Any, index: int, label: str) -> list[str]:
         ):
             errors.append(f"{label}: adult_nonfiction_exclusions must contain non-empty strings")
 
-    for alias, canonical in (("signal_family", "family"), ("refresh_cadence", "check_frequency")):
-        if alias in source and canonical in source and str(source[alias]).strip() != str(source[canonical]).strip():
-            errors.append(f"{label}: '{alias}' must equal '{canonical}' when both are supplied")
+    for alias in SOURCE_FIELD_ALIASES:
+        alias_error = source_alias_error(source, alias)
+        if alias_error:
+            errors.append(f"{label}: {alias_error}")
 
     if "max_response_bytes" in source:
         max_bytes = source.get("max_response_bytes")
@@ -1011,6 +1076,18 @@ def _validate_russian_check(check: Any, index: int, label: str) -> list[str]:
             errors.append(f"{label}: '{key}' must be {expected}, got {actual}")
 
     return errors
+
+
+def source_alias_error(source: Mapping[str, Any], alias: str) -> str:
+    """Return an error when a validated alias field disagrees with its canonical field, or ``""``.
+
+    The add-source preview applies the same check before it issues a
+    confirmation token (Issue #1293).
+    """
+    canonical = SOURCE_FIELD_ALIASES[alias]
+    if alias in source and canonical in source and str(source[alias]).strip() != str(source[canonical]).strip():
+        return f"'{alias}' must equal '{canonical}' when both are supplied"
+    return ""
 
 
 def _source_label(source: Any, index: int) -> str:

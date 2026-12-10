@@ -16,13 +16,13 @@ from urllib.error import HTTPError
 
 import pytest
 
-import autoscout.source_collectors as collectors
 from autoscout.codex_recovery import ProductionCodexCaptureAdapter
 from autoscout.runtime_budget import CAPTURE_SOURCE_RETRY_TIMEOUT_SECONDS
 from autoscout.runtime_budget import capture_runtime_budget_for
 from autoscout.runtime_budget import capture_source_allowance_for
 from autoscout.source_collection import prepare_codex_extraction_worklist
 from autoscout.source_collectors.agent_fetch import parse_retry_after
+from tests.door_fakes import DoorSeam
 
 RUN_DATE = "2026-11-08"
 REPORTING_PERIOD = "2026-11-01 - 2026-11-08"
@@ -177,7 +177,7 @@ class ScriptedOpener:
         self.urls: list[str] = []
         self.timeouts: list[float] = []
         self.list_rows = 1
-        monkeypatch.setattr(collectors, "urlopen", self._open)
+        DoorSeam(monkeypatch).opener(self._open)
 
     def _open(self, request: Any, timeout: float) -> FakeResponse:
         url = request.full_url

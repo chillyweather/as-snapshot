@@ -91,6 +91,7 @@ pip install -e ".[dev]"
 ruff format --check . && ruff check . && mypy autoscout/ && pytest tests/
 ```
 
+`./scripts/setup-venv` builds this checkout's `.venv` on a uv-managed Python of the version in `.python-version`, with a current OpenSSL (#1247).
 Run `./scripts/check` to execute the full CI gate locally, including the CLI smoke checks and fixture artifact-parity checks.
 
 ## Commands
@@ -138,7 +139,7 @@ Weekly production use with one editor.
 The source portfolio has 40 active sources in ten languages.
 
 An agent can scout and prepare new sources overnight on request; the operator confirms each one in the morning.
-Since 2026-11-10 the weekly scan also runs from a timer on the operator's home server, every night at 02:30 Asia/Jerusalem, with the Kirkus pass at 01:30 (ADR 0021, ADR 0022); the editor can still start a run through her agent, on that server. The timer units are in `deploy/server/`, with install steps in `docs/operator/run-server.md`.
+Since 2026-11-10 the weekly scan also runs from a timer on the operator's home server, every night at 01:00 Asia/Jerusalem, with the Kirkus pass at 00:05 (since 2026-11-26; earlier 02:30 and 01:30; ADR 0021, ADR 0022); the editor can still start a run through her agent, on that server. The timer units are in `deploy/server/`, with install steps in `docs/operator/run-server.md`.
 Not built yet: automatic source-health monitoring and a schedule for night scouting.
 [PLAN.md](PLAN.md) tracks what works today against what is planned.
 

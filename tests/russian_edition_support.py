@@ -187,6 +187,35 @@ class FakeMatcher:
         return answer
 
 
+class FakeProposer:
+    """Proposes the given spellings per Latin author; records every call's authors and timeout.
+
+    ``result`` replaces the answer (``None``, a malformed one); ``raises`` is raised instead.
+    """
+
+    def __init__(
+        self,
+        spellings: dict[str, list[str]] | None = None,
+        *,
+        result: Any = ...,
+        raises: BaseException | None = None,
+    ) -> None:
+        self.spellings = spellings or {}
+        self.result = result
+        self.raises = raises
+        self.calls: list[list[str]] = []
+        self.timeouts: list[float] = []
+
+    def propose(self, authors: Any, *, timeout: float) -> Any:
+        self.calls.append(list(authors))
+        self.timeouts.append(timeout)
+        if self.raises is not None:
+            raise self.raises
+        if self.result is not ...:
+            return self.result
+        return {author: list(self.spellings[author]) for author in authors if author in self.spellings}
+
+
 def book(candidate_id: str, title: str, author: str, *, first_year: int | None = None, **extra: Any) -> dict[str, Any]:
     record: dict[str, Any] = {
         "identity_key": f"{title.casefold()}|{author.casefold()}",

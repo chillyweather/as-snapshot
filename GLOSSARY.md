@@ -40,6 +40,31 @@ A `confirmed` or `unconfirmed` finding is shown as a mark in the review with its
 It is separate from the editorial Russian-edition status and never sets Found in Russian.
 _Avoid_: Found in Russian, Russian-edition status, exclusion
 
+**Ourhouse Rights-request Mark**:
+What Housedb, Ourhouse's database, records about a request Ourhouse's rights department received for one Scouting Candidate (#1241): the status id and name and the dates of its last change and of the request, kept in Candidate History as `ourhouse_rights_request` by the offline weekly stage.
+It states the status as recorded and adds no conclusion; the book stays in the review, and its order, tabs and scores never read it.
+_Avoid_: rights availability, editor decision, the request's notes
+
+**Ourhouse Catalogue Mark**:
+What Housedb's catalogue holds of one Scouting Candidate (#1240): the book itself, when the Ourhouse group already publishes it or has it in production (its Russian title, project status and group publisher), or else an author of the same name, when the group publishes one (up to three of their Russian titles; a name cannot tell namesakes apart), kept in Candidate History as `ourhouse_catalogue`.
+It sits beside the Russian-edition Finding and never replaces it; order, tabs, visibility and scores never read it.
+_Avoid_: Russian-edition Finding, Found in Russian
+
+**Amazon List Mark**:
+What the stored Amazon Best Sellers lists show of one Scouting Candidate (#1322), found by its own ISBN in the Amazon list history by the offline weekly stage and kept in Candidate History as `amazon_lists`: one entry for each marketplace on whose lists the book was found, by marketplace name, each with the matched identifier, the star rating and number of ratings with the date they were read, one position for each list whose newest snapshot holds the book (category number and name, rank, snapshot date, previous rank, first-seen date, weeks on list), and the date the book was last seen on any list of that marketplace.
+A marketplace's entry changes only when the book is in a newest snapshot of that marketplace's lists; otherwise it stays as it was, with its dates. It changes list by list and never moves backwards: a list's position goes only when that list has a newer snapshot without the book, an older position or rating never replaces a newer one, and a card without a rating never removes the stored rating. It states what the page showed and adds no conclusion; order, tabs, visibility, priority and scores never read it.
+_Avoid_: Amazon rank, sales, bestseller status, Amazon Charts
+
+**Rights-holder Track Record**:
+How one rights-holder group, a publisher with its imprints or an agency listed in `configs/rights-holder-groups.json`, has answered Ourhouse's rights requests since March 2022 (#1257): how many of its requests have Housedb's status «Проблемы», how many a normal answer and, of those, how many a deal or an offer, with the month of the latest request of each, counted from the Housedb cache by the offline weekly stage into `rights-holder-track-record.json`.
+The review card shows it with the editor's notes for the group as a note, never a filter; nothing of it is stored per Candidate.
+_Avoid_: rights availability, blacklist, sanctions list
+
+**Rights-holder Note**:
+An editor's fact about one rights-holder group that Housedb does not record (#1259): Ourhouse cannot work with it (`cannot`), or a division or route works (`works`), with the date and the editor's wording verbatim, kept in `rights-holder-notes.json` in the state directory and changed only by the two-phase `rights-holder-notes` command.
+The review card shows it after the group's Rights-holder Track Record; it is never a filter and never an Editorial Taste Profile entry.
+_Avoid_: hard rule, exclusion, blacklist
+
 **Check Coverage**:
 The closed operational coverage result for Russian-edition Verification.
 Canonical values are `complete`, `partial`, `not_run`, and `failed`.
@@ -84,9 +109,21 @@ _Avoid_: hidden risk candidate, legal auto-reject
 Cross-run memory of every Scouting Candidate the editor has seen, including identity, editor status, editor note, and last-seen date. Candidate History is what lets a weekly run honor Reject and Already Known, detect Material Change, and present updates instead of rediscoveries. It persists between runs and is distinct from any single run's output artifacts. Each record also keeps every confirmed editor decision with its date in `editor_decisions` (#1053).
 _Avoid_: single-run log, config snippet, editor-facing column
 
+**Book Number**:
+The permanent number of a book, shown in the `#` column of the review and on its card (#1246). A book gets it once, when it first enters Candidate History, and keeps it through re-renders, hides, merges and backfills; no number is ever given twice. After a merge the book shows the lowest number of the merged books, and each of their numbers still names it. It is kept with the durable Candidate ID in the identity alias table.
+_Avoid_: row number, position, index
+
 **State Store**:
 The single interface through which the canonical cross-week collections, Candidate History and the dated decision log among them, are read and written (ADR 0023). It has a JSON and a SQLite backend; the database file is never committed, and Git keeps a deterministic JSON export of it, with Candidate History as one file per candidate. The run server is its only writer. Run artifacts, pre-collection results, the per-source seen ledgers, source row history, runs and metrics, and the editorial memory index are outside it.
 _Avoid_: database, state files, cache
+
+**Run Tape**:
+The recorded answers one start of a night received from outside the process, with a manifest (#1362). Each answer is kept under its question, so a later replay finds it by what was asked, not by its position; the manifest names the code, the state and the config the start ran with and whether the tape is complete. A Run Tape is machine-local, under `data/run-tapes/`, and never committed or sent; a recorder failure leaves the night untaped or its tape incomplete, never stopped. Its web tape holds the night's HTTP requests and their answers, one cassette per stage (#1364). A request that failed is on the tape with its failure, and a replay raises the same failure (#1365). A tape keeps no credential: each is removed when it is recorded, and a tape a scan after the run still finds one on is deleted (#1366). It also keeps the Web Door's decisions not to send a request for a reason of the moment (a cap used up, a wait refused, a handoff not kept), so a replay gives such a request the night's outcome instead of deciding it again (#1422).
+_Avoid_: run log, cassette, recording of the review
+
+**Saved Result**:
+What a pass that is not traffic of the run process gave one night, kept on its Run Tape under the pass's name (#1367): whether the pass ran in that start, the report it gave the workflow, a failed, partial, stale or missing outcome included, and the files of its machine-local directory that the rest of the night reads. The Publishers Marketplace deals pass, the Publishers Weekly issue pass and a Kirkus pre-collection result are saved this way; a Night Replay feeds each pass its Saved Result where the night received it and runs no pass. The Housedb pull, the Housedb catalogue check and the Amazon list history are saved too (#1368), with whether the night's machine had Housedb; for the last two the Saved Result holds the answers the stage got inside it (its lookups, its reads of the history) rather than files.
+_Avoid_: cached pass, pass snapshot, recorded mailbox
 
 **Artifact Freshness**:
 Artifact Freshness is the closed state of an extraction artifact relative to the current operation: Fresh, Reused, or Unbound.
@@ -187,7 +224,7 @@ The first repeatable automated AutoScout system for weekly reports, using easy/o
 _Avoid_: Stage 1 prototype, manual-import workflow
 
 **Material Change**:
-A change significant enough to resurface a suppressed or previously seen Scouting Candidate, such as a new Independent Signal family, meaningful Signal Strength improvement, Russian-publication status change, Visible Risk status change, editor reset or tracking request, accepted editor correction that changes identity or status, or metadata correction that changes identity or exclusion status. Raw duplicate links, minor enrichment, or another mention from the same source family are not Material Changes by themselves.
+A change significant enough to resurface a suppressed or previously seen Scouting Candidate, such as a new Independent Signal family, meaningful Signal Strength improvement, Russian-publication status change, Visible Risk status change, editor reset or tracking request, accepted editor correction that changes identity or status, metadata correction that changes identity or exclusion status, or a first mention by a Year-End List of a book the editor watches. Raw duplicate links, minor enrichment, or another mention from the same source family are not Material Changes by themselves.
 _Avoid_: minor metadata update, duplicate link, same-family mention
 
 **Evidence Note**:
@@ -239,6 +276,14 @@ _Avoid_: deleting retired cards, hiding by lifecycle status alone, Hard Rule on 
 An Editorial Taste Profile entry that nudges a matching Scouting Candidate's priority label by exactly one step, up or down, with the reason shown on the editor-facing row. A Soft Preference never hides a candidate and never overrides hard floors such as clear visible risk forcing priority D.
 _Avoid_: hidden reweighting, multi-step boost, exclusion rule
 
+**Reason Catalogue**:
+The versioned list of the editor's recurring reasons, each with an identifier, a short name in English and in Russian, and a one-sentence definition. Rejection reasons and reasons for interest are separate groups. It carries no note text, and its version is a digest of its content. A reason in it takes effect nowhere; it becomes a Soft Preference only through `editorial-profile add` and the editor's confirmation (#1351, #895).
+_Avoid_: rule list, Hard Rule, learned reasons
+
+**Note Label**:
+The outcome of sorting one note against a Reason Catalogue: one or more reasons with the supporting words, or unclear, or a recorded failure. A note the model read and gave no reason is labelled as fitting no reason. A Note Label is a model's reading, keyed by Candidate ID and decision date, and is never a feedback dimension the editor confirmed (#1351).
+_Avoid_: feedback dimension, confirmed reason, note type
+
 **Unique Contribution Rate**:
 The share of a configured source's mentions, over a trailing window, that no other configured source surfaced. Together with corroboration rate and editor yield it measures a source's value: low unique contribution does not make a source worthless (corroboration still raises signal counts), but marks it as a first candidate for retirement.
 _Avoid_: raw mention volume, source quality score, automatic removal trigger
@@ -247,13 +292,37 @@ _Avoid_: raw mention volume, source quality score, automatic removal trigger
 A file-backed copy of one source interaction, such as a live response or an extraction response, written by the shared bounded capture writer under the configured capture bound. The live response capture is evidence and its bound failure fails the source closed; the extraction response capture is optional observability and its failure only records a diagnostic. Capture diagnostics never contain filesystem paths.
 _Avoid_: raw log dump, unbounded page save, silent capture failure
 
+**Night Replay**:
+A rerun of a recorded night on the current code with every outside answer taken from Git history or from a Run Tape. It makes no request, no model call and no write to the checkout or the production State Store, and it ends in a verdict on whether the night comes out as it did. The first slice replays the first half of a night (finalization and the MVP Pipeline) from Git alone (`./scripts/replay-night`, #1359). It replays one night or a range of nights, and a night whose evidence is not in Git is not replayable, never a difference (#1360). A night whose published start has a complete Run Tape is replayed whole through the weekly workflow, every model call answered from the tape (#1363).
+_Avoid_: rerun, backfill, live retry
+
+**Tape Miss**:
+A question asked during a Night Replay that the Run Tape has no answer for: a model call whose request differs from every recorded one, or a request to the outside world the tape does not hold, such as a web request its stage's cassette has no answer for. It ends the replay of that night with the stage and the question named, and never falls through to a real call or a guess; `tape miss` is its own verdict and exit code (#1363).
+_Avoid_: cache miss, replay error, missing answer
+
+**Virtual Time**:
+The time a stage reads during a Night Replay: the time the night had reached at the same point, not the replay's own (#1369). Each thread's clock moves to when its answers ended on the night and to when the night reached each stage and log entry, and a pause moves it on without waiting. A stage that stopped at its time budget on the night stops at the same point; when the tape cannot show where, the night is not replayable, naming the stage.
+_Avoid_: fake clock, frozen time, wall time
+
 **Probation Source**:
 A newly accepted configured source that is collected normally but judged on its contribution metrics after a set number of weeks before being considered established. Probation is recorded in configuration as `lifecycle_status: probation`, with `probation_started_at` and `probation_evidence_window_weeks` when the trial is dated; the keep/retire decision is made in a source review conversation, not automatically. The HTML review names a Probation Source in violet, so the editor can judge the source by its books; the colour stays until that decision.
 _Avoid_: auto-added source, trial mention discount, second-class signal
 
+**Year-End List**:
+An annual source that lists the year's best books (`list_kind: best-of`) or the next year's most anticipated books (`list_kind: anticipated`); its year is the source's `annual_edition.edition_year`. A book's Year-End Lists are resolved by source name at render time, from its current evidence and `earlier_source_names`, and are never stored on a mention. A book the editor watches that a Year-End List names for the first time has a Material Change; the weekly run applies this rule, and an identity merge (`merge-candidate-identity`) does not.
+_Avoid_: weekly list, award shortlist, stored list mark
+
 **Work Age**:
 How old the work behind a Scouting Candidate is: the year the work was first published anywhere and how many editions a catalogue knows, with the status `found`, `not_found` or `not_checked`. A translation with a confirmed original edition takes the original's age. A doubtful catalogue match leaves the Work Age unknown, and `not_found` (the catalogue has no agreeing work, usual for a new book) differs from `not_checked`.
 _Avoid_: edition year, publication year of the listed edition, guessed first year
+
+**Web Door**:
+The one way AutoScout's own code sends a request to a web host (`autoscout/web_door.py`, #1386). It reads a URL's host the way the connection will, looks it up in the Host Policy, and refuses before any connection is opened a scheme other than http or https, a host it cannot read, a refused host, a path outside the allowed paths, or a request past the entry's cap. It waits the larger of the pause the caller declares and the entry's minimum delay, counted from the previous request to the entry whoever sent it, in this process or another on the machine (#1391), and sends one request to an entry at a time; an entry's cap counts every process's requests. An entry only the run server may read is refused on any other machine. It has three entries: `send` for one request, `admit` for a request the caller opens itself under its own deadline (it counts as finished when the caller is done reading), and `lease` for a page run that holds the host. Every redirect hop is checked against the table and counts in the cap; a hop into another entry is refused. A refusal is reported as that source's failed fetch, by name. Model backends, the search vendor, the mailbox, mail, Housedb and Git stay outside it.
+_Avoid_: fetcher, HTTP client, rate limiter, proxy
+
+**Host Policy**:
+The table of each web host's terms for AutoScout (`configs/host-policy.json`): whether AutoScout may read it at all, which paths, the minimum delay between any two requests, an optional cap per window, whether only the run server may read it, the last robots reading, and the basis (the issue, ADR, permission or config note behind the entry). One entry may cover a group of hosts, so every national Amazon site is one entry and one queue, kept across the processes of a machine in small files outside the checkout (#1391). An entry marked run-server-only (Amazon, the PW hosts) is refused on any machine that is not the run server. A host with no entry is allowed with the delay its caller declares. A table that does not validate stops a weekly run at Stage 0 (`host_policy_invalid`).
+_Avoid_: allowlist, robots cache, source owner policy
 
 ## Example Dialogue
 
@@ -418,3 +487,25 @@ and counts as one description source. A page owned by the Independent Signal's
 own owner may ground a single-source description, but never supplies an
 independent second source. Shared list pages, site roots, data feeds and other
 list-level endpoints are skipped (Issue #760).
+A row evidence page is read like any other page first. Only when that ordinary
+reading finds no subject text at all (the page would end
+`insufficient_subject_text`) is the page read a second time, in row evidence
+mode, and that second reading is used; every other page keeps its ordinary
+reading unchanged (Issue #1208, Beacon Press product pages). The row evidence
+reading also reads the description from a container with `id="description"`
+and reads inside the ASP.NET page form (`id="aspnetForm"`); both are too
+generic to trust on a page found by search. It also reads two more pieces of
+identity evidence, so a page titled `<site>: <book>` still names its own book.
+The page's first non-empty `<h1>` is offered to the title gate beside the page
+title, never instead of it, when the page title (`og:title` when present, else
+`<title>`) is that heading or starts or ends with it at a delimiter, compared
+after NFC normalization and casefolding; a heading that only names the site,
+or a page with a schema.org title, offers no heading. The byline is an
+`Author:` or `Authors:` label, colon required, printed outside any link, quote
+or list, within a subtitle's length after the offered heading and before the
+description container, followed by the author's name in a link; a trailing
+"(Author)" is dropped. A link to a place on the same page, a link whose text
+is a call to action or section label ("About the author", "See all"), or a
+name followed by another role in parentheses refuses the whole byline. The
+byline names the book's author only when the page states no other author once
+site-name metadata authors are dropped.

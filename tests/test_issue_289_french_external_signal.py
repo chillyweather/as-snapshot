@@ -11,7 +11,6 @@ from urllib.error import HTTPError
 import pytest
 
 import autoscout.source_collection as collection_module
-import autoscout.source_collectors as collectors_module
 from autoscout.codex_recovery import build_codex_extraction_prompt
 from autoscout.codex_workflow import finalize_codex_run
 from autoscout.codex_workflow import prepare_codex_extraction
@@ -24,6 +23,7 @@ from autoscout.source_collection import SourceCollection
 from autoscout.source_collection import prepare_codex_extraction_worklist
 from autoscout.source_metadata import SOURCE_METADATA_FIELDS
 from autoscout.source_metadata import SOURCE_PAGE_IDENTITY_FIELDS
+from tests.door_fakes import DoorSeam
 
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE_NAME = "Académie française Prix de l’essai"
@@ -365,7 +365,9 @@ def test_prepare_rejects_wrong_target_before_capture_and_keeps_healthy_source(
     assert not any(path.name.startswith("codex-capture-wrong-target") for path in tmp_path.iterdir())
 
 
-def test_prepare_marks_http_block_as_source_blocked(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_prepare_marks_http_block_as_source_blocked(
+    door_seam: DoorSeam, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     source = {**french_source(), "source_page_fixture_file": "", "extraction_response_file": ""}
     config = tmp_path / "config.json"
     write_json(config, {"sources": [source]})
@@ -373,7 +375,7 @@ def test_prepare_marks_http_block_as_source_blocked(tmp_path: Path, monkeypatch:
     def blocked(*_args: Any, **_kwargs: Any) -> Any:
         raise HTTPError(SOURCE_URL, 403, "blocked", {}, None)
 
-    monkeypatch.setattr(collectors_module, "urlopen", blocked)
+    door_seam.opener(blocked)
     result = prepare_codex_extraction_worklist(config, tmp_path, "2026-07-17", live=True)
     assert result.source_runs[0]["status"] == "skipped"
     assert result.source_runs[0]["debug_metadata"]["safe_failure_status"] == "source_blocked"

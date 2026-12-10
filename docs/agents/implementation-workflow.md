@@ -12,7 +12,7 @@ When Codex is invoked as the reviewer in step 6, it only reviews and must not ru
 |---|---|---|
 | Lead: planning, investigation, briefs, verification, Git, PR, merge | Fable 5.2 | the main Claude Code thread |
 | Implementer: all code and tests, including review fixes | Opus 5.5, `claude-opus-5-5` | `delegate_task` to the Claude provider |
-| Live Codex extraction, when a criterion needs it | the model and effort in `configs/codex-model-pin.json` | the project's pinned extraction path |
+| Live extraction, when a criterion needs it | the model, effort and backend in `configs/codex-model-pin.json` | the project's pinned extraction path |
 | Reviewer, rounds 1 to 3 | Codex `gpt-6.2-sol`, effort `high` | `codex review --base main -c model="gpt-6.2-sol" -c model_reasoning_effort="high"` from the worktree |
 | Reviewer, rounds after 3 | Fable 5.2 | the lead reads the whole diff in the main thread |
 
@@ -31,7 +31,7 @@ The lead writes no code, tests or docs changes itself, including one-line review
 
 3. **Brief and implement.**
    The lead writes a self-contained brief: goal, root cause or design, files to change, tests to add, acceptance criteria, the `CODING_STANDARDS.md` rules including the #658 product-rule test policy, and "make `./scripts/check` pass".
-   The implementer works in a new isolated worktree (`delegate_task` with `isolation: "worktree"`) cut from `origin/main`, on branch `task/<issue>-<short-slug>`, with its own `.venv` (`.venv/bin/python -m pip install -e ".[dev]"`); `./scripts/check` refuses to run against an environment installed from another checkout.
+   The implementer works in a new isolated worktree (`delegate_task` with `isolation: "worktree"`) cut from `origin/main`, on branch `task/<issue>-<short-slug>`, with its own `.venv` (`.venv/bin/python -m pip install -e ".[dev,pw,tape]"`); `./scripts/check` refuses to run against an environment installed from another checkout.
    When `delegate_task` cannot create the worktree, the lead creates it with `git worktree add` from `origin/main` and points the implementer at it.
    Never implement in the main checkout, and never reuse a worktree left by another task.
    A change under `autoscout/state_store/` also passes `./scripts/check --state-backend sqlite` (see "The suite on both State Store backends" in `CODING_STANDARDS.md`).

@@ -9,13 +9,14 @@ State Store backend (this file runs on both in ``./scripts/check``).
 from __future__ import annotations
 
 import json
-import subprocess
-import sys
+import os
 from datetime import date
 from pathlib import Path
 from typing import Any
 
 import pytest
+from built_once import copy_of_built
+from cli_support import run_cli
 from state_store_support import fail_database_commits
 from state_store_support import read_state
 from state_store_support import seed_state
@@ -43,11 +44,19 @@ def _write_json(path: Path, data: object) -> None:
 class Scenario:
     """A weekly run over four fixture books, with its own state directory."""
 
-    def __init__(self, base: Path) -> None:
+    def __init__(self, base: Path, *, shared: bool = True) -> None:
         self.base = base
         self.config = base / "config.json"
         self.output_dir = base / "output"
         self.state_dir = base / "state"
+        if shared and os.environ.get("AUTOSCOUT_STATE_BACKEND", "json") == "json":
+            # Every test starts from a copy of one such run (#1341): it leaves no path of
+            # its directory in what it writes. Under SQLite the state lives in the test's
+            # own database, so each test runs it.
+            copy_of_built(
+                (__name__, date.today().isoformat()), lambda directory: Scenario(directory, shared=False), base
+            )
+            return
         self.output_dir.mkdir(parents=True)
         self.state_dir.mkdir(parents=True)
         _write_json(
@@ -86,22 +95,14 @@ class Scenario:
         seed_state(self.state_dir, candidate_history=history)
 
     def run_mvp(self) -> None:
-        result = subprocess.run(
-            [
-                sys.executable,
-                "-m",
-                "autoscout",
-                "run-mvp",
-                "--config",
-                str(self.config),
-                "--output-dir",
-                str(self.output_dir),
-                "--state-dir",
-                str(self.state_dir),
-            ],
-            check=False,
-            capture_output=True,
-            text=True,
+        result = run_cli(
+            "run-mvp",
+            "--config",
+            str(self.config),
+            "--output-dir",
+            str(self.output_dir),
+            "--state-dir",
+            str(self.state_dir),
         )
         assert result.returncode == 0, result.stdout + result.stderr
 

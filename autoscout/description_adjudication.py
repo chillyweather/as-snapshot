@@ -2,8 +2,8 @@
 
 Adjudication is one decision: does a public web page really describe this
 book? This module holds the adapter seam, the exact response contract, a
-deterministic replay implementation, the production Codex CLI adapter, citation
-verification in code, and the standalone ``adjudicate-descriptions`` command.
+deterministic replay implementation, the production web-searching adapter
+(Codex CLI or OpenCode CLI), citation verification in code, and the standalone ``adjudicate-descriptions`` command.
 The command selects
 candidates with the existing backfill work-item helper and always writes a
 complete preview artifact. Without ``apply`` it changes no Candidate History
@@ -35,6 +35,8 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from autoscout.bounded_workers import DaemonThreadPool
+from autoscout.codex_model_pin import OPENCODE_CLI_BACKEND
+from autoscout.codex_model_pin import CodexModelPin
 from autoscout.codex_model_pin import ModelPinError
 from autoscout.codex_model_pin import load_adjudication_model_pin
 from autoscout.content_description import DESCRIPTION_AGENT_UNVERIFIED_PROVENANCE
@@ -78,6 +80,8 @@ from autoscout.grounded_description import REASON_AUTHOR_MISMATCH
 from autoscout.grounded_description import REASON_AUTHOR_UNVERIFIABLE as _GROUNDED_REASON_AUTHOR_UNVERIFIABLE
 from autoscout.grounded_description import REASON_EVIDENCE_UNCHANGED
 from autoscout.grounded_description import REASON_FEWER_THAN_TWO
+from autoscout.grounded_description import REASON_HOST_WAIT_EXCEEDS_BUDGET
+from autoscout.grounded_description import REASON_HOST_WAIT_TOO_LONG
 from autoscout.grounded_description import REASON_INSUFFICIENT_DEPTH
 from autoscout.grounded_description import REASON_INVALID_DESCRIPTION
 from autoscout.grounded_description import REASON_INVALID_SOURCE
@@ -86,9 +90,11 @@ from autoscout.grounded_description import REASON_NOT_YET_PUBLISHED
 from autoscout.grounded_description import REASON_SEARCH_OR_FETCH_FAILURE
 from autoscout.grounded_description import REASON_SOURCE_DENYLISTED
 from autoscout.grounded_description import REASON_TITLE_MISMATCH
+from autoscout.grounded_description import REASON_WEB_DOOR_REFUSED
 from autoscout.grounded_description import BoundedHTTPError
 from autoscout.grounded_description import BoundedHTTPFetcher
 from autoscout.grounded_description import SourceClassifier
+from autoscout.grounded_description import WebDoorSkippedPage
 from autoscout.grounded_description import _author_keys
 from autoscout.grounded_description import _normalized_text
 from autoscout.grounded_description import _normalized_token_text
@@ -103,9 +109,14 @@ from autoscout.identity import identity_isbn
 from autoscout.identity import normalize_work_title
 from autoscout.json_io import read_json_or_default
 from autoscout.json_io import write_json
+from autoscout.model_client import OPENCODE_CLI_WEB_SEARCH_BUDGET
 from autoscout.model_client import CodexCliClient
+from autoscout.model_client import ModelCallResult
 from autoscout.model_client import ModelCallStatus
+from autoscout.model_client import ModelClient
+from autoscout.model_client import ModelFailure
 from autoscout.model_client import ModelRequest
+from autoscout.model_client import model_client_for
 from autoscout.pm_publication import is_pm_url
 from autoscout.progress_snapshot import CandidateProgressSnapshot
 from autoscout.progress_snapshot import ProgressSnapshotFailureRecorder
@@ -639,7 +650,15 @@ _DEEP_SEARCH_GUIDANCE = (
 )
 
 
-def build_adjudication_prompt(*, deep: bool = False) -> str:
+def _web_search_budget_guidance(budget: int) -> str:
+    return (
+        f"You may make at most {budget} web searches in total in this call. Once you have used them, "
+        "stop searching and answer with the evidence you have. When it is not enough, set resolved to false "
+        "with a concrete unresolved_reason, as rule 6 says.\n"
+    )
+
+
+def build_adjudication_prompt(*, deep: bool = False, web_search_budget: int = 0) -> str:
     """Build the model-facing prompt for one adjudication call.
 
     Every rule from the working prototype call is stated here verbatim in
@@ -656,6 +675,10 @@ def build_adjudication_prompt(*, deep: bool = False) -> str:
 
     ``deep`` adds the deeper-search guidance for a book the first call left
     at the placeholder (issue #788). The default prompt is unchanged.
+
+    ``web_search_budget`` states how many web searches the call may make
+    (issue #1065), for a backend that stops a call over a hard cap; 0, the
+    Codex CLI's case, leaves the prompt as it was.
     """
     return (
         "Read work_item.json. It holds a list with exactly one work item. Decide whether public "
@@ -682,6 +705,7 @@ def build_adjudication_prompt(*, deep: bool = False) -> str:
         "7. Set unresolved_kind to not_yet_published only when resolved is false because the book is "
         "announced, forthcoming, untitled, or offered for rights and is not yet published, so no page "
         "describes it. Leave unresolved_kind empty in every other case.\n"
+        + (_web_search_budget_guidance(web_search_budget) if web_search_budget > 0 else "")
     )
 
 
@@ -704,24 +728,47 @@ def _bounded_reasoning_effort(value: Any) -> str:
     return effort if _REASONING_EFFORT_SHAPE.match(effort) else ""
 
 
-def _pinned_model_and_effort() -> tuple[str, str]:
-    """The repository's adjudication pin, or two empty strings when it cannot be read.
+def _adjudication_pin() -> CodexModelPin | None:
+    """The repository's adjudication pin, or ``None`` when it cannot be read.
 
     That is the description pin while it is on the Codex CLI, and otherwise
-    the pin file's ``adjudication`` entry (Issue #1149): adjudication searches
-    the web, which only the Codex CLI offers.  Stage 0 stops the weekly run on
-    an unreadable pin before any stage starts, so the empty answer here only
-    keeps construction from raising.
+    the pin file's ``adjudication`` entry (Issues #1149, #1065): adjudication
+    searches the web, which only the Codex CLI and the OpenCode CLI offer.
+    Stage 0 stops the weekly run on an unreadable pin before any stage
+    starts, so ``None`` here only keeps construction from raising.
     """
     try:
-        pin = load_adjudication_model_pin()
+        return load_adjudication_model_pin()
     except ModelPinError:
-        return "", ""
-    return pin.model, pin.reasoning_effort
+        return None
+
+
+def _pinned_model_and_effort() -> tuple[str, str]:
+    """The adjudication pin's model and effort, or two empty strings when it cannot be read."""
+    pin = _adjudication_pin()
+    return (pin.model, pin.reasoning_effort) if pin is not None else ("", "")
+
+
+def _failure_detail(result: ModelCallResult) -> str:
+    """The fixed-text detail of a failed call: its exit code, and why when the backend said.
+
+    A usage limit is named first, so the stage report says so on any backend.
+    """
+    detail = f"exit code {result.returncode}"
+    if result.failure is ModelFailure.USAGE_LIMIT:
+        return f"usage limit ({detail})"
+    if result.failure is not ModelFailure.NONE:
+        return f"{detail} ({result.failure.value})"
+    return detail
 
 
 class CodexDescriptionAdjudicationAdapter:
-    """Production adjudication adapter: one Codex CLI call per candidate.
+    """Production adjudication adapter: one web-searching model call per candidate.
+
+    The call runs on the backend the adjudication pin names (Issue #1065):
+    the Codex CLI, or the OpenCode CLI with its Exa search alone.
+    The class keeps its Codex name; everything below about the command line
+    is the Codex CLI's.
 
     The command shape is the proven prototype shape from issue #638, with
     ``--ignore-user-config`` added: without it the prototype loaded
@@ -762,11 +809,19 @@ class CodexDescriptionAdjudicationAdapter:
         runner: Callable[..., Any] | None = None,
         model: str | None = None,
         reasoning_effort: str | None = None,
+        client: ModelClient | None = None,
     ) -> None:
         self._timeout_seconds = float(timeout_seconds)
         self._runner = runner or _run_codex_subprocess
-        # Always the Codex CLI, whatever backend the description pin names (#1149).
-        self._client = CodexCliClient()
+        pin = _adjudication_pin()
+        # The adjudication pin's backend, never the description pin's (#1149, #1065).
+        if client is not None:
+            self._client = client
+        else:
+            self._client = model_client_for(pin) if pin is not None else CodexCliClient()
+        # Only the OpenCode CLI stops a call over a search cap, so only its prompt names a budget.
+        on_opencode_cli = getattr(self._client, "backend", "") == OPENCODE_CLI_BACKEND
+        self._web_search_budget = OPENCODE_CLI_WEB_SEARCH_BUDGET if on_opencode_cli else 0
         pinned_model, pinned_effort = _pinned_model_and_effort()
         self._model = str(pinned_model if model is None else model).strip()
         self._reasoning_effort = _bounded_reasoning_effort(
@@ -785,7 +840,10 @@ class CodexDescriptionAdjudicationAdapter:
             request = ModelRequest(
                 # The work-item encoder forwards known keys only, so the
                 # search depth reaches the model through the prompt.
-                prompt=build_adjudication_prompt(deep=work_item.get(SEARCH_DEPTH_FIELD) == SEARCH_DEPTH_DEEP),
+                prompt=build_adjudication_prompt(
+                    deep=work_item.get(SEARCH_DEPTH_FIELD) == SEARCH_DEPTH_DEEP,
+                    web_search_budget=self._web_search_budget,
+                ),
                 response_path=response_path,
                 # A bad model name fails as a bounded exit code.
                 model=self._model,
@@ -794,6 +852,12 @@ class CodexDescriptionAdjudicationAdapter:
                 output_schema_path=schema_path,
                 web_search=True,
                 isolated=True,
+                # The Codex CLI reads it from the working directory; the
+                # OpenCode CLI gets it in the message.
+                input_files=(work_path.name,),
+                purpose="description_adjudication",
+                # Each call's usage, its web searches included, is read per book.
+                subject=str(work_item.get("identity_key", "")).strip(),
             )
             # The command decides identity with the raw work-item key, so
             # this side uses the same key and the same comparison. The
@@ -808,12 +872,16 @@ class CodexDescriptionAdjudicationAdapter:
                 raise CodexAdjudicationTimeoutError(f"timeout after {self._timeout_seconds:g}s")
             if result.status is ModelCallStatus.NOT_STARTED:
                 # Fixed text only: ``str(exc)`` can carry the looked-up path.
+                if result.failure is not ModelFailure.NONE:
+                    raise CodexAdjudicationExitError(f"not started ({result.failure.value})")
                 raise CodexAdjudicationExitError("spawn failed") from result.spawn_error
+            if result.status is ModelCallStatus.REFUSED:
+                raise CodexAdjudicationExitError(f"refused ({result.failure.value})")
             if result.status is ModelCallStatus.EXIT_NONZERO:
-                # The integer exit code is the one safe diagnostic: it tells
-                # a model failure from a different CLI failure without
-                # carrying any process output.
-                raise CodexAdjudicationExitError(f"exit code {result.returncode}")
+                # The integer exit code and the failure class are the safe
+                # diagnostics: they tell a usage limit from another model or
+                # CLI failure without carrying any process output.
+                raise CodexAdjudicationExitError(_failure_detail(result))
             if result.status is not ModelCallStatus.ANSWERED:
                 # Fixed text only: an OSError message can carry the path.
                 raise CodexAdjudicationResponseError("unparsable response")
@@ -1354,7 +1422,30 @@ def plan_adjudication_application(
 # A dropped citation is disproof only when the page named a different
 # author. A page that could not be fetched, or that printed no author or
 # title where the check could read it, confirms nothing and refutes nothing.
-_UNVERIFIED_DROP_REASONS = (REASON_SEARCH_OR_FETCH_FAILURE, REASON_AUTHOR_UNVERIFIABLE, REASON_TITLE_MISMATCH)
+# A page the Web Door refused or skipped is not disproof either: it was never read (#1392).
+# The most one re-read of a cited or retained page waits in the Web Door
+# for its host (#1392), instead of the grounded stage's MAX_HOST_WAIT_SECONDS.
+# Adjudication has no deadline of its own, and its paid agent call has already
+# been made when it re-reads the pages, so a page dropped for a short queue is
+# a loss. 30 seconds covers two workers ahead of it on an entry with a 10-second
+# pause (Kirkus, the BNE) and is still far below Amazon's 90 seconds, so an
+# Amazon page behind a recent Amazon request is still skipped with nothing sent.
+ADJUDICATION_MAX_HOST_WAIT_SECONDS = 30.0
+
+
+def adjudication_fetcher() -> BoundedHTTPFetcher:
+    """The fetcher adjudication re-reads pages with when none is given: the ceiling above."""
+    return BoundedHTTPFetcher(max_host_wait_seconds=ADJUDICATION_MAX_HOST_WAIT_SECONDS)
+
+
+_UNVERIFIED_DROP_REASONS = (
+    REASON_SEARCH_OR_FETCH_FAILURE,
+    REASON_AUTHOR_UNVERIFIABLE,
+    REASON_TITLE_MISMATCH,
+    REASON_WEB_DOOR_REFUSED,
+    REASON_HOST_WAIT_EXCEEDS_BUDGET,
+    REASON_HOST_WAIT_TOO_LONG,
+)
 
 
 def _unverified_citation_urls(verification: Mapping[str, Any]) -> list[str]:
@@ -1512,7 +1603,10 @@ def _adjudication_evidence_unchanged(
     Returns ``(True, urls)`` only when every retained page still fetches and
     every fresh evidence digest matches the retained one. Any fetch failure
     or any changed page returns ``(False, [])``: the candidate is eligible
-    again. Classification is recomputed and sent truthfully, with the same
+    again. One exception (#1392): a retained page the Web Door refuses, or
+    skips for its host's wait, with nothing sent cannot be read again by
+    policy, which is no change; its stored digest stands and the gate goes on
+    to the next page. Classification is recomputed and sent truthfully, with the same
     named unclassified-host opt-in verification uses. No page body is
     retained; only the fresh digests are compared.
 
@@ -1557,6 +1651,10 @@ def _adjudication_evidence_unchanged(
                 allow_unclassified_host=True,
                 **({"checked_date": checked_date} if checked_date else {}),
             )
+        except WebDoorSkippedPage as skipped:
+            if skipped.nothing_sent:
+                continue
+            return False, []
         except (BoundedHTTPError, OSError, ValueError):
             return False, []
         if adjudication_evidence_digest(fetched.subject_text) != digest:
@@ -2048,7 +2146,7 @@ def adjudicate_descriptions(
         active_adapter = CodexDescriptionAdjudicationAdapter()
     else:
         raise ValueError(f"unknown adapter kind: {adapter_kind!r}")
-    active_fetcher = fetcher or BoundedHTTPFetcher()
+    active_fetcher = fetcher or adjudication_fetcher()
     active_classifier = classifier or committed_source_classifier()
     call_seconds: list[float] = []
     timeout_count = 0
@@ -2881,7 +2979,7 @@ def verify_adjudication_response(
     toward the source total; its identity note is retained as bounded text.
     No page body is retained anywhere.
     """
-    active_fetcher = fetcher or BoundedHTTPFetcher()
+    active_fetcher = fetcher or adjudication_fetcher()
     active_classifier = classifier or committed_source_classifier()
     surviving: list[dict[str, Any]] = []
     dropped: list[dict[str, Any]] = []
@@ -2945,16 +3043,23 @@ def verify_adjudication_response(
             host: str = canonical_host,
             describes: bool = describes_this_work,
             contradicted: bool = False,
+            skipped: WebDoorSkippedPage | None = None,
         ) -> None:
             """Drop this citation, keeping whether it claimed to describe the work."""
             entry: dict[str, Any] = {"url": url, "host": host, "reason": reason, "describes_this_work": describes}
             if contradicted:
                 entry["author_contradicted"] = True
+            if skipped is not None:
+                # The Web Door's own reason and the Host Policy entry that decided (#1392).
+                entry["door_reason_code"] = skipped.door_reason_code
+                entry["host_policy_entry"] = skipped.host_policy_entry
             dropped.append(entry)
 
         fetched = None
+        skipped_page: WebDoorSkippedPage | None = None
         # One retry: a bookshop or publisher that refuses one plain request
-        # often answers the next, and a failed fetch is not disproof.
+        # often answers the next, and a failed fetch is not disproof. A page
+        # the Web Door refused or skipped is never retried (#1392).
         for _attempt in range(ADJUDICATION_VERIFICATION_FETCH_ATTEMPTS):
             try:
                 fetched = active_fetcher.fetch(
@@ -2969,11 +3074,17 @@ def verify_adjudication_response(
                     allow_unclassified_host=True,
                     **({"checked_date": checked_date} if checked_date else {}),
                 )
+            except WebDoorSkippedPage as skipped:
+                skipped_page = skipped
+                break
             except (BoundedHTTPError, OSError):
                 continue
             except ValueError:
                 break
             break
+        if skipped_page is not None:
+            drop(skipped_page.reason_code, skipped=skipped_page)
+            continue
         if fetched is None:
             drop(REASON_SEARCH_OR_FETCH_FAILURE)
             continue
@@ -3087,6 +3198,7 @@ __all__ = [
     "ADJUDICATION_APPLY_DECISIONS",
     "ADJUDICATION_CALL_TIMEOUT_SECONDS",
     "ADJUDICATION_DECISIONS",
+    "ADJUDICATION_MAX_HOST_WAIT_SECONDS",
     "ADJUDICATION_MAX_WORKERS",
     "ADJUDICATION_PREVIEW_ARTIFACT_NAME",
     "ADJUDICATION_PROVENANCE",
@@ -3118,6 +3230,7 @@ __all__ = [
     "ReplayDescriptionAdjudicationAdapter",
     "adjudicate_descriptions",
     "adjudication_evidence_digest",
+    "adjudication_fetcher",
     "build_adjudication_prompt",
     "plan_adjudication_application",
     "validate_adjudication_response",

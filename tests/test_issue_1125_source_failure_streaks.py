@@ -12,6 +12,7 @@ import pytest
 from state_store_support import read_state
 from state_store_support import seed_state
 
+from autoscout.amazon_list_reporting import NO_PASS_DUE
 from autoscout.config import validate_config
 from autoscout.doctor import EXIT_HEALTHY
 from autoscout.doctor import EXIT_RECOVERABLE
@@ -222,7 +223,7 @@ def test_the_records_hold_no_title_and_no_reason_text():
 
 
 def test_the_deliberate_skip_codes_and_the_reason_phrases_match_the_modules_that_write_them():
-    assert DELIBERATE_SKIP_CODES == {NOT_YET_REFRESHED_SKIP_STATUS, BETWEEN_EDITIONS_SAFE_STATUS}
+    assert DELIBERATE_SKIP_CODES == {NOT_YET_REFRESHED_SKIP_STATUS, BETWEEN_EDITIONS_SAFE_STATUS, NO_PASS_DUE}
     assert {phrase for _needles, phrase in _REASON_RULES} | set(_DEFAULT_REASONS.values()) - {
         "данные предыдущего запуска"
     } <= _REASON_PHRASES
@@ -434,7 +435,8 @@ def _result(outcome: WorkflowOutcome, view: dict[str, Any], problems: list[dict[
     )
 
 
-def test_the_morning_report_of_a_first_failure_says_successful_and_lists_the_source():
+def test_the_morning_report_of_a_first_failure_says_successful_and_does_not_list_the_source():
+    # #1261: the morning report names only what asks for attention; the doctor still lists the failure.
     problems = [{"source_name": SOURCE, "status": "failed", "reason": f"rejected {BOOK_TITLE}", "title": BOOK_TITLE}]
     result = _result(WorkflowOutcome.COMPLETED_NO_ATTENTION, _view(_entry()), problems)
 
@@ -444,9 +446,9 @@ def test_the_morning_report_of_a_first_failure_says_successful_and_lists_the_sou
     assert report.body.splitlines()[:3] == [
         "Ночной поиск 2026-11-16 завершён успешно.",
         "Новых книг: 2. Обновлено книг: 0.",
-        f"Сбои, пока не требующие внимания: {SOURCE} (не удалось собрать список, contract_violation; "
-        "неудачных попыток подряд: 1, последний успех 2026-11-13).",
+        "Сбор Kirkus: источник не настроен.",
     ]
+    assert SOURCE not in report.body and "пока не требующие внимания" not in report.body
     assert BOOK_TITLE not in report.subject + report.body and "rejected" not in report.body
 
 
@@ -471,13 +473,14 @@ def test_the_morning_report_names_a_broken_source_before_the_other_problems():
     assert BOOK_TITLE not in "\n".join(body)
 
 
-def test_the_morning_report_names_a_recovery_once():
+def test_the_morning_report_does_not_name_a_recovery():
+    # #1261: a recovery asks for nothing, so only the doctor names it.
     view = _view(recovered=[{"source_name": SOURCE, "failed_attempts": 5, "last_failure_date": "2026-11-15"}])
     result = _result(WorkflowOutcome.COMPLETED_NO_ATTENTION, view, [])
 
     body = run_report(result, run_date="2026-11-16", kirkus_attempt=None).body
 
-    assert f"Снова работают: {SOURCE} (до этого неудачных попыток подряд: 5)." in body
+    assert "Снова работают" not in body and SOURCE not in body
 
 
 def test_a_problem_a_pass_reported_is_not_called_one_that_needs_no_attention():
@@ -512,6 +515,15 @@ def _version_one_database(tmp_path: Path) -> tuple[Path, BackendSelection]:
     open_state_store(state_dir, selection).replace(Collection.CANDIDATE_VISIBILITY, [])
     export_json(state_dir, selection)
     with sqlite3.connect(selection.database) as conn:
+        # Version 3 (#1203) is undone first: a version 1 database has neither.
+        conn.execute("DROP VIEW decision_log")
+        conn.execute("ALTER TABLE editor_decisions DROP COLUMN return_date")
+        conn.execute(
+            "CREATE VIEW decision_log AS SELECT history.candidate_id, decisions.position, decisions.status, "
+            "decisions.note, decisions.decision_date, decisions.description_digest FROM editor_decisions AS decisions "
+            "JOIN candidate_history AS history ON history.record_id = decisions.record_id"
+        )
+        conn.execute("DELETE FROM schema_version WHERE version = 3")
         conn.execute("DROP TABLE source_failure_streaks")
         conn.execute("DELETE FROM schema_version WHERE version = 2")
     return state_dir, selection
@@ -624,8 +636,11 @@ def test_a_weekly_run_after_a_long_streak_reports_the_recovery(tmp_path):
     assert result.outcome.value.startswith("completed/"), result.failed_stage
     (stored,) = read_state(state_dir, Collection.SOURCE_FAILURE_STREAKS)
     assert stored["consecutive_failures"] == 0 and stored["last_success_date"] is not None
+    summary = json.loads((output_dir / "run-summary.json").read_text(encoding="utf-8"))
+    assert summary[RUN_SUMMARY_KEY]["recovered"][0]["source_name"] == "Test Source"
+    # #1261: the doctor names the recovery; the morning report does not.
     body = run_report(result, run_date="2026-11-16", kirkus_attempt=None).body
-    assert "Снова работают: Test Source (до этого неудачных попыток подряд: 6)." in body
+    assert "Снова работают" not in body
 
 
 # ── A widespread failure is never noise ────────────────────────────────────────
@@ -772,6 +787,7 @@ class _Run:
     def __init__(self, output_dir: Path, problems: list[dict[str, str]], passes: set[str]) -> None:
         self.output_dir = output_dir
         self.capture_timing = {"source_runs": []}
+        self.log: list[dict[str, Any]] = []
         self.operational_source_problems = problems
         self.pass_problem_names = passes
 

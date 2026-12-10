@@ -10,6 +10,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import date
 from functools import cached_property
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -182,6 +183,22 @@ def _is_phrase_term(term: str) -> bool:
     return len(stripped) >= 2 and stripped.startswith(PHRASE_QUOTE) and stripped.endswith(PHRASE_QUOTE)
 
 
+# Normalising a term, and splitting a term or a metadata value into words, are
+# pure functions of one string; they are memoised for strings up to this
+# length, as ``normalize_identity_text`` is, since every rule entry and record
+# field is prepared again by the one-candidate matchers (#1341). The suite's
+# rule matching finds 98 to 99 per cent of the repeats it found with 65536
+# entries in the last 1024 strings, and an entry of a 512-character Russian
+# value keeps up to 8 KB; one of 512 characters of emoji, words of four-byte
+# characters, keeps up to 21 KB, so each cache keeps at most about 21 MiB.
+_CACHE_SIZE = 1024
+_CACHED_LENGTH = 512
+
+
+def _cacheable(value: str) -> bool:
+    return type(value) is str and len(value) <= _CACHED_LENGTH
+
+
 def normalize_topic_term(term: str) -> str:
     """Normalise a topic term, keeping its prefix markers and phrase quotes.
 
@@ -194,6 +211,12 @@ def normalize_topic_term(term: str) -> str:
     its words must stand next to each other in that order (#967). Without
     quotes, the words of a term may appear anywhere in the same field.
     """
+    if _cacheable(term):
+        return _cached_topic_term(term)
+    return _normalize_topic_term(term)
+
+
+def _normalize_topic_term(term: str) -> str:
     phrase = _is_phrase_term(term)
     body = term.strip()[1:-1] if phrase else term
     words: list[str] = []
@@ -207,6 +230,9 @@ def normalize_topic_term(term: str) -> str:
         words.extend(parts)
     joined = " ".join(words)
     return f"{PHRASE_QUOTE}{joined}{PHRASE_QUOTE}" if phrase and joined else joined
+
+
+_cached_topic_term = lru_cache(maxsize=_CACHE_SIZE)(_normalize_topic_term)
 
 
 def topic_term_error(term: str) -> str:
@@ -1399,6 +1425,12 @@ class _ValueWords:
 
     @classmethod
     def of(cls, normalized_value: str) -> _ValueWords:
+        if _cacheable(normalized_value):
+            return _cached_value_words(normalized_value)
+        return cls.split(normalized_value)
+
+    @classmethod
+    def split(cls, normalized_value: str) -> _ValueWords:
         words = tuple(normalized_value.split())
         word_set = frozenset(words)
         return cls(words, word_set, tuple(sorted(word_set)))
@@ -1407,6 +1439,9 @@ class _ValueWords:
         # The words that start with *stem* sort together, from where *stem* would go.
         index = bisect_left(self.sorted_words, stem)
         return index < len(self.sorted_words) and self.sorted_words[index].startswith(stem)
+
+
+_cached_value_words = lru_cache(maxsize=_CACHE_SIZE)(_ValueWords.split)
 
 
 def _term_word_matches(term_word: str, value_word: str) -> bool:
@@ -1426,6 +1461,12 @@ class _TermPattern:
 
     @classmethod
     def of(cls, normalized_term: str) -> _TermPattern:
+        if _cacheable(normalized_term):
+            return _cached_term_pattern(normalized_term)
+        return cls.split(normalized_term)
+
+    @classmethod
+    def split(cls, normalized_term: str) -> _TermPattern:
         words = tuple(normalized_term.strip(PHRASE_QUOTE).split())
         return cls(
             phrase=_is_phrase_term(normalized_term),
@@ -1459,6 +1500,9 @@ class _TermPattern:
             )
             for start in range(len(value_words) - width + 1)
         )
+
+
+_cached_term_pattern = lru_cache(maxsize=_CACHE_SIZE)(_TermPattern.split)
 
 
 def _topic_term_match(normalized_term: str, normalized_value: str) -> bool:
@@ -1748,6 +1792,15 @@ def _candidate_matches_soft_preference(candidate: ScoutingCandidate, pref: Mappi
     return bool(PreparedRule.of(pref).explain(candidate))
 
 
+# How a Soft Preference note begins, and what follows when it changed the priority.
+_SOFT_NOTE_START = "Soft preference {id} ({direction}) "
+_SOFT_NOTE_NUDGED = "nudged priority from "
+
+
+def _soft_note_start(pref: Mapping[str, Any]) -> str:
+    return _SOFT_NOTE_START.format(id=pref["id"], direction=pref.get("direction", "positive"))
+
+
 def apply_soft_preferences(
     candidates: list[ScoutingCandidate],
     profile: dict[str, Any],
@@ -1778,7 +1831,7 @@ def apply_soft_preferences(
         if len(directions) > 1:
             for pref in matched_prefs:
                 notes.append(
-                    f"Soft preference {pref['id']} ({pref.get('direction', 'positive')}) matched but did not change "
+                    f"{_soft_note_start(pref)}matched but did not change "
                     f"priority because matching preferences conflict: “{pref['verbatim_quote']}”"
                 )
         else:
@@ -1794,14 +1847,10 @@ def apply_soft_preferences(
                 candidate.data["priority_label"] = new_label
                 for pref in matched_prefs:
                     effects[str(pref["id"])]["priority_steps_caused"] += 1
-                note_template = (
-                    "Soft preference {id} ({direction}) nudged priority from "
-                    f"{current_label} to {new_label}: “{{quote}}”"
-                )
+                note_template = f"{_SOFT_NOTE_START}{_SOFT_NOTE_NUDGED}{current_label} to {new_label}: “{{quote}}”"
             else:
                 note_template = (
-                    "Soft preference {id} ({direction}) matched but did not change "
-                    f"priority (already {current_label}): “{{quote}}”"
+                    f"{_SOFT_NOTE_START}matched but did not change priority (already {current_label}): “{{quote}}”"
                 )
             for pref in matched_prefs:
                 notes.append(
@@ -1813,6 +1862,27 @@ def apply_soft_preferences(
                 )
         existing = candidate.data.get("editorial_profile_notes", "")
         candidate.data["editorial_profile_notes"] = f"{existing}; {' '.join(notes)}" if existing else " ".join(notes)
+    return effects
+
+
+def recorded_soft_preference_effects(
+    candidates: Sequence[Mapping[str, Any]], profile: dict[str, Any]
+) -> dict[str, dict[str, int]]:
+    """The per-entry effects ``apply_soft_preferences`` left on *candidates*, counted from their notes.
+
+    Every match leaves one note on its candidate, so the notes give the same
+    counts without judging a candidate again (#749).
+    """
+    effects: dict[str, dict[str, int]] = {}
+    notes = [str(candidate.get("editorial_profile_notes") or "") for candidate in candidates]
+    for pref in active_soft_preferences(profile):
+        start = _soft_note_start(pref)
+        match_count = sum(start in note for note in notes)
+        effects[str(pref["id"])] = {
+            "match_count": match_count,
+            "priority_steps_caused": sum(start + _SOFT_NOTE_NUDGED in note for note in notes),
+            "notes_count": match_count,
+        }
     return effects
 
 

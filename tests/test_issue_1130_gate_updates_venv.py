@@ -40,6 +40,7 @@ from tests.test_issue_1057_nightly_run import _the_report
 from tests.test_issue_1124_code_gate import _Check
 from tests.test_issue_1124_code_gate import _checkout
 from tests.test_issue_1124_code_gate import _commit
+from tests.test_issue_1124_code_gate import _copied_checkout
 from tests.test_issue_1124_code_gate import _git
 from tests.test_issue_1124_code_gate import _push_from_elsewhere
 from tests.test_issue_1124_code_gate import _snapshot
@@ -105,10 +106,16 @@ def _gate_env(tmp_path, monkeypatch):
 
 
 def _project_checkout(tmp_path: Path, pytest_pin: str = "8.4.2") -> tuple[Path, Path]:
-    repo, remote = _checkout(tmp_path)
+    """Built once per process for each pin and copied (#1341)."""
+    return _copied_checkout(
+        (__name__, "_project_checkout", pytest_pin), lambda built: _pushed_project(built, pytest_pin), tmp_path
+    )
+
+
+def _pushed_project(tmp_path: Path, pytest_pin: str) -> None:
+    repo, _ = _checkout(tmp_path)
     _commit(repo, "pyproject.toml", _pyproject(pytest_pin), "pyproject")
     _git(repo, "push", "-q", "origin", "main")
-    return repo, remote
 
 
 # ── What the .venv lacks ───────────────────────────────────────────────────

@@ -5,6 +5,7 @@ import json
 import re
 from collections.abc import Mapping
 from datetime import date
+from functools import lru_cache
 from typing import Any
 from urllib.parse import urlparse
 from urllib.parse import urlunparse
@@ -27,6 +28,25 @@ class ProposalReconsiderationError(ValueError):
 
 
 def normalize_source_identity(source_url: str) -> str:
+    """Return the scheme, host without ``www.`` and path that name a source.
+
+    Source metrics compare every candidate's evidence with every source, so
+    the same few URLs are normalized many times; the result is kept (#1341)
+    for URLs of up to ``_CACHED_URL_LENGTH`` characters, so the 1024 kept
+    URLs and their normal forms take about 4 MiB, and at most about 17 MiB
+    for URLs of four-byte characters. The suite repeats no URL further back
+    than 1024 others.
+    """
+    if type(source_url) is str and len(source_url) <= _CACHED_URL_LENGTH:
+        return _normalized_source_identity(source_url)
+    return _normalized_source_identity.__wrapped__(source_url)
+
+
+_CACHED_URL_LENGTH = 2048
+
+
+@lru_cache(maxsize=1024)
+def _normalized_source_identity(source_url: str) -> str:
     parsed = urlparse(source_url.strip())
     scheme = parsed.scheme.lower() or "https"
     netloc = parsed.netloc.lower()
@@ -39,6 +59,15 @@ def normalize_source_identity(source_url: str) -> str:
     if netloc.startswith("www."):
         netloc = netloc[4:]
     return urlunparse((scheme, netloc, path, "", "", ""))
+
+
+def page_identity(url: str) -> tuple[str, str]:
+    """Return the page a URL names, query included.
+
+    ``/awards?year=2026`` and ``/awards?year=2025`` are two lists, so the
+    query is part of the page; the fragment is not.
+    """
+    return normalize_source_identity(url.strip()), urlparse(url.strip()).query
 
 
 def proposal_id_for(source_url: str) -> str:

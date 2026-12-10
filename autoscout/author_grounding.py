@@ -35,6 +35,7 @@ from urllib.parse import urlsplit
 from autoscout.author_admission import admitted_author_people
 from autoscout.identity import normalize_author_display
 from autoscout.identity import normalize_author_identity
+from autoscout.kept_within import kept_within
 
 AUTHOR_NOT_IN_CAPTURE_DROP_REASON = "author_not_in_capture"
 
@@ -46,7 +47,8 @@ def _searchable(value: str) -> str:
     return f" {normalize_author_identity(value)} "
 
 
-def _person_forms(person: str) -> list[str]:
+def person_forms(person: str) -> list[str]:
+    """The normalized ways a page may print one person's name."""
     printed = normalize_author_identity(person)
     given_first = normalize_author_identity(normalize_author_display(person))
     tokens = given_first.split()
@@ -66,20 +68,42 @@ def _strings(value: Any) -> list[str]:
     return [] if value is None else [str(value)]
 
 
+def _searchable_pieces(text: str) -> tuple[str, ...]:
+    """The normalized pieces of one retained string."""
+    # Script data and JSON bodies escape non-ASCII letters as \uXXXX.
+    text = html.unescape(_JSON_UNICODE_ESCAPE.sub(lambda match: chr(int(match.group(1), 16)), text))
+    pieces = [text]
+    if "<" in text:
+        pieces.append(_TAG.sub("", text))
+        pieces.append(_TAG.sub(" ", text))
+    return tuple(_searchable(piece) for piece in pieces)
+
+
+# A page validated again, by another pass or another test of the same
+# fixture, reuses its normalized text (#1341). One entry holds one capture:
+# its strings and their distinct pieces, up to three normalized copies of
+# each string. What that weighs depends on the page, not only on its length:
+# 3.9 MiB for the 976 KB Amazon page in the fixtures, but 50 MiB for a page
+# of 750 KB, the capture limit, written in ligatures that NFKD spells out in
+# 18 letters each. So the last five captures are kept within 20 MiB
+# (``kept_within``), least recent out first, whatever their pages hold; a
+# heavier capture is normalized again each time. Five captures of pages like
+# the fixtures' fit, as many as the suite's most repeated fixtures need.
+_CAPTURES_KEPT = 5
+_CAPTURES_BYTES = 20 * 2**20
+
+
+@kept_within(_CAPTURES_BYTES, _CAPTURES_KEPT)
+def _capture_pieces(texts: tuple[str, ...]) -> tuple[str, ...]:
+    # Each piece is searched on its own, so no phrase spans two of them.
+    return tuple(dict.fromkeys(piece for text in texts for piece in _searchable_pieces(text)))
+
+
 class CaptureAuthorText:
     """The normalized text of one capture, built once per extraction pass."""
 
     def __init__(self, page_data: dict[str, Any]) -> None:
-        pieces: list[str] = []
-        for text in _strings(page_data):
-            # Script data and JSON bodies escape non-ASCII letters as \uXXXX.
-            text = html.unescape(_JSON_UNICODE_ESCAPE.sub(lambda match: chr(int(match.group(1), 16)), text))
-            pieces.append(text)
-            if "<" in text:
-                pieces.append(_TAG.sub("", text))
-                pieces.append(_TAG.sub(" ", text))
-        # Each piece is searched on its own, so no phrase spans two of them.
-        self._pieces = tuple(dict.fromkeys(_searchable(piece) for piece in pieces))
+        self._pieces = _capture_pieces(tuple(_strings(page_data)))
 
     def missing_people(
         self, authors: list[Any], evidence_url: str, *, vouched_authors: tuple[str, ...] = ()
@@ -94,7 +118,7 @@ class CaptureAuthorText:
         missing: list[str] = []
         for author in authors:
             for person in admitted_author_people(str(author)):
-                forms = _person_forms(person)
+                forms = person_forms(person)
                 if forms and not any(f" {form} " in text for form in forms for text in texts):
                     missing.append(person)
         return missing

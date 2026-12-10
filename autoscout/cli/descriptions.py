@@ -1,4 +1,4 @@
-"""Description and English-title commands: prepare-description-backfill, apply-description-backfill, prepare-english-title-backfill, apply-english-title-backfill, generate-descriptions, adjudicate-descriptions."""
+"""Description and English-title commands: prepare-description-backfill, apply-description-backfill, apply-description, prepare-english-title-backfill, apply-english-title-backfill, generate-descriptions, adjudicate-descriptions."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ from pathlib import Path
 
 from autoscout.cli.common import CliCommand
 from autoscout.cli.common import SubParsers
+from autoscout.cli.common import _print_weekly_run_in_progress
 from autoscout.cli.common import _review_config
 from autoscout.cli.common import _validate_iso_date
 from autoscout.content_description import apply_description_artifacts
@@ -47,6 +48,66 @@ def _register_apply_description_backfill(subparsers: SubParsers) -> None:
 
 def _handle_apply_description_backfill(args: argparse.Namespace) -> int:
     return _apply_description_backfill(args.state_dir, args.artifacts_file, args.allow_overwrite_valid)
+
+
+def _register_apply_description(subparsers: SubParsers) -> None:
+    from autoscout.repository_root import repository_root
+
+    parser = subparsers.add_parser(
+        "apply-description",
+        help="Apply one Content Description, the editor's or an agent's, to one book (preview, then confirm).",
+    )
+    book = parser.add_mutually_exclusive_group(required=True)
+    book.add_argument(
+        "--identity-key", default="", help="The book's identity key, an alias of it, or its Candidate ID."
+    )
+    book.add_argument("--number", default="", help="The book's permanent number in the review.")
+    parser.add_argument(
+        "--origin",
+        required=True,
+        choices=("editor", "agent"),
+        help="editor: the editor's own text. agent: a text an agent found and wrote at the editor's request.",
+    )
+    parser.add_argument("--text-file", required=True, type=Path, help="UTF-8 file holding the description text.")
+    parser.add_argument(
+        "--source-url",
+        action="append",
+        default=[],
+        help="A page the text rests on (repeatable). Required for --origin agent.",
+    )
+    # Resolved here, so the weekly-run guard reads the directory the command writes.
+    run_dir = repository_root() / "runs" / "current-weekly-pilot-russian"
+    parser.add_argument("--state-dir", type=Path, default=run_dir, help="State directory.")
+    parser.add_argument("--output-dir", type=Path, default=run_dir, help="Directory of the current weekly report.")
+    parser.add_argument(
+        "--config",
+        type=Path,
+        help="Weekly configuration the reports and the review are refreshed with (default: the live one).",
+    )
+    parser.add_argument(
+        "--confirmed-by-editor",
+        action="store_true",
+        default=False,
+        help="Apply after editor confirmation. Without this flag, prints the preview and returns code 3.",
+    )
+    parser.add_argument("--digest", default="", help="The digest the preview printed; needed with the flag above.")
+
+
+def _handle_apply_description(args: argparse.Namespace) -> int:
+    from autoscout.description_apply import RUN_IN_PROGRESS_EXIT
+    from autoscout.description_apply import ApplyPaths
+    from autoscout.description_apply import ApplyRequest
+    from autoscout.description_apply import apply_description
+
+    returncode = apply_description(
+        ApplyRequest(args.identity_key, args.number, args.origin, args.text_file, tuple(args.source_url)),
+        ApplyPaths(args.state_dir, args.output_dir, _review_config(args.config)),
+        confirmed_by_editor=args.confirmed_by_editor,
+        digest=args.digest,
+    )
+    if returncode == RUN_IN_PROGRESS_EXIT:
+        _print_weekly_run_in_progress()
+    return returncode
 
 
 def _register_prepare_english_title_backfill(subparsers: SubParsers) -> None:
@@ -485,6 +546,7 @@ COMMANDS: dict[str, CliCommand] = {
         _register_prepare_description_backfill, _handle_prepare_description_backfill
     ),
     "apply-description-backfill": CliCommand(_register_apply_description_backfill, _handle_apply_description_backfill),
+    "apply-description": CliCommand(_register_apply_description, _handle_apply_description),
     "prepare-english-title-backfill": CliCommand(
         _register_prepare_english_title_backfill, _handle_prepare_english_title_backfill
     ),

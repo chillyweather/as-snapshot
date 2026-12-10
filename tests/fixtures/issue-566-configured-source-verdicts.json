@@ -595,5 +595,47 @@
     "detected_heading": "Forthcoming",
     "bounded_entry_count": 3,
     "samples": []
+  },
+  "Yes24 weekly history bestsellers": {
+    "outcome": "reject",
+    "reason_code": "unbounded_entries",
+    "detected_heading": "역사 주별 베스트",
+    "bounded_entry_count": 0,
+    "samples": []
+  },
+  "Kinokuniya weekly shinsho ranking": {
+    "outcome": "reject",
+    "reason_code": "unlinked_entries",
+    "detected_heading": "和書 新書・選書",
+    "bounded_entry_count": 0,
+    "samples": []
+  },
+  "Shinsho Taisho": {
+    "outcome": "reject",
+    "reason_code": "unlinked_entries",
+    "detected_heading": "カウンセリングとは何か",
+    "bounded_entry_count": 0,
+    "samples": []
+  },
+  "Kirkus Best Nonfiction 2026": {
+    "outcome": "reject",
+    "reason_code": "unbounded_entries",
+    "detected_heading": "Best Nonfiction Books of the Year",
+    "bounded_entry_count": 0,
+    "samples": []
+  },
+  "NPR Books We Love 2026": {
+    "outcome": "reject",
+    "reason_code": "empty_response",
+    "detected_heading": "",
+    "bounded_entry_count": 0,
+    "samples": []
+  },
+  "Smithsonian Ten Best Science Books 2026": {
+    "outcome": "reject",
+    "reason_code": "unlinked_entries",
+    "detected_heading": "The Ten Best Science Books of 2026",
+    "bounded_entry_count": 0,
+    "samples": []
   }
 }

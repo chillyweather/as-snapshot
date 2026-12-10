@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+# Blessed repository launcher for applying one Content Description to one book (#749).
+#
+# Callable without spelling `python`. Resolves a usable project
+# interpreter deterministically and execs the command. It prints a preview
+# and changes nothing unless --confirmed-by-editor and the preview's --digest
+# are given (see docs/agents/contracts/apply-description.md).
+#
+# Usage (from repository root or any subdirectory; a relative --text-file is
+# read from the repository root):
+#   ./scripts/apply-description (--identity-key <key or Candidate ID> | --number <n>) \
+#     --origin editor|agent --text-file <file> [--source-url <url> ...] \
+#     [--confirmed-by-editor --digest <digest of the preview>]
+
+set -euo pipefail
+
+# -- Resolve repository root ------------------------------------------------
+REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+
+# -- Resolve project interpreter --------------------------------------------
+# 1. The project-local virtualenv (fastest, no PATH lookup).
+declare VENV_PYTHON="${REPO_ROOT}/.venv/bin/python"
+if [[ -x "${VENV_PYTHON}" ]]; then
+    INTERPRETER="${VENV_PYTHON}"
+elif command -v python3 >/dev/null 2>&1; then
+    # 2. Host python3 (fallback).
+    INTERPRETER="$(command -v python3)"
+else
+    echo "auto-scout: no usable Python interpreter found" >&2
+    echo "  checked: ${VENV_PYTHON} (not executable)" >&2
+    echo "  python3 not on PATH" >&2
+    exit 1
+fi
+
+# -- Change to repository root before exec ----------------------------------
+cd "${REPO_ROOT}"
+
+# -- Exec canonical command -------------------------------------------------
+exec "${INTERPRETER}" -m autoscout apply-description "$@"

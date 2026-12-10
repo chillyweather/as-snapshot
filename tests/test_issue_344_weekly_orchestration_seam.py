@@ -41,6 +41,16 @@ def test_dependency_bundle_exposes_only_external_variability() -> None:
     # Updated for #1181: includes russian_edition_completion, the live
     # LiveLib, Wikidata, State Library, LitRes and Codex pass that looks for
     # Russian editions when the weekly config switch is on.
+    # Updated for #1241: includes housedb_rights_requests, the offline stage that
+    # reads the machine-local Housedb rights-request cache and marks the books.
+    # Added for #1239: includes housedb_precollection, the Housedb pass that pulls
+    # the rights requests inside a window of the Ourhouse tunnel.
+    # Added for #1240: includes housedb_catalogue, the pass that looks undecided
+    # books up in Ourhouse's catalogue in Housedb inside a window of the tunnel.
+    # Added for #1322: includes amazon_lists, the offline stage that reads the
+    # machine-local Amazon list history and writes the Amazon List Marks.
+    # Added for #1362: includes run_tape_root, the machine-local repository
+    # whose data/run-tapes/ keeps a night's Run Tape when the config asks.
     assert field_names == {
         "capture",
         "codex",
@@ -58,9 +68,14 @@ def test_dependency_bundle_exposes_only_external_variability() -> None:
         "original_edition_completion",
         "work_age_completion",
         "russian_edition_completion",
+        "housedb_rights_requests",
+        "housedb_precollection",
+        "housedb_catalogue",
+        "amazon_lists",
         "stage_zero_codex_probe",
         "stage_zero_discovery_probe",
         "code_gate",
+        "run_tape_root",
     }
 
 

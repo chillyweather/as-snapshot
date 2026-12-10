@@ -16,6 +16,7 @@ There is no topic-saturation question, because the model input holds no evidence
 - The review does not show the score, so it cannot influence the decisions it is later compared with.
 - The model input is a strict allowlist of public book facts: titles, authors, category, publisher, year, the English annotation, the English and Russian descriptions, signal families, and up to five source signals.
 - Editor decisions, editor notes, priority, visibility, Visible Risk, and the Editorial Taste Profile never enter the model input, and the questions quote no editor text.
+  The Reason Catalogue command does send her notes to an outside model, by Dima's decision of 2026-12-07 (#1351). It is a separate call, and its output reaches no scorer or matcher input.
 - The model is pinned to `jev-1.13.0`; a response that reports another model is rejected.
 - Populating `publisher_fit` needs a separate explicit editor decision backed by the shadow report.
 - The review shows the newest recorded score of a book in the «Оценка» column, and `editorial_fit_ordering: true` in the weekly config lists the books of one date by it (#1105, the operator's decision of 2026-11-15). The default is off; the live weekly config sets it since 2026-11-16.

@@ -14,8 +14,18 @@
 #
 # Each step runs through run_step: its output is captured, a passing step
 # prints one line (name and elapsed time), and a failing step prints its full
-# output and stops the gate. To add a step, add one run_step line below. A
-# step that prints one number and fails above a limit is a run_stake line.
+# output and fails the gate. To add a step, add one run_step line to a lane
+# below. A step that prints one number and fails above a limit is a run_stake
+# line.
+#
+# The steps run in lanes (see the lane functions at the end). A lane runs its
+# steps one after another and stops at its first failing step. The first lane
+# (the cheap stakes and Ruff) runs alone; then three lanes run at the same
+# time: the pytest suite; Mypy and the long-function stake; and the State
+# Store tests, the CLI smoke checks and the fixture runs with their
+# comparisons. The result lines come in that fixed order however the lanes
+# finish. When a step fails, the gate stops the other lanes, process trees
+# included, and reports the first failing step in that order.
 
 set -euo pipefail
 
@@ -127,7 +137,16 @@ fi
 # Per-run scratch space. mktemp gives every run its own directory, so
 # concurrent runs from several checkouts share no path.
 CHECK_TMP="$(mktemp -d)"
-trap 'rm -rf -- "${CHECK_TMP}"' EXIT
+LANE_DIR="${CHECK_TMP}/lanes"
+mkdir "${LANE_DIR}"
+# The running lanes, as "<lane>:<pid>" words. stop_lanes empties it.
+LANE_PIDS=""
+trap 'stop_lanes || true; rm -rf -- "${CHECK_TMP}"' EXIT
+# Ctrl-C and a plain kill stop the lanes too (through the EXIT trap). The
+# lanes and their steps stay in the gate's process group, so the code gate's
+# kill of the whole group at its time limit reaches every one of them.
+trap 'exit 130' INT
+trap 'exit 143' TERM
 # Every step and every process it starts uses the run's scratch directory as
 # its temporary directory, so the lock files that commands name after the
 # paths they guard (and anything else a step writes there) go with it (#1119).
@@ -135,8 +154,43 @@ export TMPDIR="${CHECK_TMP}"
 BASELINE_DIR="${CHECK_TMP}/baseline-run"
 COMPARISON_DIR="${CHECK_TMP}/comparison-run"
 
+# Each checkout keeps its own Mypy cache in its own Git directory, and Mypy is
+# given the package by its absolute path, which every entry records. Mypy
+# trusts an entry whose path, size and modification second match without
+# reading the source, so a cache shared by worktrees could pass one worktree
+# on another's result for a file of the same size and time (#1341). A fresh
+# worktree's cache is seeded from the one another worktree wrote last, with
+# every entry rewritten to name a path no file has: Mypy compares each one's
+# source hash before it uses it. How and why: autoscout/mypy_cache.py. Outside
+# a Git checkout Mypy keeps its default cache.
+MYPY_CACHE_DIR=".mypy_cache"
+MYPY_COMMON_DIR=""
+if GIT_DIR_ABSOLUTE="$(git rev-parse --absolute-git-dir 2>/dev/null)" \
+    && GIT_COMMON_DIR="$(git rev-parse --git-common-dir 2>/dev/null)"; then
+    MYPY_CACHE_DIR="${GIT_DIR_ABSOLUTE}/autoscout-mypy-cache"
+    MYPY_COMMON_DIR="$(cd -- "${GIT_COMMON_DIR}" && pwd)"
+fi
+
+# run_mypy: seed this checkout's Mypy cache when it has none, then run Mypy.
+# Seeding is only a speed-up, so whatever the seeding command does (an import
+# error, a crash, a non-zero exit, a signal), Mypy runs next on the cache as it
+# then is, with or without errexit. The seed reaches the cache directory only
+# by renaming a whole rewritten copy into place, so a seeding stopped midway
+# leaves no cache, and Mypy checks everything. A failed seeding's error output
+# is dropped: shown above a failing Mypy's, it would read as the cause.
+run_mypy() {
+    if [[ -n "${MYPY_COMMON_DIR}" ]]; then
+        if ! "${INTERPRETER}" -m autoscout.mypy_cache "${MYPY_CACHE_DIR}" "${REPO_ROOT}" "${MYPY_COMMON_DIR}" 2>/dev/null; then
+            echo "Mypy cache not seeded: the seeding command failed"
+        fi
+    fi
+    "${INTERPRETER}" -m mypy --cache-dir "${MYPY_CACHE_DIR}" "${REPO_ROOT}/autoscout"
+}
+
+# The lane a subshell runs, its step number, and the log of its last step.
+LANE=""
+LANE_STEP=0
 LAST_LOG=""
-STEP_COUNT=0
 
 # now_micros: the current time in microseconds, as digits only. Bash 5 has
 # EPOCHREALTIME (its decimal separator follows the locale, so every non-digit
@@ -208,41 +262,309 @@ drop_pytest_progress_rows() {
     grep -Ev '^[.sxXFE]+ +\[ *[0-9]+%\]$'
 }
 
-# run_step_filtered <filter> "<name>" <command...>: run one gate step quietly.
-# On failure the step's full output is dumped through <filter>, a command that
-# reads stdin (cat for no filtering). The filter is an argument, so it cannot
-# leak into later steps.
-run_step_filtered() {
-    local filter="$1" name="$2" started elapsed
-    shift 2
-    STEP_COUNT=$((STEP_COUNT + 1))
-    LAST_LOG="${CHECK_TMP}/step-${STEP_COUNT}.log"
+# run_step_reported <filter> <show last line: 0|1> "<name>" <command...>: run
+# one step of the current lane quietly and leave its report for the gate to
+# print: <lane>-<n>.ok holds the ok line (and, with 1, the last line of the
+# output under it); <lane>-<n>.fail holds the failure report, with the full
+# output dumped through <filter>, a command that reads stdin (cat for no
+# filtering). A failing step ends its lane. A report appears whole: it is
+# written aside and renamed.
+run_step_reported() {
+    local filter="$1" show_last_line="$2" name="$3" report started elapsed status=0
+    shift 3
+    LANE_STEP=$((LANE_STEP + 1))
+    report="${LANE_DIR}/${LANE}-${LANE_STEP}"
+    LAST_LOG="${report}.log"
     started="$(now_micros)"
-    if "$@" >"${LAST_LOG}" 2>&1; then
-        elapsed=$(($(now_micros) - started))
-        printf '[check] ok    %-28s %s\n' "${name}" "$(format_duration "${elapsed}")"
-    else
-        elapsed=$(($(now_micros) - started))
+    "$@" >"${LAST_LOG}" 2>&1 || status=$?
+    elapsed=$(($(now_micros) - started))
+    if ((status == 0)); then
+        {
+            printf '[check] ok    %-28s %s\n' "${name}" "$(format_duration "${elapsed}")"
+            if ((show_last_line)); then
+                echo "[check]       $(tail -n 1 "${LAST_LOG}")"
+            fi
+        } >"${report}.part"
+        mv -- "${report}.part" "${report}.ok"
+        return 0
+    fi
+    {
         printf '[check] FAIL  %-28s %s\n' "${name}" "$(format_duration "${elapsed}")"
         echo "[check] command: $*"
         echo "[check] ---- full output of the failing step ----"
         "${filter}" <"${LAST_LOG}" || true
         echo "[check] ---- end of output ----"
-        exit 1
-    fi
+    } >"${report}.part"
+    mv -- "${report}.part" "${report}.fail"
+    exit 1
 }
 
 # run_step "<name>" <command...>: add a gate step with one line.
 run_step() {
-    run_step_filtered cat "$@"
+    run_step_reported cat 0 "$@"
 }
 
 # run_stake "<name>" <command...>: a step that prints one line of numbers. The
 # command prints that line and fails when its limit is exceeded. The gate then
 # shows the line under the step's ok line.
 run_stake() {
-    run_step "$@"
-    echo "[check]       $(tail -n 1 "${LAST_LOG}")"
+    run_step_reported cat 1 "$@"
+}
+
+# run_tests "<name>" <command...>: a pytest step. Its summary line is shown
+# under the ok line, and a failure's output is dumped without progress rows.
+run_tests() {
+    run_step_reported drop_pytest_progress_rows 1 "$@"
+}
+
+# start_lane <lane> <function>: run the steps <function> names in the
+# background. The outer subshell (the lane's controlling process) writes
+# <lane>.exit with the inner one's exit status, so the gate learns of a lane
+# that ended without a report (killed by something else) without having to
+# reap it. The file is written aside and renamed, so the gate never reads it
+# empty. The inner subshell, the parent of every step, first claims the lane
+# (claim_lane), so the gate can reach the steps also when the controlling
+# process is gone. Bash starts a background command with SIGINT and SIGQUIT
+# ignored, and every process inherits that; the lane restores them, so its
+# steps (and the tests that send SIGINT) behave as they do in the foreground.
+start_lane() {
+    local lane="$1" steps="$2"
+    (
+        trap - EXIT TERM INT QUIT
+        status=0
+        (
+            LANE="${lane}"
+            LANE_STEP=0
+            claim_lane "${lane}"
+            "${steps}"
+        ) || status=$?
+        echo "${status}" >"${LANE_DIR}/${lane}.exit.part"
+        mv -- "${LANE_DIR}/${lane}.exit.part" "${LANE_DIR}/${lane}.exit"
+    ) </dev/null &
+    LANE_PIDS="${LANE_PIDS} ${lane}:$!"
+}
+
+# parent_of <pid>: print the id of <pid>'s parent process, or nothing when no
+# process has that id.
+parent_of() {
+    local parent
+    parent="$(ps -o ppid= -p "$1" 2>/dev/null)" || true
+    echo "${parent//[!0-9]/}"
+}
+
+# started_at <pid>: print when <pid> started, as ps prints it with its runs of
+# spaces made one, or nothing when no process has that id. With the id it
+# tells a process from a later one the system gives the same id to.
+started_at() {
+    local started
+    started="$(ps -o lstart= -p "$1" 2>/dev/null)" || true
+    # Split on purpose, so every run of spaces becomes one.
+    set -- ${started}
+    echo "$*"
+}
+
+# claim_lane <lane>: run by a lane's inner subshell before its first step.
+# When the lane's controlling process is killed, the inner subshell and its
+# steps lose their parent and the walk from the controlling process finds
+# none of them, so the inner subshell writes its id and start time in
+# <lane>.inner for stop_lanes to walk from as well. It then ends the lane
+# unless the controlling process is still its parent: a controlling process
+# killed before the file was there leaves no step running that the gate could
+# not find. A controlling process killed after it is seen dead by the gate
+# only after the file is whole, so the file needs no rename.
+claim_lane() {
+    local self parent
+    self="${BASHPID:-$(exec sh -c 'echo "$PPID"')}"
+    echo "${self} $(started_at "${self}")" >"${LANE_DIR}/$1.inner"
+    parent="$(parent_of "${self}")"
+    [[ -n "${parent}" && "$(parent_of "${parent}")" == "$$" ]] || exit 1
+}
+
+# process_tree <pid...>: print <pid...> and every process descending from
+# them, one per line. ps -o pid= -o ppid= works on Linux and macOS alike.
+process_tree() {
+    ps -A -o pid= -o ppid= | awk -v roots="$*" '
+        BEGIN { n = split(roots, root, " "); for (i = 1; i <= n; i++) tree[root[i]] = 1 }
+        { parent[$1] = $2 }
+        END {
+            grown = 1
+            while (grown) {
+                grown = 0
+                for (pid in parent) {
+                    if (!(pid in tree) && (parent[pid] in tree)) { tree[pid] = 1; grown = 1 }
+                }
+            }
+            for (pid in tree) print pid
+        }' | sort -n
+}
+
+# lane_inner <lane>: print the id of <lane>'s inner subshell while that
+# process is the one that claimed the lane (same id, same start time).
+lane_inner() {
+    local pid="" started=""
+    [[ -f "${LANE_DIR}/$1.inner" ]] || return 0
+    read -r pid started <"${LANE_DIR}/$1.inner" || true
+    if [[ -n "${started}" && "$(started_at "${pid}")" == "${started}" ]]; then
+        echo "${pid}"
+    fi
+}
+
+# stop_lanes: kill every running lane with all its descendants (pytest's
+# xdist workers included), then reap the lanes. Every process is stopped
+# before any is killed, so no lane sees a step die and reports a failure of
+# its own, and no process can start a child that escapes the kill. The lanes
+# are killed by process tree, not by process group: the gate shares its group
+# with whoever started it (git push, for the pre-push hook).
+#
+# Only an id the gate knows to be its own lane is signalled or walked. Bash
+# reaps a lane as soon as it ends, and the system may then give its id to an
+# unrelated process. A lane whose exit file exists has ended (it writes the
+# file before its process ends), whatever the order the lanes are reported
+# in. A lane killed before it wrote the file is signalled only while ps names
+# the gate as its parent: an id given to another process names another
+# parent. What is left is the moment between that look and the SIGSTOP; a
+# reuse inside it needs the lane to end and the system to hand its id out
+# again within those few milliseconds.
+#
+# A lane is also walked from its inner subshell (claim_lane), so its steps
+# are stopped when its controlling process is gone. That id is walked only
+# while the process holding it started when the inner subshell did; an exit
+# file means the inner subshell has ended, so it is not looked at then. A
+# reuse that passes this needs the id handed out again within the second the
+# inner subshell started in.
+stop_lanes() {
+    local entry roots="" tree previous="" round=0
+    [[ -n "${LANE_PIDS}" ]] || return 0
+    for entry in ${LANE_PIDS}; do
+        [[ ! -f "${LANE_DIR}/${entry%%:*}.exit" ]] || continue
+        if [[ "$(parent_of "${entry#*:}")" == "$$" ]]; then
+            roots="${roots} ${entry#*:}"
+        fi
+        roots="${roots} $(lane_inner "${entry%%:*}")"
+    done
+    LANE_PIDS=""
+    [[ -n "${roots// /}" ]] || return 0
+    kill -STOP ${roots} 2>/dev/null || true
+    tree="$(process_tree ${roots})"
+    while [[ "${tree}" != "${previous}" && ${round} -lt 20 ]]; do
+        kill -STOP ${tree} 2>/dev/null || true
+        previous="${tree}"
+        tree="$(process_tree ${roots})"
+        round=$((round + 1))
+    done
+    kill -KILL ${tree} 2>/dev/null || true
+    # An inner subshell is no child of the gate; wait passes over it.
+    for entry in ${roots}; do
+        wait "${entry}" 2>/dev/null || true
+    done
+}
+
+# forget_ended_lanes: reap every lane whose exit file exists and drop it from
+# LANE_PIDS, as soon as the gate sees the file and not only when the lane's
+# turn to report comes, so no ended lane's id stays in the list.
+forget_ended_lanes() {
+    local entry kept=""
+    for entry in ${LANE_PIDS}; do
+        if [[ -f "${LANE_DIR}/${entry%%:*}.exit" ]]; then
+            wait "${entry#*:}" 2>/dev/null || true
+        else
+            kept="${kept} ${entry}"
+        fi
+    done
+    LANE_PIDS="${kept}"
+}
+
+# first_failure <lane...>: print the report of the first failing step, the
+# lanes taken in the given order, a lane's steps in its own order.
+first_failure() {
+    local lane step
+    for lane in "$@"; do
+        step=1
+        while [[ -f "${LANE_DIR}/${lane}-${step}.ok" ]]; do
+            step=$((step + 1))
+        done
+        if [[ -f "${LANE_DIR}/${lane}-${step}.fail" ]]; then
+            cat "${LANE_DIR}/${lane}-${step}.fail"
+            return 0
+        fi
+    done
+    return 1
+}
+
+# fail_gate <lane...>: stop every lane and report the first failure in the
+# given lane order.
+fail_gate() {
+    stop_lanes
+    if ! first_failure "$@"; then
+        echo "[check] FAIL  a lane of the gate ended without reporting its steps"
+    fi
+    exit 1
+}
+
+# any_failure: true when some step has failed or some lane ended badly.
+any_failure() {
+    local found
+    for found in "${LANE_DIR}"/*.fail; do
+        [[ -e "${found}" ]] && return 0
+    done
+    for found in "${LANE_DIR}"/*.exit; do
+        [[ -e "${found}" && "$(cat "${found}")" != "0" ]] && return 0
+    done
+    return 1
+}
+
+# lane_lost: true when a running lane's process has ended without writing its
+# exit file: it was killed (SIGKILL reaches no trap), or it could not write the
+# file. The process is looked at before the file, and a lane writes the file
+# before its process ends, so a lane that ended well is never taken for lost.
+# Bash reaps an ended background process as it ends, so kill -0 fails for it.
+lane_lost() {
+    local entry
+    for entry in ${LANE_PIDS}; do
+        if ! kill -0 "${entry#*:}" 2>/dev/null && [[ ! -f "${LANE_DIR}/${entry%%:*}.exit" ]]; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+# report_lanes <lane...>: print the step reports of the given lanes in that
+# order as they arrive, and wait until every lane has ended. A failure in any
+# running lane, also one not reported yet, fails the gate at once, and so does
+# a lane whose process ended without writing its exit file (fail_gate then
+# reports its failed step, or that a lane ended without reporting). A lane is
+# done only when its exit status reads 0 and no step has failed, so the gate
+# passes only when every lane's status was read as 0. Bash 3.2 has no wait -n,
+# so the gate looks for reports ten times a second.
+report_lanes() {
+    local lane step
+    for lane in "$@"; do
+        step=1
+        while :; do
+            forget_ended_lanes
+            if [[ -f "${LANE_DIR}/${lane}-${step}.ok" ]]; then
+                cat "${LANE_DIR}/${lane}-${step}.ok"
+                step=$((step + 1))
+                continue
+            fi
+            if any_failure || lane_lost; then
+                fail_gate "$@"
+            fi
+            if [[ -f "${LANE_DIR}/${lane}.exit" ]]; then
+                # The lane writes its exit file after its last report, so every
+                # report is there now, also one that came after the looks above.
+                if [[ -f "${LANE_DIR}/${lane}-${step}.ok" ]]; then
+                    continue
+                fi
+                if any_failure || [[ "$(cat "${LANE_DIR}/${lane}.exit")" != "0" ]]; then
+                    fail_gate "$@"
+                fi
+                break
+            fi
+            sleep 0.1
+        done
+    done
+    forget_ended_lanes
 }
 
 # check_file_bytes <file> <limit>: print the byte size of <file> and fail above
@@ -264,7 +586,6 @@ check_file_bytes() {
 # procedures (commands, flags, previews, exit codes) live in contract files
 # under docs/agents/contracts/, read on request. The limit keeps it that way.
 AGENTS_MD_LIMIT=18000
-run_stake "AGENTS.md size" check_file_bytes "${REPO_ROOT}/AGENTS.md" "${AGENTS_MD_LIMIT}"
 
 # check_line_limit <limit> <file...>: print the longest of <file...> in lines and
 # fail when any of them is over <limit> lines.
@@ -292,11 +613,6 @@ check_line_limit() {
 # one at the split (307 lines); the index stays short enough to read in full.
 OPERATOR_DOC_LINE_LIMIT=340
 OPERATOR_INDEX_LINE_LIMIT=40
-run_stake "Operator doc size" check_line_limit "${OPERATOR_DOC_LINE_LIMIT}" "${REPO_ROOT}"/docs/operator/*.md
-run_stake "Operator index size" check_line_limit "${OPERATOR_INDEX_LINE_LIMIT}" \
-    "${REPO_ROOT}/docs/current-weekly-operator-workflow.md"
-# Relative links and their anchors between AGENTS.md and the Markdown under docs/ (#1132). Local files only.
-run_stake "Markdown links" "${INTERPRETER}" -m autoscout.doc_links
 
 # check_fixtures <limit>: print the size of the tracked files under
 # tests/fixtures and fail above <limit> bytes, or when two of them are
@@ -350,42 +666,126 @@ PY
 
 # Measured 2026-11-13 after #1022: 34,130,864 bytes in 277 files; the limit is that plus 10%.
 FIXTURES_LIMIT=37543951
-run_stake "Fixture size" check_fixtures "${FIXTURES_LIMIT}"
 
-# pytest-xdist runs the suite on every core. The optional pw extra needs no
-# special handling: the PW reader tests skip themselves when pypdf is absent.
-# The cache provider is off and --basetemp lives in this run's own scratch
-# directory, so no run writes into a shared cache or /tmp/pytest-of-<user>.
-run_step "Ruff format" "${INTERPRETER}" -m ruff format --check .
-run_step "Ruff lint" "${INTERPRETER}" -m ruff check .
-run_step "Mypy" "${INTERPRETER}" -m mypy autoscout/
 # Functions over 150 lines in autoscout/, counted on 2026-11-13 after #1019 and
 # #1020. The limit only goes down: when the stake says "lower the limit", lower
 # it here.
 LONG_FUNCTION_LIMIT=76
-run_stake "Long functions" "${INTERPRETER}" -m autoscout.long_functions --limit "${LONG_FUNCTION_LIMIT}" autoscout
-run_step_filtered drop_pytest_progress_rows "Pytest suite (${STATE_BACKEND})" "${INTERPRETER}" -m pytest tests/ -q -n auto \
-    --dist worksteal -p no:cacheprovider --basetemp="${CHECK_TMP}/pytest" --state-backend "${STATE_BACKEND}"
-echo "[check]       $(tail -n 1 "${LAST_LOG}")"
-if [[ "${STATE_BACKEND}" == "json" ]]; then
-    # The State Store's own tests on the backend the default run leaves out.
-    run_step_filtered drop_pytest_progress_rows "State Store tests (sqlite)" "${INTERPRETER}" -m pytest \
-        tests/test_state_store*.py -q -n auto -p no:cacheprovider --basetemp="${CHECK_TMP}/pytest-sqlite" \
-        --state-backend sqlite
-    echo "[check]       $(tail -n 1 "${LAST_LOG}")"
-fi
-run_step "CLI smoke tests" bash -c '"$1" "$2" --help && "$1" -m autoscout --help' _ "${INTERPRETER}" "${CONSOLE_SCRIPT}"
-run_step "Baseline fixture run" "${INTERPRETER}" -m autoscout run-mvp \
-    --config configs/weekly-mvp-fixture.json --output-dir "${BASELINE_DIR}"
-run_step "Comparison fixture run" "${INTERPRETER}" -m autoscout run-mvp \
-    --config configs/weekly-mvp-fixture.json --output-dir "${COMPARISON_DIR}"
-run_step "Compare run artifacts" "${INTERPRETER}" -m autoscout.artifact_parity --stage run \
-    "${BASELINE_DIR}" "${COMPARISON_DIR}"
-run_step "Render fixture reviews" bash -c \
-    '"$1" -m autoscout render-review --output-dir "$2" && "$1" -m autoscout render-review --output-dir "$3"' \
-    _ "${INTERPRETER}" "${BASELINE_DIR}" "${COMPARISON_DIR}"
-run_step "Compare review artifacts" "${INTERPRETER}" -m autoscout.artifact_parity --stage review \
-    "${BASELINE_DIR}" "${COMPARISON_DIR}"
+
+# The State Store's own tests on SQLite start their own pytest-xdist workers
+# next to the main run's. Two workers keep the two runs from fighting over the
+# cores the main run already fills, and the lane they run in is still far
+# shorter than the main run.
+STATE_STORE_WORKERS=2
+
+# The lanes. Each function lists its steps in order; a step runs only after
+# the one before it passed.
+
+# Cheap and run alone first, so a formatting error fails the gate before
+# anything long starts.
+lane_stakes_and_ruff() {
+    run_stake "AGENTS.md size" check_file_bytes "${REPO_ROOT}/AGENTS.md" "${AGENTS_MD_LIMIT}"
+    run_stake "Operator doc size" check_line_limit "${OPERATOR_DOC_LINE_LIMIT}" "${REPO_ROOT}"/docs/operator/*.md
+    run_stake "Operator index size" check_line_limit "${OPERATOR_INDEX_LINE_LIMIT}" \
+        "${REPO_ROOT}/docs/current-weekly-operator-workflow.md"
+    # Relative links and their anchors between AGENTS.md and the Markdown under docs/ (#1132). Local files only.
+    run_stake "Markdown links" "${INTERPRETER}" -m autoscout.doc_links
+    run_stake "Fixture size" check_fixtures "${FIXTURES_LIMIT}"
+    run_step "Ruff format" "${INTERPRETER}" -m ruff format --check .
+    run_step "Ruff lint" "${INTERPRETER}" -m ruff check .
+}
+
+lane_types_and_size() {
+    run_step "Mypy" run_mypy
+    run_stake "Long functions" "${INTERPRETER}" -m autoscout.long_functions --limit "${LONG_FUNCTION_LIMIT}" autoscout
+}
+
+# cpu_counts: print "<cores> <hardware threads>" of this machine, or nothing
+# when they cannot be read. Linux names each thread's core in /proc/cpuinfo
+# (x86 does; many ARM kernels do not, and then nothing is printed); macOS
+# gives both through sysctl.
+cpu_counts() {
+    if [[ -r /proc/cpuinfo ]]; then
+        awk -F': *' '
+            /^processor[ \t]*:/ { threads++ }
+            /^physical id[ \t]*:/ { package = $2 }
+            /^core id[ \t]*:/ { cores[package "/" $2] = 1 }
+            END { n = 0; for (core in cores) n++; if (n > 0 && threads > 0) print n, threads }
+        ' /proc/cpuinfo
+    elif command -v sysctl >/dev/null 2>&1; then
+        printf '%s %s\n' "$(sysctl -n hw.physicalcpu 2>/dev/null)" "$(sysctl -n hw.logicalcpu 2>/dev/null)"
+    fi
+}
+
+# suite_workers: print the suite's -n value (#1341). pytest-xdist's "auto"
+# starts one worker per hardware thread, and on a machine whose cores run two
+# threads each that is more than the suite can use beside the other lanes:
+# 8 workers on a 4-core laptop took as long as 6 and only heated it until it
+# throttled. Where threads outnumber cores the suite gets the cores and half of
+# them again (never more than the threads); where they are equal (Apple
+# silicon), or the counts cannot be read, "auto". An operator's own
+# PYTEST_XDIST_AUTO_NUM_WORKERS, which pytest-xdist reads for "auto", wins.
+suite_workers() {
+    local cores="" threads="" workers
+    if [[ -n "${PYTEST_XDIST_AUTO_NUM_WORKERS:-}" ]]; then
+        echo auto
+        return 0
+    fi
+    read -r cores threads <<<"$(cpu_counts 2>/dev/null || true)" || true
+    if ! [[ "${cores}" =~ ^[1-9][0-9]*$ && "${threads}" =~ ^[1-9][0-9]*$ ]] || ((threads <= cores)); then
+        echo auto
+        return 0
+    fi
+    workers=$((cores + cores / 2))
+    if ((workers > threads)); then
+        workers=${threads}
+    fi
+    echo "${workers}"
+}
+
+# pytest-xdist runs the suite on the workers suite_workers chooses. The count
+# is passed as -n, not through PYTEST_XDIST_AUTO_NUM_WORKERS, so it shows in
+# the step's command and no test that starts its own pytest inherits it. The
+# optional pw extra needs no special handling: the PW reader tests skip
+# themselves when pypdf is absent. The cache provider is off and --basetemp
+# lives in this run's own scratch directory, so no run writes into a shared
+# cache or /tmp/pytest-of-<user>.
+lane_suite() {
+    run_tests "Pytest suite (${STATE_BACKEND})" "${INTERPRETER}" -m pytest tests/ -q -n "$(suite_workers)" \
+        --dist worksteal -p no:cacheprovider --basetemp="${CHECK_TMP}/pytest" --state-backend "${STATE_BACKEND}"
+}
+
+# Later steps read what earlier ones wrote, so their order matters.
+lane_state_store_and_fixtures() {
+    if [[ "${STATE_BACKEND}" == "json" ]]; then
+        # The State Store's own tests on the backend the default run leaves out.
+        run_tests "State Store tests (sqlite)" "${INTERPRETER}" -m pytest \
+            tests/test_state_store*.py -q -n "${STATE_STORE_WORKERS}" -p no:cacheprovider \
+            --basetemp="${CHECK_TMP}/pytest-sqlite" --state-backend sqlite
+    fi
+    run_step "CLI smoke tests" bash -c '"$1" "$2" --help && "$1" -m autoscout --help' _ "${INTERPRETER}" "${CONSOLE_SCRIPT}"
+    run_step "Baseline fixture run" "${INTERPRETER}" -m autoscout run-mvp \
+        --config configs/weekly-mvp-fixture.json --output-dir "${BASELINE_DIR}"
+    run_step "Comparison fixture run" "${INTERPRETER}" -m autoscout run-mvp \
+        --config configs/weekly-mvp-fixture.json --output-dir "${COMPARISON_DIR}"
+    run_step "Compare run artifacts" "${INTERPRETER}" -m autoscout.artifact_parity --stage run \
+        "${BASELINE_DIR}" "${COMPARISON_DIR}"
+    # The review cards snapshot of each render (#1198) goes to the run's scratch
+    # space, not to the checkout's data/review-cards/.
+    run_step "Render fixture reviews" env AUTOSCOUT_REVIEW_CARDS_DIR="${CHECK_TMP}/review-cards" bash -c \
+        '"$1" -m autoscout render-review --output-dir "$2" && "$1" -m autoscout render-review --output-dir "$3"' \
+        _ "${INTERPRETER}" "${BASELINE_DIR}" "${COMPARISON_DIR}"
+    run_step "Compare review artifacts" "${INTERPRETER}" -m autoscout.artifact_parity --stage review \
+        "${BASELINE_DIR}" "${COMPARISON_DIR}"
+}
+
+start_lane stakes lane_stakes_and_ruff
+report_lanes stakes
+start_lane suite lane_suite
+start_lane types lane_types_and_size
+start_lane fixtures lane_state_store_and_fixtures
+# The order the result lines have always come in.
+report_lanes types suite fixtures
 
 record_pass "${TREE_AT_START}"
 

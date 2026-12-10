@@ -26,7 +26,7 @@ A failure is counted under `portal` in the pass result (`failed`, and `unavailab
 The volume limits:
 
 - Each ISBN is asked once. Its answer, "no page" included, is kept and never asked again.
-- Requests are at least 1.5 seconds apart.
+- Requests go through the Web Door. They are spaced by the `todostuslibros` Host Policy delay (1.5 seconds), counted from the end of one request to the start of the next, and the door also checks the path is one the entry allows (#1392). A request the door refuses is no answer, is counted under `refused` in the portal result, not `failed`, and the book goes on to the model. When nothing was sent it is not a request: its place under the ceiling is given back and the ISBN is not kept as asked. After 3 refusals in a row the portal is not asked again in that pass (`refused_stop`).
 - The weekly runs and `./scripts/complete-originals --apply` share a ceiling of 50 lookups over the last 7 days. A book past it is not asked (`ceiling_reached`) and goes on to the model as before.
 - The first load is a separate manual command with a ceiling of 500 lookups in total, counted apart from the weekly ceiling: `./scripts/portal-first-load` previews how many ISBNs it would ask, and `./scripts/portal-first-load --apply [--limit N]` asks them. It takes the books without an editor decision that the pass would ask about, writes only the ledger and calls no model; the next original-edition pass that meets those books uses the kept answers without a request.
 - A preview of `./scripts/complete-originals` (without `--apply`) asks the portal nothing and uses only kept answers.

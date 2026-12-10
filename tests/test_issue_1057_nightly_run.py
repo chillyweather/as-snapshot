@@ -45,6 +45,8 @@ from autoscout.weekly_workflow import WeeklyWorkflowResult
 from autoscout.weekly_workflow import WorkflowOutcome
 from autoscout.weekly_workflow import deterministic_adapters
 from autoscout.weekly_workflow import run_weekly_workflow
+from tests.built_once import copy_of_built
+from tests.built_once import without_background_git_maintenance
 from tests.test_issue_880_parallel_kirkus import _adapters as _kirkus_adapters
 from tests.test_issue_880_parallel_kirkus import _config as _kirkus_run_config
 from tests.test_issue_880_parallel_kirkus import _offline_other_capture  # noqa: F401  (autouse fixture)
@@ -68,11 +70,26 @@ def _git(path: Path, *args: str) -> str:
 
 
 def _repo_with_remote(tmp_path: Path) -> tuple[Path, Path]:
-    """A checkout on main that tracks a local bare remote, with a committed run log."""
+    """A checkout on main that tracks a local bare remote, with a committed run log.
+
+    Built once per process and copied (#1341). The copy points its origin at
+    its own remote, the one path the build holds, and refreshes the index's
+    file stat data, which the copy changed.
+    """
+    copy_of_built(__name__ + "._repo_with_remote", _build_repo_with_remote, tmp_path)
+    repo = tmp_path / "repo"
+    _git(repo, "remote", "set-url", "origin", str(tmp_path / "remote.git"))
+    _git(repo, "update-index", "-q", "--refresh")
+    return repo, repo / "runs" / "weekly" / "workflow-log.json"
+
+
+def _build_repo_with_remote(tmp_path: Path) -> None:
     repo, remote = tmp_path / "repo", tmp_path / "remote.git"
     repo.mkdir()
     _git(tmp_path, "init", "--bare", "-b", "main", str(remote))
     _git(repo, "init", "-b", "main")
+    without_background_git_maintenance(remote)
+    without_background_git_maintenance(repo)
     _git(repo, "config", "user.email", "test@test.test")
     _git(repo, "config", "user.name", "Test")
     # The residue folder is ignored, as in the repository's own .gitignore.
@@ -85,7 +102,6 @@ def _repo_with_remote(tmp_path: Path) -> tuple[Path, Path]:
     _git(repo, "commit", "-m", "initial")
     _git(repo, "remote", "add", "origin", str(remote))
     _git(repo, "push", "--set-upstream", "origin", "main")
-    return repo, log
 
 
 def _adapter(repo: Path, log: Path) -> GitRepositoryAdapter:
@@ -454,7 +470,7 @@ def test_a_scheduled_run_takes_over_a_stale_lock_of_a_dead_process(tmp_path):
     assert not (repo / GUARD_FILENAME).exists()
 
 
-# ── The Kirkus pass of 01:30 seen from the run of 02:30 ────────────────────
+# ── The Kirkus pass of 00:05 seen from the run of 01:00 ────────────────────
 
 
 def _record_attempt(config: Path, status: str) -> None:

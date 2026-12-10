@@ -14,6 +14,7 @@ from autoscout.source_feasibility import evaluate_source_feasibility
 from autoscout.source_page_identity import ranking_mention_is_grounded
 from autoscout.source_page_identity import ranking_rows
 from autoscout.source_probe import run_source_candidate_probe
+from tests.door_fakes import DoorSeam
 
 CUSPIDE_URL = "https://cuspide.com/100-mas-vendidos/"
 RANKING_HEADING = "Los 100 más vendidos de la semana"
@@ -250,7 +251,9 @@ def test_probe_cli_forwards_fully_declared_undated_ranking_metadata(monkeypatch:
     assert "ranking_reporting_period_max_age_days" not in metadata
 
 
-def test_fully_declared_undated_ranking_probe_accepts_scalar_boolean_metadata(tmp_path: Path) -> None:
+def test_fully_declared_undated_ranking_probe_accepts_scalar_boolean_metadata(
+    door_seam: DoorSeam, tmp_path: Path
+) -> None:
     metadata = {
         "ranking_row_selector": ".category-page-row > .col",
         "ranking_rank_source": "selector",
@@ -284,13 +287,13 @@ def test_fully_declared_undated_ranking_probe_accepts_scalar_boolean_metadata(tm
         calls.append(request.get_method())
         return Response()
 
+    door_seam.opener(opener)
     report, code = run_source_candidate_probe(
         [CUSPIDE_URL],
         contract_families=["ranking-table"],
         contract_metadata=[metadata],
         ledger_path=tmp_path / "ledger.json",
         feasibility_dir=tmp_path / "drafts",
-        opener=opener,
     )
 
     candidate = report["candidates"][0]

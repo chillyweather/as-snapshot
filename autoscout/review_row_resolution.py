@@ -6,8 +6,16 @@ matched to Candidate History in a fixed order and gets exactly one result:
 1. durable Candidate ID, full or short; a recorded redirect counts as the
    same identity;
 2. exact identity key, including a key the alias table assigns to an ID;
-3. title plus author;
-4. title alone.
+3. the book's permanent number in the ``#`` column (#1246); a number a merge
+   set aside names the surviving book;
+4. title plus author;
+5. title alone.
+
+An older review printed the row's place in ``#``, not the book's number, so
+a number never overrides an ID, an identity key, a title or an author. When a
+row's title or author names another book than its number, the row is
+``ambiguous`` and both are reported; an unknown number falls through to the
+title. A row whose ID or identity key names no book does not use its number.
 
 A step that finds more than one identity reports every alternative as
 ``ambiguous`` and never picks one. Title matching is a fallback that is
@@ -24,6 +32,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from autoscout.book_numbers import BookNumbers
+from autoscout.book_numbers import parse_book_number
 from autoscout.candidate_identity import effective_candidate_id
 from autoscout.identity import normalize_author_identity
 from autoscout.identity import normalize_work_title
@@ -180,6 +190,7 @@ class ReviewRowResolver:
 
     def __init__(self, history: list[dict[str, Any]], alias_table: dict[str, Any]) -> None:
         self._alias_table = alias_table
+        self._numbers = BookNumbers.of(alias_table)
         # A legacy record without a durable ID still takes part in identity-key
         # and title matching, so it is never dropped from the alternatives.
         self._records = [
@@ -235,6 +246,18 @@ class ReviewRowResolver:
         alias_id = aliases.get(value) if isinstance(aliases, dict) else None
         return self._records_for_ids([str(alias_id)]) if alias_id else []
 
+    def _by_number(self, value: str) -> tuple[list[dict[str, Any]], bool] | None:
+        """(records, retired) for the ``#`` of a row; None when it is not a positive whole number."""
+        number = parse_book_number(value)
+        if number is None:
+            return None
+        survivor = self._numbers.book(number)
+        if survivor is None:
+            return [], False
+        records = self._records_for_ids([survivor])
+        retired = bool(records) and self._numbers.of_record(records[0]) != number
+        return records, retired
+
     def _by_title_author(self, row: ReturnedRow) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
         same_title = list(self._by_title.get(normalize_work_title(row.title), []))
         if not row.author:
@@ -283,7 +306,32 @@ class ReviewRowResolver:
                 result["alternatives"] = [_summary(agreeing[ref]) for ref in sorted(agreeing)]
                 return result
             result["matched_by"] = method
-            return self._finish(result, matches, row)
+            finished = self._finish(result, matches, row)
+            if row.review_number and finished["status"] == RESOLVED:
+                by_number = self._by_number(row.review_number)
+                if by_number is not None and {_record_ref(record) for record in by_number[0]} != {
+                    _record_ref(matches[0])
+                }:
+                    # The ID wins; an older review's # is the row's place, not the book's number.
+                    finished["warnings"].append("review_number_differs")
+            return finished
+        number_matches: list[dict[str, Any]] = []
+        if row.review_number and steps:
+            # The row's ID or identity key named no book: its # is checked
+            # against nothing, so it is not used, and the row goes on to the title.
+            result["warnings"].append("review_number_not_used_id_not_found")
+        elif row.review_number:
+            by_number = self._by_number(row.review_number)
+            if by_number is None:
+                result["warnings"].append("review_number_invalid")
+            elif not by_number[0]:
+                result["warnings"].append("review_number_not_found")
+            else:
+                number_matches, retired = by_number
+                if retired:
+                    result["warnings"].append("retired_review_number")
+        if number_matches:
+            return self._by_number_evidence(result, number_matches, row)
         if not row.title:
             return result
         same_title, with_author = self._by_title_author(row)
@@ -302,6 +350,42 @@ class ReviewRowResolver:
         if same_title:
             result["matched_by"] = "title"
             return self._finish(result, same_title, row)
+        return result
+
+    def _by_number_evidence(
+        self, result: dict[str, Any], number_matches: list[dict[str, Any]], row: ReturnedRow
+    ) -> dict[str, Any]:
+        """Resolve by the number only when the row's title and author, where given, name the same book.
+
+        An older review's # may be the row's place, so when the title or the
+        author names another book neither is picked: the row is ambiguous,
+        listing the numbered book and the books the title and author name.
+        """
+        numbered = number_matches[0]
+        title_disagrees = bool(row.title) and normalize_work_title(row.title) != normalize_work_title(
+            str(numbered.get("title", ""))
+        )
+        wanted = _display_people(row.author)
+        # Every person must agree, as in title-plus-author matching.
+        author_disagrees = bool(wanted) and wanted != _display_people(_author_display(numbered))
+        if not title_disagrees and not author_disagrees:
+            result["matched_by"] = "review_number"
+            return self._finish(result, number_matches, row)
+        if row.title:
+            same_title, with_author = self._by_title_author(row)
+            named_by_row = with_author or same_title
+        else:
+            named_by_row = [record for record in self._records if wanted == _display_people(_author_display(record))]
+        named = {_record_ref(record): record for record in [numbered, *named_by_row]}
+        result["status"] = AMBIGUOUS
+        result["matched_by"] = "+".join(
+            ["review_number", *(["title"] if title_disagrees else []), *(["author"] if author_disagrees else [])]
+        )
+        if title_disagrees:
+            result["warnings"].append("review_number_and_title_disagree")
+        if author_disagrees:
+            result["warnings"].append("review_number_and_author_disagree")
+        result["alternatives"] = [_summary(named[ref]) for ref in sorted(named)]
         return result
 
     def _finish(self, result: dict[str, Any], matches: list[dict[str, Any]], row: ReturnedRow) -> dict[str, Any]:

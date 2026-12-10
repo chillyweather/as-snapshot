@@ -9,7 +9,7 @@
 #
 # Usage (from repository root or any subdirectory):
 #   ./scripts/collect-kirkus
-#   ./scripts/collect-kirkus --scheduled   (the server's 01:30 timer, #1057)
+#   ./scripts/collect-kirkus --scheduled   (the server's 00:05 timer, #1057)
 
 set -euo pipefail
 

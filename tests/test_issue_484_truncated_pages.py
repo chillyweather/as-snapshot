@@ -5,7 +5,7 @@ from typing import Any
 
 import pytest
 
-import autoscout.grounded_description as grounded_description
+from autoscout import web_door
 from autoscout.grounded_description import MAX_RESPONSE_BYTES
 from autoscout.grounded_description import REASON_TRUNCATED_PAGE_NO_EVIDENCE
 from autoscout.grounded_description import BoundedHTTPError
@@ -137,11 +137,8 @@ def test_issue_484_standard_transport_returns_only_the_bounded_prefix(monkeypatc
             return 200
 
     response = OfflineResponse()
-    monkeypatch.setattr(
-        grounded_description,
-        "build_opener",
-        lambda _handler: type("Opener", (), {"open": lambda self, request, timeout: response})(),
-    )
+    # The transport sends through the Web Door (#1392), whose one seam is its transport.
+    monkeypatch.setattr(web_door, "transport", lambda request, timeout, handlers=(): response)
 
     bounded = StandardLibraryHTTPTransport().request(
         "https://fixtures.example.test/books/truncated-og-description",
@@ -187,11 +184,8 @@ def test_issue_484_standard_transport_exact_limit_without_length_is_not_truncate
             return 200
 
     response = OfflineResponse()
-    monkeypatch.setattr(
-        grounded_description,
-        "build_opener",
-        lambda _handler: type("Opener", (), {"open": lambda self, request, timeout: response})(),
-    )
+    # The transport sends through the Web Door (#1392), whose one seam is its transport.
+    monkeypatch.setattr(web_door, "transport", lambda request, timeout, handlers=(): response)
 
     bounded = StandardLibraryHTTPTransport().request(
         "https://fixtures.example.test/books/exact-limit",

@@ -35,6 +35,16 @@ LIFECYCLE_LABELS = {
     "Previously seen": "Ранее просмотренные",
 }
 
+
+def history_record_title(record: Mapping[str, Any]) -> str:
+    """A history record's title; a legacy record without one takes it from its identity key."""
+    title = str(record.get("title", "") or "")
+    identity_key = str(record.get("identity_key", "") or "").strip()
+    if not title and "|" in identity_key:
+        return identity_key.split("|", 1)[0].title()
+    return title
+
+
 EDITOR_STATUS_LABELS = {
     "interested": "Интересно",
     "maybe_watch": "Наблюдать",

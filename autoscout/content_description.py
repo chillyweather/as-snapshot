@@ -10,6 +10,7 @@ from __future__ import annotations
 import re
 from collections.abc import Mapping
 from datetime import date
+from functools import lru_cache
 from typing import Any
 
 from autoscout.autobiographical_context import AUTOBIOGRAPHICAL_SUBJECT_CONTEXT_REQUIREMENT
@@ -33,6 +34,9 @@ DESCRIPTION_NOT_ATTEMPTED_STATUS = "Поиск источников еще не 
 # research sources, but no stage fetched those pages and checked the text
 # against them, so it never claims the grounded statuses (issue #912).
 DESCRIPTION_BACKFILLED_STATUS = "Описание по исследованию, источники не проверены автоматически"
+# The editor wrote or corrected the text herself, so no source status applies
+# to it, whatever a stage recorded about the text it replaced (issue #749).
+DESCRIPTION_EDITOR_CORRECTED_STATUS = "Описание исправлено редактором"
 # The book is announced or offered for rights but not published, so no page
 # describes it yet (issue #791). The row keeps the standard placeholder; this
 # status says why, and the description stages leave the book alone until the
@@ -79,6 +83,17 @@ DESCRIPTION_PROVENANCE_VALUES = {
     "agent-unverified",
     DESCRIPTION_PM_LOGLINE_PROVENANCE,
 }
+
+DESCRIPTION_EDITOR_CORRECTED_PROVENANCE = "editor-corrected"
+DESCRIPTION_BACKFILLED_PROVENANCE = "backfilled"
+
+# The provenances an operator command writes, outside the description stages.
+# A stage that accepts a description writes its own provenance over them in
+# the same publication, so while a record carries one of them its text is the
+# newer fact beside any stage result (issue #749).
+DESCRIPTION_OPERATOR_PROVENANCES = frozenset(
+    {DESCRIPTION_EDITOR_CORRECTED_PROVENANCE, DESCRIPTION_BACKFILLED_PROVENANCE}
+)
 
 # The provenances whose description replaces a logline one (issue #950): a
 # description grounded on its own, by a stage or by operator research. A
@@ -407,6 +422,20 @@ def validate_content_description(value: Any) -> tuple[str | None, str | None]:
     """
     if not isinstance(value, str):
         return None, "non-string value rejected"
+    if len(value) > DESCRIPTION_MAX_LENGTH:
+        return _validated_content_description.__wrapped__(value)
+    return _validated_content_description(value)
+
+
+# A review or an apply validates the same few descriptions again and again:
+# every copy of a record, every coverage count and every warning check reads
+# them (#1341). The verdict depends on the text alone and is a tuple of
+# strings, so a remembered one is the same verdict. Only a value of a valid
+# description's length is kept, so 1024 entries of 2000-character Russian
+# text keep about 8 MiB; a longer value, possibly a whole page, is validated
+# each time. The suite repeats no description further back than 1024 others.
+@lru_cache(maxsize=1024)
+def _validated_content_description(value: str) -> tuple[str | None, str | None]:
     normalized = " ".join(value.split())
     if not normalized.strip():
         return None, "empty or whitespace-only value rejected"
@@ -1107,6 +1136,51 @@ def prepare_backfill_work_items(
     return items
 
 
+def _write_validated_description(record: dict[str, Any], provenance_record: dict[str, Any]) -> None:
+    """Store a validated description with its provenance and clear what a missing one left behind."""
+    record["content_description"] = provenance_record["content_description"]
+    record["description_provenance"] = provenance_record
+    # A valid accepted description clears any stale rejection reason.
+    record.pop("content_description_rejection_reason", None)
+    # A book that has a description is no longer waiting to be published.
+    record.pop(DESCRIPTION_NOT_YET_PUBLISHED_DATE_FIELD, None)
+
+
+# What the replaced text leaves on a record beside the text itself.
+REPLACED_DESCRIPTION_FIELDS = (
+    "grounded_outcome",
+    "content_description_rejection_reason",
+    DESCRIPTION_NOT_YET_PUBLISHED_DATE_FIELD,
+)
+
+
+def write_operator_description(
+    record: dict[str, Any], validated: str, provenance: str, evidence_basis: list[str], applied_date: str
+) -> None:
+    """Store an operator's validated description over whatever the record holds (issue #749).
+
+    Everything that described the replaced text goes with it: its stage
+    outcome, rejection reason and not-yet-published date, and its English
+    Description, which lives in the provenance record this replaces. The
+    attempt logs stay: they say what the stages tried, not what the text is.
+    """
+    if provenance not in DESCRIPTION_OPERATOR_PROVENANCES:
+        raise ValueError(f"not an operator provenance: {provenance}")
+    _write_validated_description(
+        record,
+        description_provenance_record(
+            str(record.get("identity_key", "")).strip(),
+            validated,
+            provenance,
+            evidence_basis=evidence_basis,
+            applied_date=applied_date,
+            candidate_id=str(record.get("candidate_id", "")).strip() or None,
+        ),
+    )
+    for name in REPLACED_DESCRIPTION_FIELDS:
+        record.pop(name, None)
+
+
 def apply_description_artifacts(
     candidate_history: list[dict[str, Any]],
     artifacts: list[dict[str, Any]],
@@ -1277,26 +1351,28 @@ def apply_description_artifacts(
             skipped += 1
             continue
 
-        record["content_description"] = validated_desc
         if subject_context:
             record["autobiographical_subject_context"] = subject_context
-        # An invalid English Description is dropped; the Russian text above
-        # is applied exactly as it would be without one (issue #727).
+        # An invalid English Description is dropped; the Russian text is
+        # applied exactly as it would be without one (issue #727).
         english_description, _english_reason = validate_english_description(artifact.get(ENGLISH_DESCRIPTION_FIELD, ""))
         artifact_owner_count = artifact.get("owner_count")
-        record["description_provenance"] = description_provenance_record(
-            identity_key,
-            validated_desc,
-            provenance,
-            evidence_basis=evidence_basis,
-            applied_date=effective_date,
-            grounding_evidence_url=grounding_evidence_url,
-            candidate_id=str(artifact.get("candidate_id", "")).strip() or None,
-            owner_count=artifact_owner_count if isinstance(artifact_owner_count, int) else None,
-            confidence=str(artifact.get("confidence", "")).strip() or None,
-            evidence_digests=evidence_digests,
-            identity_note_present=bool(artifact.get("identity_note_present", False)),
-            english_description=english_description,
+        _write_validated_description(
+            record,
+            description_provenance_record(
+                identity_key,
+                validated_desc,
+                provenance,
+                evidence_basis=evidence_basis,
+                applied_date=effective_date,
+                grounding_evidence_url=grounding_evidence_url,
+                candidate_id=str(artifact.get("candidate_id", "")).strip() or None,
+                owner_count=artifact_owner_count if isinstance(artifact_owner_count, int) else None,
+                confidence=str(artifact.get("confidence", "")).strip() or None,
+                evidence_digests=evidence_digests,
+                identity_note_present=bool(artifact.get("identity_note_present", False)),
+                english_description=english_description,
+            ),
         )
         # The editor must see a one-owner description as a one-owner
         # description. The review derives that mark from the stage outcome,
@@ -1310,10 +1386,6 @@ def apply_description_artifacts(
             # No source confirmed this text, so an outcome an earlier
             # description earned must not mark it as verified (issue #791).
             record.pop("grounded_outcome", None)
-        # A valid accepted description clears any stale rejection reason.
-        record.pop("content_description_rejection_reason", None)
-        # A book that has a description is no longer waiting to be published.
-        record.pop(DESCRIPTION_NOT_YET_PUBLISHED_DATE_FIELD, None)
         # Authoritative genre/work-type metadata travels with an accepted
         # grounded description. The authoritative genre replaces the retailer
         # category, folded deterministically; the canonical exclusion rule

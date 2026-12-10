@@ -8,6 +8,8 @@ from statistics import median
 from typing import Any
 
 from autoscout.content_description import description_coverage
+from autoscout.content_description import description_provenance_counts
+from autoscout.content_description import has_adjudicated_descriptions
 
 # One slow call is ordinary noise; losing more than one in five attempts
 # warrants an explanation even if a later retry recovers the description.
@@ -72,3 +74,20 @@ def refresh_description_diagnostics(
         run_summary["description_caveats"] = caveats
     else:
         run_summary.pop("description_caveats", None)
+
+
+def record_final_description_facts(run_summary: dict[str, Any], review_coverage: Any, history: Any) -> None:
+    """Put the rendered review's description coverage and the durable provenance counts into *run_summary*.
+
+    Provenance counts read durable state, not the run's artifacts: an
+    adjudicated description from weeks ago still counts as adjudicated. The
+    key is stored only while one exists, so weeks without adjudicated
+    descriptions keep their exact summary bytes (issue #644).
+    """
+    if review_coverage and isinstance(review_coverage, dict):
+        run_summary["description_coverage"] = review_coverage
+    counts = description_provenance_counts(history) if isinstance(history, list) else {}
+    if has_adjudicated_descriptions(counts):
+        run_summary["description_provenance_counts"] = counts
+    else:
+        run_summary.pop("description_provenance_counts", None)

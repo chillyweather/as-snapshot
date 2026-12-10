@@ -1,6 +1,6 @@
 """The second scheduled attempt of a night (#1160).
 
-The timer of 02:30 fires once. A later timer starts the same scheduled run
+The timer of 01:00 fires once. A later timer starts the same scheduled run
 with ``AUTOSCOUT_SECOND_ATTEMPT=1`` in its environment; it runs only when the
 date's operation has a completed run that is committed. The decision reads
 the run's own evidence: the entries of ``workflow-log.json`` stamped with the

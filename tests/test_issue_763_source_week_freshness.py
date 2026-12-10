@@ -31,6 +31,7 @@ from autoscout.source_page_identity import validate_page_shape
 from autoscout.source_week_freshness import source_statement_week
 from autoscout.source_week_freshness import source_week_freshness_error
 from autoscout.source_week_freshness import validate_source_week_freshness_declaration
+from tests.door_fakes import DoorSeam
 
 ROOT = Path(__file__).resolve().parents[1]
 NAME = "Publishers Weekly Hardcover Frontlist Nonfiction"
@@ -254,7 +255,9 @@ def test_a_replay_page_without_a_reference_date_is_refused(tmp_path: Path) -> No
     assert "source week freshness requires a reference date" in run["reason"]
 
 
-def test_the_live_fetch_refuses_the_stale_chart(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+def test_the_live_fetch_refuses_the_stale_chart(
+    door_seam: DoorSeam, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
     body = _page()["html"].encode("utf-8")
     source = _source()
 
@@ -274,7 +277,7 @@ def test_the_live_fetch_refuses_the_stale_chart(monkeypatch: pytest.MonkeyPatch,
         def getheader(self, _name: str, default: str = "") -> str:
             return default
 
-    monkeypatch.setattr("autoscout.source_collectors.urlopen", lambda *_args, **_kwargs: Response())
+    door_seam.opener(lambda *_args, **_kwargs: Response())
     with pytest.raises(CollectorRunError) as raised:
         fetch_agent_source_page(tmp_path / "config.json", tmp_path, source, reference_date=date(2026, 10, 5))
     assert raised.value.status == "failed"

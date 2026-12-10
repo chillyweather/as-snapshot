@@ -132,6 +132,8 @@ def _record(identity_key: str, title: str, author: str, sources: list[str]) -> d
                 "source_name": name,
                 "source_family": "media/curated list",
                 "source_url": f"https://example.test/{name.lower().replace(' ', '-')}",
+                # The book's own page, so the tooltip is the source's name or trial mark alone (#1204).
+                "evidence_url": f"https://example.test/{name.lower().replace(' ', '-')}/{identity_key.split('|')[0].replace(' ', '-')}",
                 "evidence_note": "Listed by the source.",
             }
             for name in sources

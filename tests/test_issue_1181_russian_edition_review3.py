@@ -98,7 +98,8 @@ def test_the_command_refused_late_leaves_the_review_readable(tmp_path, capsys, m
     monkeypatch.setattr(
         "autoscout.russian_edition_completion.CodexSameWorkMatcher", lambda: FakeMatcher({CLEAR: "Атомные привычки"})
     )
-    monkeypatch.setattr("autoscout.russian_edition_completion.time.sleep", lambda seconds: None)
+    monkeypatch.setattr("autoscout.russian_edition_completion.CodexAuthorSpellingProposer", lambda: None)
+    monkeypatch.setattr("time.sleep", lambda seconds: None)
     arguments = ["complete-russian-editions", "--state-dir", str(state_dir), "--output-dir", str(output_dir)]
 
     code = main([*arguments, "--run-date", TODAY, "--skip-source", "wikidata", "--apply"])
@@ -277,7 +278,7 @@ def test_a_state_library_transport_error_is_a_failed_answer(monkeypatch, error):
 
 
 @pytest.mark.parametrize("error", [ConnectionResetError("reset"), http.client.IncompleteRead(b"")])
-def test_a_transport_error_while_reading_a_page_is_a_failed_answer(monkeypatch, error):
+def test_a_transport_error_while_reading_a_page_is_a_failed_answer(door_seam, error):
     class Response:
         headers = http.client.HTTPMessage()
 
@@ -290,18 +291,18 @@ def test_a_transport_error_while_reading_a_page_is_a_failed_answer(monkeypatch, 
         def read(self, limit: int) -> bytes:
             raise error
 
-    monkeypatch.setattr("autoscout.russian_edition_completion.urlopen", lambda request, timeout: Response())
+    door_seam.opener(lambda request, timeout: Response())
 
     answer = LiveSourceFetcher().fetch(SOURCE_LIVELIB, "https://www.livelib.ru/find/books/x", timeout=1.0)
 
     assert answer.outcome == OUTCOME_FAILED
 
 
-def test_an_interruption_is_not_swallowed(monkeypatch):
+def test_an_interruption_is_not_swallowed(door_seam):
     def interrupted(request: Any, timeout: float) -> Any:
         raise KeyboardInterrupt
 
-    monkeypatch.setattr("autoscout.russian_edition_completion.urlopen", interrupted)
+    door_seam.opener(interrupted)
 
     with pytest.raises(KeyboardInterrupt):
         LiveSourceFetcher().fetch(SOURCE_LIVELIB, "https://www.livelib.ru/find/books/x", timeout=1.0)

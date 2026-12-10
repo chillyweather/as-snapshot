@@ -14,11 +14,11 @@ from urllib.request import Request
 
 import pytest
 
-import autoscout.source_collectors as collectors_module
 from autoscout.codex_workflow import finalize_codex_run
 from autoscout.codex_workflow import prepare_codex_extraction
 from autoscout.json_io import read_json
 from autoscout.pipeline import run_pipeline
+from tests.door_fakes import DoorSeam
 from tests.fixtures import copy_fixture
 
 RUN_DATE = "2026-07-17"
@@ -80,7 +80,9 @@ def _final_row(tmp_path: Path, method: str) -> dict[str, Any]:
     return row
 
 
-def test_a_live_capture_reports_live_after_the_recorded_replay(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_a_live_capture_reports_live_after_the_recorded_replay(
+    door_seam: DoorSeam, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     rss = (FIXTURES / "rss-mixed.xml").read_text(encoding="utf-8")
     pages = json.loads((FIXTURES / "review-pages-mixed.json").read_text(encoding="utf-8"))["pages"]
 
@@ -88,7 +90,7 @@ def test_a_live_capture_reports_live_after_the_recorded_replay(tmp_path: Path, m
         url = request.full_url
         return _Response(url, rss if url == FEED else pages[url]["html"])
 
-    monkeypatch.setattr(collectors_module, "urlopen", fake_urlopen)
+    door_seam.opener(fake_urlopen)
 
     row = _final_row(tmp_path, "nonfiction-fr-rss-live")
 

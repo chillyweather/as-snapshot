@@ -5,18 +5,23 @@ This package preserves the public surface of the former single-module
 ``autoscout.source_collectors`` before the split is re-exported here, and
 ``COLLECTOR_REGISTRY`` remains the single dispatch vocabulary.
 
-Patch seams: tests monkeypatch attributes on this package (``urlopen``,
-``fetch_agent_source_page``, ``live_agent_extraction_response``,
+Patch seams: tests monkeypatch attributes on this package
+(``fetch_agent_source_page``, ``live_agent_extraction_response``,
 ``REAL_AGENT_EXTRACTION_TRANSPORT``). Internal call sites resolve those
 names through the package at call time (see ``base.collectors_pkg``), so
 patching the package attribute keeps working exactly as it did on the
 single module.
+
+The package opens no connection and no longer exposes ``urlopen`` (#1393):
+every page a collector reads goes through the Web Door
+(``autoscout/web_door.py``), whose one seam is ``web_door.transport``; tests
+replace it through the ``door_seam`` fixture (``tests/door_fakes.py``). The
+model call of the real agent backend stays outside the door and opens its
+endpoint with ``agent_backends.urlopen``.
 """
 
 # ruff: noqa: F401
 from __future__ import annotations
-
-from urllib.request import urlopen
 
 from autoscout.source_collectors.agent_backends import REAL_AGENT_EXTRACTION_TRANSPORT
 from autoscout.source_collectors.agent_backends import AgentExtractionBackend

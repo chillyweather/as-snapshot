@@ -108,7 +108,7 @@ def source_editor_facing_contributions(
 
 
 def capture_ledger_from_workflow_log(
-    output_dir: Path, operation_id: str = ""
+    output_dir: Path, operation_id: str = "", *, stage: str = "capture"
 ) -> tuple[list[dict[str, Any]] | None, str]:
     """Return the operation's capture ledger and how confident we are in it.
 
@@ -127,6 +127,9 @@ def capture_ledger_from_workflow_log(
       the counts fall back to the pipeline ledger and under-report.
 
     Only ``incomplete`` is a problem, and only it earns a warning.
+
+    *stage* names the log stage to read: ``kirkus-capture`` reads the
+    ledger of the late Kirkus capture (#1261).
     """
     log_path = output_dir / "workflow-log.json"
     if not log_path.exists():
@@ -137,11 +140,16 @@ def capture_ledger_from_workflow_log(
         return None, "incomplete"
     if not isinstance(raw_log, list):
         return None, "incomplete"
+    return stage_ledger(raw_log, stage, operation_id)
+
+
+def stage_ledger(log: list[Any], stage: str, operation_id: str = "") -> tuple[list[dict[str, Any]] | None, str]:
+    """The source runs the last entry of *stage* in *log* holds, as ``capture_ledger_from_workflow_log`` reads them."""
     entries = [
         entry
-        for entry in raw_log
+        for entry in log
         if isinstance(entry, dict)
-        and entry.get("stage") == "capture"
+        and entry.get("stage") == stage
         and (not operation_id or str(entry.get("operation_id", "")) == operation_id)
     ]
     if not entries:

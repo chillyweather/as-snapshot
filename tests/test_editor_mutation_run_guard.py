@@ -56,6 +56,16 @@ COMMANDS = [
         "--confirmed-by-editor",
     ),
     Command(
+        "rights-holder-notes add --group Yale --kind cannot --text q --confirmed-by-editor",
+        "autoscout.cli.profile.add_note",
+        "--confirmed-by-editor",
+    ),
+    Command(
+        "rights-holder-notes remove --id rhn-00000000 --confirmed-by-editor",
+        "autoscout.cli.profile.remove_note",
+        "--confirmed-by-editor",
+    ),
+    Command(
         "source-proposal add --source-url https://example.test --reason q", "autoscout.cli.sources.add_source_proposal"
     ),
     Command(
@@ -88,6 +98,11 @@ COMMANDS = [
         "apply-description-backfill --artifacts-file INPUT", "autoscout.cli.descriptions._apply_description_backfill"
     ),
     Command(
+        "apply-description --identity-key book|author --origin editor --text-file INPUT --confirmed-by-editor --digest q",
+        "autoscout.description_apply.apply_description",
+        "--confirmed-by-editor",
+    ),
+    Command(
         "apply-english-title-backfill --artifacts-file INPUT --confirm",
         "autoscout.cli.descriptions._apply_english_title_backfill",
         "--confirm",
@@ -97,7 +112,13 @@ COMMANDS = [
         "autoscout.cli.collection.apply_refresh_preview",
         "--apply",
     ),
+    Command(
+        "complete-ourhouse-catalogue --apply",
+        "autoscout.housedb_catalogue_command.run_complete_ourhouse_catalogue",
+        "--apply",
+    ),
     Command("migrate-candidate-history --apply", "autoscout.cli.identity._migrate_candidate_history", "--apply"),
+    Command("number-books --apply", "autoscout.cli.identity._number_books", "--apply"),
     Command("add-source --confirmed-by-editor", "autoscout.cli.onboarding.add_source_command", "--confirmed-by-editor"),
 ]
 
@@ -128,6 +149,7 @@ def state(tmp_path: Path) -> Path:
         "archived-returned-editor-rows",
         "latest-scouting-candidates",
         "probable-duplicate-dismissals",
+        "rights-holder-notes",
     ):
         (state / f"{name}.json").write_bytes(b"retained state, not JSON\n")
     return state

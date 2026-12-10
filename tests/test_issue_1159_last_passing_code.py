@@ -45,6 +45,7 @@ from tests.test_issue_1124_code_gate import FAILED
 from tests.test_issue_1124_code_gate import _Check
 from tests.test_issue_1124_code_gate import _checkout
 from tests.test_issue_1124_code_gate import _commit
+from tests.test_issue_1124_code_gate import _copied_checkout
 from tests.test_issue_1124_code_gate import _Gate
 from tests.test_issue_1124_code_gate import _git
 from tests.test_issue_1124_code_gate import _OrderedRepository
@@ -73,8 +74,20 @@ def _clean_environment(tmp_path, monkeypatch):
 
 
 def _passed_checkout(tmp_path: Path, *, protocol: bool = True) -> tuple[Path, Path, str]:
-    """A checkout whose current commit passed the gate here; returns it, its remote and that commit."""
-    repo, remote = _checkout(tmp_path)
+    """A checkout whose current commit passed the gate here; returns it, its remote and that commit.
+
+    The commits and the push are built once per process and copied (#1341);
+    the gate passes in each test's own copy.
+    """
+    repo, remote = _copied_checkout(
+        (__name__, "_passed_checkout", protocol), lambda built: _pushed_project(built, protocol=protocol), tmp_path
+    )
+    assert code_gate.ensure_passed(repo, runner=_Check())["status"] == "passed"
+    return repo, remote, _git(repo, "rev-parse", "HEAD")
+
+
+def _pushed_project(tmp_path: Path, *, protocol: bool) -> None:
+    repo, _ = _checkout(tmp_path)
     _commit(repo, "pyproject.toml", PYPROJECT, "project")
     _commit(repo, "autoscout/__init__.py", "", "package")
     if protocol:
@@ -82,8 +95,6 @@ def _passed_checkout(tmp_path: Path, *, protocol: bool = True) -> tuple[Path, Pa
     _commit(repo, "autoscout/state_store/sqlite_schema.py", "MIGRATIONS = ('v1',)\n", "schema")
     _commit(repo, "configs/weekly.json", "{}\n", "config")
     _git(repo, "push", "-q", "origin", "main")
-    assert code_gate.ensure_passed(repo, runner=_Check())["status"] == "passed"
-    return repo, remote, _git(repo, "rev-parse", "HEAD")
 
 
 def _plan(repo: Path, *, venv: Any | None = None, verdict: dict[str, Any] | None = None) -> dict[str, Any] | None:

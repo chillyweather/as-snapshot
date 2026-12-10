@@ -47,7 +47,6 @@ from urllib.parse import urlsplit
 
 import pytest
 
-import autoscout.source_collectors as collectors
 from autoscout.codex_recovery import ProductionCodexCaptureAdapter
 from autoscout.codex_workflow import prepare_codex_extraction
 from autoscout.config import resolve_weekly_portfolio
@@ -60,6 +59,7 @@ from autoscout.runtime_budget import capture_runtime_budget_for
 from autoscout.runtime_budget import capture_source_allowance_for
 from autoscout.runtime_budget import declared_extra_request_count
 from autoscout.source_collection import codex_capture_filename
+from tests.door_fakes import DoorSeam
 
 RUN_DATE = "2026-08-24"
 REPORTING_PERIOD = "2026-08-17 - 2026-08-24"
@@ -98,6 +98,9 @@ RETRY_SLICES_BEFORE_DEADLINE = int(RETRY_DETAIL_ALLOWANCE_SECONDS / DRIP_SLICE_S
 # The live measurement recorded in issue #595 on 2026-08-24: one list page and
 # 100 product pages took 133.8s in total.
 MEASURED_CUSPIDE_SECONDS = 133.8
+CUSPIDE_HOST = "cuspide.com"
+# Issue #1281: one 9.9s list page and 12 product pages of 9.4s on the run server.
+MEASURED_YES24_SECONDS = 125.0
 
 
 class FakeClock:
@@ -306,7 +309,7 @@ def install_opener(
             return FakeResponse(url, detail_html(int(tail)))
         return FakeResponse(url, list_html(rows_by_url[url]))
 
-    monkeypatch.setattr(collectors, "urlopen", opener)
+    DoorSeam(monkeypatch).opener(opener)
     return calls, timeouts
 
 
@@ -649,7 +652,7 @@ def install_response(monkeypatch: pytest.MonkeyPatch, response_for: Any) -> list
         attempts[url] = attempts.get(url, 0) + 1
         return response_for(url, attempts[url])
 
-    monkeypatch.setattr(collectors, "urlopen", opener)
+    DoorSeam(monkeypatch).opener(opener)
     return calls
 
 
@@ -751,15 +754,25 @@ def test_the_configured_detail_route_now_has_room_for_its_measured_capture() -> 
     path = Path("configs/current-weekly-pilot-live.json")
     config = resolve_weekly_portfolio(json.loads(path.read_text(encoding="utf-8")), path)
     allowances = [
-        capture_source_allowance_for(source, CAPTURE_SOURCE_TIMEOUT_SECONDS)
+        (urlsplit(str(source["url"])).netloc, capture_source_allowance_for(source, CAPTURE_SOURCE_TIMEOUT_SECONDS))
         for source in config["sources"]
         if RankingDetailRoute.from_source(source) is not None
     ]
-    assert allowances
-    assert min(allowances) >= MEASURED_CUSPIDE_SECONDS
+    # Each route is judged by its own measured capture (issue #1281).
+    (cuspide_allowance,) = [allowance for host, allowance in allowances if host == CUSPIDE_HOST]
+    assert cuspide_allowance >= MEASURED_CUSPIDE_SECONDS
     # And it is still a bound: nowhere near the (1 + max_pages) x timeout a
     # declared 100-page route could spend before issue #717.
-    assert max(allowances) < 1010
+    assert max(allowance for _host, allowance in allowances) < 1010
+
+
+def test_a_route_of_slow_pages_has_room_for_its_measured_capture_when_it_declares_its_allowance() -> None:
+    """Yes24 (issue #1281): 24 declared pages, of which 12 rows are read today."""
+    source = detail_route_source(rows=24, max_pages=24)
+    assert capture_source_allowance_for(source, CAPTURE_SOURCE_TIMEOUT_SECONDS) < MEASURED_YES24_SECONDS
+    source["ranking_detail_page_allowance_seconds"] = 12
+    allowance = capture_source_allowance_for(source, CAPTURE_SOURCE_TIMEOUT_SECONDS)
+    assert MEASURED_YES24_SECONDS <= allowance < 1010
 
 
 class FakeSocket:

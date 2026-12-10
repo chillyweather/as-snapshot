@@ -1,6 +1,6 @@
 """The Kirkus pre-collection step: one pass over the coming-soon listing, before the source check.
 
-The site asks for twenty seconds between requests, so a pass takes many
+The source declares twenty seconds between requests, so a pass takes many
 minutes. The weekly run starts it as its own stage, once a day, and it also
 runs as its own command. It writes one result file. The capture stage reads
 that file and requests nothing.
@@ -9,17 +9,13 @@ that file and requests nothing.
 from __future__ import annotations
 
 import contextlib
-import fcntl
 import io
 import json
-import os
 import threading
 import time
 from collections import Counter
 from collections.abc import Callable
-from collections.abc import Iterator
 from collections.abc import Mapping
-from contextlib import contextmanager
 from datetime import date
 from pathlib import Path
 from typing import Any
@@ -28,13 +24,17 @@ from urllib.error import URLError
 from urllib.request import Request
 
 from autoscout import kirkus_listing
+from autoscout import web_door
 from autoscout.config import load_validated_config
 from autoscout.http_decoding import MAX_RESPONSE_BYTES
 from autoscout.http_decoding import decode_bounded_http_body
 from autoscout.json_io import write_json
+from autoscout.pass_lock import hold_pass_lock as _pass_lock
+from autoscout.pass_lock import pass_lock_held
 from autoscout.progress_snapshot import ProgressSnapshotFailureRecorder
 from autoscout.progress_snapshot import ProgressSnapshotPresentation
 from autoscout.progress_snapshot import ProgressSnapshotWriter
+from autoscout.run_tape import keeping_stage
 from autoscout.runtime_budget import KIRKUS_PASS_RUNTIME_BUDGET_SECONDS
 from autoscout.source_collectors.base import collector_request_headers
 from autoscout.source_collectors.base import contract_family
@@ -51,17 +51,35 @@ SCHEDULED_SKIP_ATTEMPTED = "Сбор Kirkus по расписанию пропу
 SCHEDULED_SKIP_RUNNING = "Сбор Kirkus по расписанию пропущен: сбор уже идёт."
 
 
+# A request still running at its deadline is waited for this much longer, and never longer than the
+# pass has left. Its socket timeout was set to the time left when it was sent (at least one second),
+# so a connection or a receive that stalled raises about when the deadline passes; five seconds lets
+# that timeout, and the one-second floor, land as a request that finished rather than one given up.
+ABANDON_GRACE_SECONDS = 5.0
+
+
 def fetch_page(url: str, allowance_seconds: Callable[[], float] | None = None) -> dict[str, Any]:
     """One bounded GET with the collector's identifying headers; no redirect and no retry.
 
     The whole request, from the connection to the last byte of the body, may
     take REQUEST_TIMEOUT_SECONDS and no longer than *allowance_seconds* reports
-    is left. A socket timeout bounds one receive and not a response whose
-    headers or body trickle in, so the request runs on a thread of its own and
-    is given up at the deadline as a request that got no answer.
+    is left. A body cut off at that deadline is ``truncated`` and also
+    ``timed_out``, unless the pass had no time left. A socket timeout bounds
+    one receive and not a response whose headers or body trickle in, so the
+    request runs on a thread of its own. One still running ABANDON_GRACE_SECONDS
+    after the deadline is given up as a request that got no answer and is
+    marked ``abandoned``: it may still reach the site, so it is never retried
+    (#1289).
+
+    It runs inside the pass's ``web_door.admit`` for *url*: the admission is
+    found on the calling thread and opened on the worker, so a request the
+    worker has not opened when the admit block ends is never sent. A request
+    the door refuses raises its ``WebDoorRefusal`` here, on the calling thread.
     """
+    admission = web_door.admitted(url)
     request = Request(url, headers=collector_request_headers())
     started = time.monotonic()
+    refused: list[web_door.WebDoorRefusal] = []
 
     def remaining() -> float:
         left = REQUEST_TIMEOUT_SECONDS - (time.monotonic() - started)
@@ -69,7 +87,8 @@ def fetch_page(url: str, allowance_seconds: Callable[[], float] | None = None) -
 
     def get() -> dict[str, Any]:
         try:
-            with kirkus_listing.open_without_redirect(request, timeout=max(1.0, remaining())) as response:
+            opened = admission.open(request, timeout=max(1.0, remaining()), redirects=web_door.NO_REDIRECTS)
+            with opened as response:
                 # The shared decoder handles the content encoding, the charset and the size bound.
                 decoded = decode_bounded_http_body(response, MAX_RESPONSE_BYTES, remaining_seconds=remaining)
                 return {
@@ -77,9 +96,19 @@ def fetch_page(url: str, allowance_seconds: Callable[[], float] | None = None) -
                     "resolved_url": response.geturl(),
                     "body": decoded.text,
                     "truncated": decoded.truncated or bool(decoded.decode_failure) or decoded.timed_out,
+                    # A body the request's own deadline cut off, while the pass still had time: the
+                    # site was slow, so a listing page may be asked once more (#1289). An oversized
+                    # or undecodable body, or one the pass's allowance cut off, is not.
+                    "timed_out": decoded.timed_out and (allowance_seconds is None or allowance_seconds() > 0),
                 }
         except HTTPError as exc:
             return {"status": exc.code, "resolved_url": url, "body": "", "truncated": False}
+        except web_door.WebDoorRefusal as refusal:
+            refused.append(refusal)
+            return {"status": None, "resolved_url": url, "body": "", "truncated": False}
+        except web_door.WebDoorUsageError:
+            # The admit block ended before the worker opened the request: nothing was sent, no answer came.
+            return {"status": None, "resolved_url": url, "body": "", "truncated": False}
         except (URLError, TimeoutError, OSError):
             return {"status": None, "resolved_url": url, "body": "", "truncated": False}
         except Exception as exc:
@@ -88,10 +117,18 @@ def fetch_page(url: str, allowance_seconds: Callable[[], float] | None = None) -
             return {"status": None, "resolved_url": url, "body": "", "truncated": False}
 
     answers: list[dict[str, Any]] = []
-    worker = threading.Thread(target=lambda: answers.append(get()), daemon=True)
+    # The request keeps the pass's stage on its own thread, so a Run Tape files it under the pass (#1364).
+    worker = threading.Thread(target=keeping_stage(lambda: answers.append(get())), daemon=True)
     worker.start()
     worker.join(max(0.0, remaining()))
-    return answers[0] if answers else {"status": None, "resolved_url": url, "body": "", "truncated": False}
+    if worker.is_alive():
+        grace = ABANDON_GRACE_SECONDS if allowance_seconds is None else min(ABANDON_GRACE_SECONDS, allowance_seconds())
+        worker.join(max(0.0, grace))
+    if refused:
+        raise refused[0]
+    if answers:
+        return answers[0]
+    return {"status": None, "resolved_url": url, "body": "", "truncated": False, "abandoned": True}
 
 
 def configured_source(config: Mapping[str, Any]) -> dict[str, Any]:
@@ -147,54 +184,6 @@ def pass_lock_path(config_path: Path, source: Mapping[str, Any]) -> Path:
     return path.with_name(path.stem + "-pass.lock")
 
 
-def pass_lock_held(lock: Path) -> bool:
-    """Whether a live pass holds *lock*: an advisory probe of the same OS lock ``run_pass`` takes.
-
-    The probe tries the lock without waiting and lets it go at once, so it
-    never holds a pass back; ``run_pass`` takes the lock for real and closes
-    any gap between this check and the start. An unopenable lock counts as
-    held, so a check never starts a pass it cannot exclude.
-    """
-    try:
-        descriptor = os.open(lock, os.O_RDONLY)
-    except FileNotFoundError:
-        return False
-    except OSError:
-        return True
-    try:
-        fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
-        return True
-    finally:
-        os.close(descriptor)
-    return False
-
-
-@contextmanager
-def _pass_lock(lock: Path) -> Iterator[bool]:
-    """Hold the pass lock for the whole pass; yields whether it was acquired.
-
-    The lock is the kernel's ``flock`` on the file, never the file itself: the
-    file is created once and never removed, and the lock goes with the
-    descriptor, so a pass that dies releases it and no stale lock is left.
-    The PID written into it is a diagnostic only.
-    """
-    lock.parent.mkdir(parents=True, exist_ok=True)
-    descriptor = os.open(lock, os.O_CREAT | os.O_RDWR, 0o644)
-    try:
-        try:
-            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            acquired = False
-        else:
-            acquired = True
-            os.ftruncate(descriptor, 0)
-            os.write(descriptor, str(os.getpid()).encode("utf-8"))
-        yield acquired
-    finally:
-        os.close(descriptor)
-
-
 def run_pass(
     config_path: Path,
     *,
@@ -235,18 +224,23 @@ def _collect_pass(
 ) -> dict[str, Any]:
     """Record the attempt, collect, and write the result; the caller holds the pass lock."""
 
-    # The status of the last answer that was not HTTP 200, "none" when no answer came (a timeout
-    # or a dropped connection). Kept so a kirkus_http attempt says which refusal it was.
+    # The status of the last request when it was not HTTP 200, "timeout" when no answer came (a
+    # timeout or a dropped connection) or its body ran past its deadline. Kept so a kirkus_http attempt says which failure it was,
+    # and so does a pass whose time ran out before the retry of a failed listing page (#1289).
+    # Attempt files written before #1289 say "none" for a request with no answer.
     refusal: list[str] = []
 
-    def record(status: str, reason_code: str = "") -> None:
+    # The error that ended the pass early on a review page, so a Web Door refusal names its reason and entry.
+    stopped: list[kirkus_listing.KirkusError] = []
+
+    def record(status: str, reason_code: str = "", error: BaseException | None = None) -> None:
         # The attempt is recorded apart from the result: a pass that fails writes no result, and the
         # weekly run must still know that the site was asked on this date.
         path.parent.mkdir(parents=True, exist_ok=True)
         record = {"attempted_date": day.isoformat(), "status": status, "reason_code": reason_code}
-        if reason_code == "kirkus_http" and refusal:
+        if reason_code in {"kirkus_http", "kirkus_time_budget"} and refusal:
             record["http_status"] = refusal[-1]
-        write_json(attempt, record)
+        write_json(attempt, {**record, **kirkus_listing.refusal_fields(error)})
 
     record("started")
     try:
@@ -265,20 +259,31 @@ def _collect_pass(
     def recorded_fetch(url: str) -> Mapping[str, Any]:
         requested.append(url)
         response = read(url)
-        if response.get("status") != 200:
-            refusal.append(str(response.get("status") or "none"))
+        refusal.clear()
+        status = response.get("status")
+        if status != 200:
+            refusal.append(str(status or "timeout"))
+        elif response.get("timed_out") is True:
+            # A body cut off by its deadline is a timeout too, also when the pass ends before its retry.
+            refusal.append("timeout")
         return response
 
     try:
         collection = kirkus_listing.collect(
-            source, day, recorded_fetch, pause or (lambda seconds: kirkus_listing.default_pause(seconds)), previous
+            source,
+            day,
+            recorded_fetch,
+            pause or (lambda seconds: kirkus_listing.default_pause(seconds)),
+            previous,
+            on_stop=stopped.append,
         )
     except kirkus_listing.KirkusError as exc:
-        record("not_collected", exc.reason_code)
+        record("not_collected", exc.reason_code, exc)
         raise
     write_json(path, collection)
-    record("partial" if collection["stop_reason"] else "collected", collection["stop_reason"])
-    return summary(collection, set(requested))
+    ended_by = stopped[-1] if stopped else None
+    record("partial" if collection["stop_reason"] else "collected", collection["stop_reason"], ended_by)
+    return {**summary(collection, set(requested)), **kirkus_listing.refusal_fields(ended_by)}
 
 
 def collect_kirkus_command(
@@ -321,7 +326,8 @@ def collect_kirkus_command(
         if scheduled and exc.reason_code == PASS_IN_PROGRESS:
             print(SCHEDULED_SKIP_RUNNING)
             return 0
-        print(json.dumps({"status": "failed", "reason_code": exc.reason_code, "reason": str(exc)}, indent=2))
+        failed = {"status": "failed", "reason_code": exc.reason_code, **kirkus_listing.refusal_fields(exc)}
+        print(json.dumps({**failed, "reason": str(exc)}, indent=2))
         if scheduled:
             _print_failed_pass(exc.reason_code)
         return 2
@@ -474,7 +480,7 @@ def weekly_stage(
         if exc.reason_code == PASS_IN_PROGRESS:
             report = {"status": "pass_in_progress"}
         else:
-            report = {"status": "not_collected", "reason_code": exc.reason_code}
+            report = {"status": "not_collected", "reason_code": exc.reason_code, **kirkus_listing.refusal_fields(exc)}
     except Exception as exc:
         report = {
             "status": "not_collected",

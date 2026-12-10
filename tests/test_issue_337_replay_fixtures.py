@@ -577,7 +577,7 @@ def test_malformed_evidence_produces_no_output(tmp_path: Path) -> None:
         json.dumps(_evidence(collection_mode="codex-capture")).encode(),
         json.dumps(_evidence(head_status=None, get_status=None)).encode(),
         json.dumps(_evidence(html="")).encode(),
-        json.dumps(_evidence(head_status=403)).encode(),
+        json.dumps(_evidence(head_status=429)).encode(),
     ]
     evidence_dir = tmp_path / "evidence"
     evidence_dir.mkdir()
@@ -603,8 +603,8 @@ def test_malformed_evidence_produces_no_output(tmp_path: Path) -> None:
 
 
 def test_non_accepted_and_deferred_evidence_produce_no_output(tmp_path: Path) -> None:
-    # A rejected verdict: HEAD 403 never falls back.
-    rejected = _evidence(head_status=403)
+    # A rejected verdict: HEAD 429 never falls back (HEAD 403 does since #1338).
+    rejected = _evidence(head_status=429)
     evidence_path = _write_evidence(tmp_path, rejected)
     output_dir = tmp_path / "out"
     page_path, extraction_path = _standard_pair_paths(output_dir)

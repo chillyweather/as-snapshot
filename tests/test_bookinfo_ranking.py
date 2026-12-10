@@ -19,6 +19,7 @@ from autoscout.bookinfo_ranking import page_data
 from autoscout.bookinfo_ranking import qualifying_rows
 from autoscout.bookinfo_ranking import ranking_url
 from autoscout.bookinfo_ranking import validate_bundle
+from tests.door_fakes import DoorSeam
 
 SOURCE = {
     "url": SOURCE_URL,
@@ -209,7 +210,7 @@ def test_model_input_contains_validated_rows_only():
     assert model["html"] == ""
 
 
-def test_probe_retains_replayable_bundle(tmp_path, monkeypatch):
+def test_probe_retains_replayable_bundle(door_seam: DoorSeam, tmp_path, monkeypatch):
     import autoscout.source_probe as probe
 
     class Clock(date):
@@ -243,13 +244,13 @@ def test_probe_retains_replayable_bundle(tmp_path, monkeypatch):
         return Response(request.full_url, bodies[request.full_url])
 
     monkeypatch.setattr(probe, "date", Clock)
+    door_seam.opener(opener)
     report, code = probe.run_source_candidate_probe(
         [SOURCE_URL],
         ["BookInfo"],
         ["bestseller/ranking"],
         contract_families=[FAMILY],
         contract_metadata=[SOURCE],
-        opener=opener,
         keep_captures=tmp_path / "captures",
         ledger_path=tmp_path / "ledger.json",
         feasibility_dir=tmp_path / "drafts",

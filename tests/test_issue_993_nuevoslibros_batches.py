@@ -33,6 +33,9 @@ from autoscout.nuevoslibros_frontlist import frontlist_cards
 from autoscout.nuevoslibros_frontlist import recent_cards
 from autoscout.observed_extraction import validate_extraction_artifact
 
+# These tests run the Codex CLI path from the default pin (#1065).
+pytestmark = pytest.mark.usefixtures("pin_on_codex_cli")
+
 FIXTURE = Path(__file__).parent / "fixtures" / "issue-993-nuevoslibros-window-capture.json"
 CAPTURE = json.loads(FIXTURE.read_text(encoding="utf-8"))
 URL = CAPTURE["source_url"]

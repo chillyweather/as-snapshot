@@ -32,6 +32,8 @@ from autoscout.git_envelope import GUARD_STALE_SECONDS
 from autoscout.git_envelope import GitRepositoryAdapter
 from autoscout.git_envelope import GitTimedOut
 from autoscout.weekly_workflow import _normalize_adapter_reason
+from tests.built_once import copy_of_built
+from tests.built_once import without_background_git_maintenance
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DEPLOY = REPO_ROOT / "deploy" / "server"
@@ -42,10 +44,30 @@ def _run_git(cwd: Path, *args: str) -> str:
 
 
 def _repository(tmp_path: Path, remote_url: str | None = None) -> Path:
-    """A checkout on ``main`` whose upstream is a local bare remote, or *remote_url*."""
+    """A checkout on ``main`` whose upstream is a local bare remote, or *remote_url*.
+
+    With the local remote it is built once per process and copied (#1341).
+    The copy points its origin at its own remote, the one path the build
+    holds, and refreshes the index's file stat data, which the copy changed.
+    """
+    if remote_url is None:
+        copy_of_built(__name__ + "._repository", _repository_with_local_remote, tmp_path)
+        repo = tmp_path / "repo"
+        _run_git(repo, "remote", "set-url", "origin", str(tmp_path / "remote.git"))
+        _run_git(repo, "update-index", "-q", "--refresh")
+        return repo
+    return _repository_built(tmp_path, remote_url)
+
+
+def _repository_with_local_remote(tmp_path: Path) -> None:
+    _repository_built(tmp_path, None)
+
+
+def _repository_built(tmp_path: Path, remote_url: str | None) -> Path:
     repo = tmp_path / "repo"
     repo.mkdir()
     _run_git(repo, "init", "-q", "-b", "main")
+    without_background_git_maintenance(repo)
     _run_git(repo, "config", "user.email", "test@test.test")
     _run_git(repo, "config", "user.name", "Test")
     (repo / ".gitkeep").write_text("", encoding="utf-8")
@@ -54,6 +76,7 @@ def _repository(tmp_path: Path, remote_url: str | None = None) -> Path:
     if remote_url is None:
         remote = tmp_path / "remote.git"
         _run_git(tmp_path, "init", "-q", "--bare", "-b", "main", str(remote))
+        without_background_git_maintenance(remote)
         _run_git(repo, "remote", "add", "origin", str(remote))
         _run_git(repo, "push", "-q", "--set-upstream", "origin", "main")
     else:
@@ -104,6 +127,40 @@ def _wait_for(path: Path, within: float = 10.0) -> None:
         time.sleep(0.05)
 
 
+def _signal_main_thread_once_written(path: Path, signum: int) -> None:
+    """Send *signum* to the main thread as soon as *path* is written, or at the wait's deadline if it never is.
+
+    Run from another thread. The signal is sent in every case, so a command
+    the main thread waits on never runs on to its own limit.
+    """
+    try:
+        _wait_for(path)
+    except AssertionError:
+        pass
+    finally:
+        signal.pthread_kill(threading.main_thread().ident, signum)
+
+
+def _parent_of(pid: int) -> int:
+    if not Path("/proc/self/stat").exists():
+        # No procfs (macOS): ask ps.
+        return int(subprocess.run(["ps", "-o", "ppid=", "-p", str(pid)], capture_output=True, text=True).stdout)
+    return int(Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[1])
+
+
+def _wait_until_orphaned(pid: int, parent: int, within: float = 10.0) -> None:
+    """Wait until *pid*'s first parent, *parent*, has exited and it has been handed to another.
+
+    The first parent is the one the process recorded when it started: read
+    here, it may already be the new one.
+    """
+    deadline = time.monotonic() + within
+    while _parent_of(pid) == parent:
+        if time.monotonic() > deadline:
+            raise AssertionError(f"the parent {parent} of {pid} never exited")
+        time.sleep(0.02)
+
+
 # ── A command over its limit ──────────────────────────────────────────────────
 
 
@@ -127,7 +184,8 @@ def test_a_hanging_fetch_is_stopped_with_its_helpers_and_preflight_reports_git_t
     monkeypatch.setenv("GIT_SSH_COMMAND", str(helper))
     monkeypatch.delenv("GIT_TERMINAL_PROMPT", raising=False)
     # Only the network limit is short, so the fetch is held to the network limit.
-    monkeypatch.setattr(git_envelope, "GIT_NETWORK_TIMEOUT_SECONDS", 2)
+    # A second is many times what Git takes to start its transport helper.
+    monkeypatch.setattr(git_envelope, "GIT_NETWORK_TIMEOUT_SECONDS", 1)
     monkeypatch.setattr(git_envelope, "GIT_LOCAL_TIMEOUT_SECONDS", 120)
     monkeypatch.setattr(git_envelope, "_GIT_TERMINATE_GRACE_SECONDS", 0.5)
     repo = _repository(tmp_path, remote_url="ssh://hang.invalid/repo.git")
@@ -168,10 +226,10 @@ def _hanging_helper(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, on_term: st
 
 
 def test_a_helper_still_cleaning_up_after_git_exited_gets_the_whole_grace(tmp_path, monkeypatch):
-    # Git itself exits on SIGTERM at once; its helper needs a second to clean up.
+    # Git itself exits on SIGTERM at once; its helper needs half a second to clean up.
     marks = tmp_path / "marks"
-    _hanging_helper(tmp_path, monkeypatch, on_term=f'sleep 1; echo done > "{marks}/cleaned"; exit 0')
-    monkeypatch.setattr(git_envelope, "GIT_NETWORK_TIMEOUT_SECONDS", 2)
+    _hanging_helper(tmp_path, monkeypatch, on_term=f'sleep 0.5; echo done > "{marks}/cleaned"; exit 0')
+    monkeypatch.setattr(git_envelope, "GIT_NETWORK_TIMEOUT_SECONDS", 1)
     monkeypatch.setattr(git_envelope, "_GIT_TERMINATE_GRACE_SECONDS", 5)
     repo = _repository(tmp_path, remote_url="ssh://hang.invalid/repo.git")
 
@@ -188,18 +246,27 @@ def test_an_interrupted_command_is_stopped_before_the_interrupt_goes_on(tmp_path
     monkeypatch.setattr(git_envelope, "_GIT_TERMINATE_GRACE_SECONDS", 0.5)
     repo = _repository(tmp_path, remote_url="ssh://hang.invalid/repo.git")
 
+    call_over = threading.Event()
+
     def interrupt(signum: int, frame: Any) -> None:
-        raise KeyboardInterrupt
+        # Only the command is interrupted: a signal after it ended is ignored.
+        if not call_over.is_set():
+            raise KeyboardInterrupt
 
     previous = signal.signal(signal.SIGALRM, interrupt)
-    signal.setitimer(signal.ITIMER_REAL, 1.5)
+    # The interrupt comes once the helper and its child are running, not after
+    # a fixed wait: after the helper's last mark, so that both marks are there.
+    interrupter = threading.Thread(target=_signal_main_thread_once_written, args=(marks / "helper", signal.SIGALRM))
+    interrupter.start()
     try:
         with pytest.raises(KeyboardInterrupt):
             git_envelope._git(repo, "fetch", "origin", "main")
     finally:
-        signal.setitimer(signal.ITIMER_REAL, 0)
+        call_over.set()
+        interrupter.join()
         signal.signal(signal.SIGALRM, previous)
 
+    assert (marks / "helper").exists(), "the transport helper never started: the interrupt came at the wait's deadline"
     for name in ("helper", "child"):
         assert _gone(int((marks / name).read_text()), within=0.5), f"the {name} process outlived the interrupt"
 
@@ -219,6 +286,7 @@ def test_a_terminated_run_stops_its_git_command_and_then_ends_as_sigterm_ends_it
             sys.executable,
             "-c",
             "import sys; from pathlib import Path; from autoscout import git_envelope;"
+            "git_envelope._GIT_SIGTERM_POLL_SECONDS = 0.1;"
             "git_envelope._git(Path(sys.argv[1]), 'fetch', 'origin', 'main')",
             str(repo),
         ],
@@ -226,7 +294,8 @@ def test_a_terminated_run_stops_its_git_command_and_then_ends_as_sigterm_ends_it
         env={**os.environ, "GIT_SSH_COMMAND": str(helper)},
     )
     try:
-        _wait_for(marks / "child")
+        # The helper's mark is its last: once it is there, so is the child's.
+        _wait_for(marks / "helper")
         run.send_signal(signal.SIGTERM)
         assert run.wait(timeout=30) == -signal.SIGTERM
     finally:
@@ -243,7 +312,8 @@ def test_a_sigterm_during_the_stopping_of_a_timed_out_command_does_not_cut_it_sh
     marks.mkdir()
     helper = tmp_path / "hanging-ssh"
     helper.write_text(
-        f'#!/bin/sh\ntrap \'\' TERM\nsleep 600 &\necho $! > "{marks}/child"\necho $$ > "{marks}/helper"\nwait\n',
+        f"#!/bin/sh\ntrap '' TERM\nsleep 600 &\necho $! > \"{marks}/child\"\n"
+        f'echo $PPID > "{marks}/parent"\necho $$ > "{marks}/helper"\nwait\n',
         encoding="utf-8",
     )
     helper.chmod(0o755)
@@ -253,7 +323,7 @@ def test_a_sigterm_during_the_stopping_of_a_timed_out_command_does_not_cut_it_sh
             sys.executable,
             "-c",
             "import sys; from pathlib import Path; from autoscout import git_envelope;"
-            "git_envelope.GIT_NETWORK_TIMEOUT_SECONDS = 1; git_envelope._GIT_TERMINATE_GRACE_SECONDS = 3;"
+            "git_envelope.GIT_NETWORK_TIMEOUT_SECONDS = 1; git_envelope._GIT_TERMINATE_GRACE_SECONDS = 1.5;"
             "git_envelope._git(Path(sys.argv[1]), 'fetch', 'origin', 'main')",
             str(repo),
         ],
@@ -261,8 +331,11 @@ def test_a_sigterm_during_the_stopping_of_a_timed_out_command_does_not_cut_it_sh
         env={**os.environ, "GIT_SSH_COMMAND": str(helper)},
     )
     try:
-        _wait_for(marks / "child")
-        time.sleep(2)
+        _wait_for(marks / "helper")
+        # Git exits on the SIGTERM of the time limit and leaves its helper to
+        # another parent: from then on the command is being stopped, and the
+        # helper, deaf to SIGTERM, lives until the SIGKILL after the grace.
+        _wait_until_orphaned(int((marks / "helper").read_text()), int((marks / "parent").read_text()))
         run.send_signal(signal.SIGTERM)
         assert run.wait(timeout=30) == -signal.SIGTERM
     finally:

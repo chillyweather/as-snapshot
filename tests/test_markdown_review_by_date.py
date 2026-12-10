@@ -87,7 +87,7 @@ def _table(markdown: str) -> list[dict[str, str]]:
     return [dict(zip(header, (cell.strip() for cell in line.strip("|").split("|")), strict=True)) for line in lines[1:]]
 
 
-def test_rows_read_by_date_added_newest_first_with_page_wide_numbers(tmp_path: Path) -> None:
+def test_rows_read_by_date_added_newest_first(tmp_path: Path) -> None:
     markdown, csv_rows = _render(tmp_path)
 
     table = _table(markdown)
@@ -98,9 +98,8 @@ def test_rows_read_by_date_added_newest_first_with_page_wide_numbers(tmp_path: P
         ("Changed", "2026-11-01"),
         ("Oldest", "2026-10-01"),
     ]
-    # The row numbers are the page-wide ones, so the CSV order and the numbers stay as they were.
-    numbers = {row["Название"]: row["#"] for row in table}
-    assert [row["Title"] for row in csv_rows] == sorted(numbers, key=lambda title: int(numbers[title]))
+    # The # column is the book's permanent number (#1246), not its place; no book here has one.
+    assert {row["#"] for row in table} == {""}
     assert [row["Title"] for row in csv_rows] == ["Fresh", "Changed", "Recent", "Middle", "Oldest"]
 
 

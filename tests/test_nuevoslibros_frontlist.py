@@ -18,6 +18,9 @@ from autoscout.source_feasibility import evaluate_source_feasibility
 from autoscout.source_feasibility import retained_summary_samples
 from autoscout.source_page_identity import validate_page_shape
 
+# These tests run the Codex CLI path from the default pin (#1065).
+pytestmark = pytest.mark.usefixtures("pin_on_codex_cli")
+
 URL = "https://nuevoslibros.com/genero/ensayo/"
 SOURCE: dict[str, Any] = {
     "url": URL,
@@ -114,7 +117,7 @@ def test_hidden_cards_never_contribute_metadata() -> None:
     assert len(frontlist_cards(page, URL)) == 1
 
 
-@pytest.mark.parametrize("status", [403, 429])
+@pytest.mark.parametrize("status", [401, 429])
 def test_http_refusals_still_win_over_readable_cards(status: int) -> None:
     page = {**evidence(), "head_status": status}
     assert not evaluate_source_feasibility(SOURCE, page).accepted

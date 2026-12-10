@@ -7,8 +7,9 @@ review page adds the ISBN, the publisher, the date the review was posted, and
 the review program of a review its author paid for. The review itself is on
 the same page; the page is read once for those facts and never retained.
 
-The site asks for twenty seconds between requests, so a pass takes many
-minutes and runs as its own stage, in front of the capture stage. Capture reads
+The source declares twenty seconds between requests (Kirkus's robots file
+asks ten), so a pass takes many minutes and runs as its own stage, in front
+of the capture stage. Its requests go through the Web Door. Capture reads
 the result of the last pass and requests nothing.
 
 Kirkus prints every title in capitals. The capitalised title is this source's
@@ -30,10 +31,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 from typing import Any
 from typing import NoReturn
-from urllib.request import HTTPRedirectHandler
-from urllib.request import Request
-from urllib.request import build_opener
 
+from autoscout import web_door
 from autoscout.http_decoding import MAX_RESPONSE_BYTES
 from autoscout.json_io import read_json
 from autoscout.json_io import write_json
@@ -61,6 +60,7 @@ DECLARATION_FIELDS = (
     "kirkus_max_collection_age_days",
     "kirkus_max_review_age_days",
     "kirkus_genre_labels",
+    "kirkus_excluded_genre_labels",
 )
 
 _REVIEW_PATH_RE = re.compile(r"/book-reviews/[a-z0-9-]+/[A-Za-z0-9-]+/")
@@ -84,7 +84,9 @@ _REVIEW_PAGE_LABELS = ("Pub Date:", "ISBN:", "Publisher:", "Review Posted Online
 _REVIEW_PROGRAM_LABEL = "Review Program:"
 # `missing_publication_date` is no longer given to a card (#913): a card that prints no date is opened, and its
 # review page decides. The value stays valid so a result retained by an earlier pass still reads.
-_CARD_REJECTIONS = frozenset({"author_line", "missing_publication_date"})
+# `excluded_genre_label` is a card whose genre label the source leaves out by design (#1261): its review page is
+# never opened.
+_CARD_REJECTIONS = frozenset({"author_line", "missing_publication_date", "excluded_genre_label"})
 _PAGE_REJECTIONS = frozenset(
     {
         "paid_review",
@@ -102,9 +104,13 @@ _PAGE_REJECTIONS = frozenset(
 _REOPENED_REJECTIONS = frozenset({"missing_review_date", "missing_page_publication_date"})
 # The words Kirkus prints for a review posted on the day a page is opened or on the day before (#886).
 _RELATIVE_REVIEW_DAYS = {"today": 0, "yesterday": 1}
+# A request the Web Door refused or could not admit: never retried, and named apart from a request with no answer.
+WEB_DOOR_REFUSED = "kirkus_web_door_refused"
 # Why a pass stopped opening review pages: nothing, or the transport refusal that ended it.
-# A pass ends early when the site refuses a review page or when the pass runs out of its time allowance.
-_STOP_REASONS = frozenset({"", "kirkus_http", "kirkus_response_bounds", "kirkus_wrong_target", "kirkus_time_budget"})
+# A pass ends early when the site or the Web Door refuses a review page or when the pass runs out of its time allowance.
+_STOP_REASONS = frozenset(
+    {"", "kirkus_http", "kirkus_response_bounds", "kirkus_wrong_target", "kirkus_time_budget", WEB_DOOR_REFUSED}
+)
 _DETAIL_FIELDS = frozenset({"isbn", "publisher", "publication_date", "review_date"})
 _ROW_FIELDS = frozenset(
     {
@@ -158,6 +164,25 @@ def _fail(code: str, message: str) -> NoReturn:
     raise KirkusError(code, message)
 
 
+class KirkusRefusedError(KirkusError):
+    """A Kirkus request the Web Door refused before sending it, with the door's reason code and Host Policy entry."""
+
+    def __init__(self, refusal: web_door.WebDoorRefusal) -> None:
+        self.door_reason_code = refusal.reason_code
+        self.entry_id = refusal.entry_id
+        super().__init__(WEB_DOOR_REFUSED, f"the Web Door refused a Kirkus request: {refusal.describe()}")
+
+    def fields(self) -> dict[str, str]:
+        """The door's reason code and Host Policy entry, for a pass's report and attempt record."""
+        entry = {"host_policy_entry": self.entry_id} if self.entry_id is not None else {}
+        return {"web_door_reason_code": self.door_reason_code, **entry}
+
+
+def refusal_fields(error: BaseException | None) -> dict[str, str]:
+    """``KirkusRefusedError.fields`` of *error*, or ``{}`` for any other error or none."""
+    return error.fields() if isinstance(error, KirkusRefusedError) else {}
+
+
 def _bounded_int(source: Mapping[str, Any], field: str, floor: int, ceiling: int) -> int:
     value = source.get(field)
     if type(value) is not int or not floor <= value <= ceiling:
@@ -165,8 +190,18 @@ def _bounded_int(source: Mapping[str, Any], field: str, floor: int, ceiling: int
     return value
 
 
+def label_key(label: str) -> str:
+    """A genre label as every comparison reads it: trimmed and case-folded, on the card and in the declaration."""
+    return label.strip().casefold()
+
+
 def genre_labels(source: Mapping[str, Any]) -> set[str]:
-    return {label.strip().casefold() for label in source.get("kirkus_genre_labels", [])}
+    return {label_key(label) for label in source.get("kirkus_genre_labels", [])}
+
+
+def excluded_genre_labels(source: Mapping[str, Any]) -> set[str]:
+    """The genre labels the source leaves out by design, like a paid review (#1261); none when undeclared."""
+    return {label_key(label) for label in source.get("kirkus_excluded_genre_labels", [])}
 
 
 def validate_declaration(source: Mapping[str, Any]) -> None:
@@ -180,6 +215,12 @@ def validate_declaration(source: Mapping[str, Any]) -> None:
     labels = source.get("kirkus_genre_labels")
     if not isinstance(labels, list) or not labels or any(not isinstance(x, str) or not x.strip() for x in labels):
         _fail("kirkus_declaration", "Kirkus listing requires a nonempty list of accepted genre labels")
+    if "kirkus_excluded_genre_labels" in source:
+        excluded = source["kirkus_excluded_genre_labels"]
+        if not isinstance(excluded, list) or any(not isinstance(x, str) or not x.strip() for x in excluded):
+            _fail("kirkus_declaration", "Kirkus listing requires excluded genre labels as a list of nonempty labels")
+        if excluded_genre_labels(source) & genre_labels(source):
+            _fail("kirkus_declaration", "Kirkus listing cannot both accept and exclude one genre label")
 
 
 def signal_strength(source: Mapping[str, Any]) -> str:
@@ -322,15 +363,21 @@ class _ListingPage(HTMLParser):
 
 
 def _ends_primary_authors(value: str) -> bool:
-    """A semicolon, `with`, or a role such as `illustrated by` after a name: what follows is no primary author."""
-    return value.startswith(";") or value == "with" or re.fullmatch(r"[a-z]+(?: [a-z]+)* by", value) is not None
+    """A semicolon, `with`, or a role such as `illustrated by` after a name: what follows is no primary author.
+
+    The role may follow an ampersand, as in `by A & illustrated by B` (#1261).
+    """
+    return value.startswith(";") or value == "with" or re.fullmatch(r"(?:& )?[a-z]+(?: [a-z]+)* by", value) is not None
 
 
 def _primary_authors(byline: list[tuple[str, str]]) -> list[str]:
     """Names after `by` or `edited by`, up to a collaborator or a role; any other line names no primary author.
 
     Kirkus prints `by A with B` for a book written with a collaborator and
-    `by A illustrated by B` for an illustrator (#873). Both keep A alone.
+    `by A illustrated by B` for an illustrator (#873). Both keep A alone, and
+    so do `by A & illustrated by B` and `by A A`, the same author link printed
+    twice in a row (#1261). Two different names with nothing between them
+    name no primary author.
     """
     if not byline or byline[0] not in {("text", "by"), ("text", "edited by")}:
         return []
@@ -338,6 +385,9 @@ def _primary_authors(byline: list[tuple[str, str]]) -> list[str]:
     expect_name = True
     for kind, value in byline[1:]:
         if kind == "name":
+            if not expect_name and value and value == authors[-1]:
+                # The same author link printed twice in a row.
+                continue
             if not expect_name or not value:
                 return []
             authors.append(value)
@@ -485,20 +535,6 @@ def parse_review_page(page_html: str, row: Mapping[str, Any], opened: date) -> t
     }, ""
 
 
-class _NoRedirect(HTTPRedirectHandler):
-    def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> None:
-        return None
-
-
-def open_without_redirect(request: Request, *, timeout: float) -> Any:
-    """Open one request and follow no redirect.
-
-    A followed redirect is a second request with no delay before it, to a URL
-    this contract never chose. A redirect is answered as the HTTP error it is.
-    """
-    return build_opener(_NoRedirect()).open(request, timeout=timeout)
-
-
 def default_pause(seconds: float) -> None:
     """Wait out the declared delay between two requests."""
     time.sleep(seconds)
@@ -525,29 +561,75 @@ def collect(
     fetch: Callable[[str], Mapping[str, Any]],
     pause: Callable[[float], None],
     previous: Mapping[str, Any] | None = None,
+    *,
+    on_stop: Callable[[KirkusError], None] | None = None,
 ) -> dict[str, Any]:
     """One pre-collection pass: the listing pages, then the review pages of rows not opened before.
 
-    The declared delay is kept before every request after the first. A row
-    whose review page an earlier pass opened keeps that result and is not
-    requested again, unless that pass found no posting date on it. A review page is requested for at most the declared number
-    of rows; the rest wait for the next pass. Nothing is retried.
+    The declared delay is kept before every request after the first, a retry
+    included. A row whose review page an earlier pass opened keeps that result
+    and is not requested again, unless that pass found no posting date on it.
+    A review page is requested for at most the declared number of rows; the
+    rest wait for the next pass.
 
-    A listing request the site refuses fails the pass. A review page request
-    it refuses ends the pass there: the pages already opened are kept, the
-    reason is recorded, and the rest wait for the next pass.
+    A listing request that finished with a 5xx, a connection error or timeout
+    of its own, or a body cut off by its deadline is made once more (#1289).
+    A request still running when it was given up (``abandoned``) may yet
+    reach the site, so it is not retried and fails the pass as before; no
+    request follows it. A pass makes at most one such retry. A second failure fails the pass, and
+    so does a listing request the site refuses (a 4xx, a redirect). A review
+    page request that fails is not retried: it ends the pass there, the pages
+    already opened are kept, the reason is recorded, and the rest wait for
+    the next pass.
+
+    Every request goes through the Web Door (``web_door.admit``), which keeps
+    the Kirkus Host Policy entry's minimum delay and spaces this pass from
+    another collector's requests to the site. *fetch* opens its request with
+    the admission ``web_door.admitted`` finds. A request the door refuses
+    is ``kirkus_web_door_refused`` (``KirkusRefusedError``), never a request
+    with no answer, so it is never retried: a listing page's fails the pass,
+    a review page's ends it as any failed review page does, its pages kept,
+    with the stop reason ``kirkus_web_door_refused``. *on_stop* is told the
+    error that ended the pass early, so a caller can report the door's
+    reason code and entry, which the collection does not hold.
     """
     validate_declaration(source)
     delay = _bounded_int(source, "kirkus_request_delay_seconds", MIN_REQUEST_DELAY_SECONDS, MAX_REQUEST_DELAY_SECONDS)
     max_pages = _bounded_int(source, "kirkus_max_listing_pages", 1, MAX_LISTING_PAGES)
     requests = 0
+    retried = False
+    # A best-of page run on the same host, read by capture beside this pass, is spaced
+    # from this pass's requests by the larger declared delay (Issue #1316); the Web Door keeps it.
+    owner = object()
 
-    def get(url: str) -> str:
+    def request(url: str) -> Mapping[str, Any]:
         nonlocal requests
         if requests:
             pause(float(delay))
         requests += 1
-        return _body(fetch(url), url)
+        try:
+            # *fetch* opens its request with the admission it finds by ``web_door.admitted``.
+            with web_door.admit(url, float(delay), owner=owner, wait=pause):
+                return fetch(url)
+        except web_door.WebDoorRefusal as refusal:
+            raise KirkusRefusedError(refusal) from None
+
+    def get(url: str) -> str:
+        return _body(request(url), url)
+
+    def get_listing(url: str) -> str:
+        # A gateway timeout or a dropped connection is the site failing, not refusing (#1289).
+        nonlocal retried
+        response = request(url)
+        status = response.get("status")
+        failed = status is None or (isinstance(status, int) and 500 <= status <= 599)
+        # So is a body that ran past the request's deadline; an oversized or undecodable one is not.
+        # Only a request that finished: one given up while running could overlap its retry.
+        finished = response.get("abandoned") is not True
+        if not retried and finished and (failed or (status == 200 and response.get("timed_out") is True)):
+            retried = True
+            response = request(url)
+        return _body(response, url)
 
     opened: dict[str, Mapping[str, Any]] = {}
     if previous is not None:
@@ -558,7 +640,7 @@ def collect(
     rows: dict[str, dict[str, Any]] = {}
     for number in range(1, max_pages + 1):
         url = listing_page_url(number)
-        body = get(url)
+        body = get_listing(url)
         page_rows = parse_listing_page(body)
         pages.append(
             {
@@ -581,6 +663,11 @@ def collect(
         _fail("kirkus_listing_cap", f"Kirkus listing is longer than the declared {max_pages} pages")
     budget = _bounded_int(source, "kirkus_max_detail_pages", 1, MAX_DETAIL_PAGES)
     stop_reason = ""
+    excluded = excluded_genre_labels(source)
+    for row in rows.values():
+        if label_key(row["genre_label"]) in excluded:
+            # The card prints its genre label, so a book left out by design costs no request (#1261).
+            row["rejection"] = "excluded_genre_label"
     for row in rows.values():
         if row["rejection"]:
             continue
@@ -600,6 +687,8 @@ def collect(
             body = get(row["review_url"])
         except KirkusError as exc:
             stop_reason = exc.reason_code
+            if on_stop is not None:
+                on_stop(exc)
             continue
         row["detail"], row["rejection"] = parse_review_page(body, row, reference)
         row["page_fetched_date"] = reference.isoformat()
@@ -938,28 +1027,43 @@ def partial_collection_debug(page: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
-# Rows a pass leaves out by design: a review its author paid for, and a self-published book.
-EXCLUDED_BY_DESIGN = frozenset({"paid_review", "self_published"})
+# Rows a pass leaves out by design: a review its author paid for, a self-published book, and a book whose genre
+# label the source declares excluded (#1261).
+EXCLUDED_BY_DESIGN = frozenset({"paid_review", "self_published", "excluded_genre_label"})
 
 
-def _dropped_rows(bundle: Mapping[str, Any], source: Mapping[str, Any]) -> list[tuple[str, str]]:
-    """Every listed book the run does not report, as (reason, title), in listing order. Raises on bad evidence."""
-    dropped: list[tuple[str, str]] = []
+def left_out_key(review_url: str) -> str:
+    """The stable key of a left-out book: a short digest of its review link, never its title (#1261)."""
+    return hashlib.sha256(review_url.encode("utf-8")).hexdigest()[:16]
+
+
+def _dropped_rows(bundle: Mapping[str, Any], source: Mapping[str, Any]) -> list[tuple[str, str, str]]:
+    """Every listed book the run does not report, as (reason, title, review link), in listing order.
+
+    A book whose genre label is excluded by design is left out for that reason, whatever else rejected it.
+    Raises on bad evidence.
+    """
+    excluded = excluded_genre_labels(source)
+    dropped: list[tuple[str, str, str]] = []
     for row in bundle["collection"]["rows"]:
         if row["rejection"]:
-            dropped.append((row["rejection"], str(row["title"])))
+            reason = "excluded_genre_label" if label_key(row["genre_label"]) in excluded else row["rejection"]
+            dropped.append((reason, str(row["title"]), str(row["review_url"])))
     labels = genre_labels(source)
     max_age = _bounded_int(source, "kirkus_max_review_age_days", 1, MAX_REVIEW_AGE_DAYS)
     for row in validate_bundle(bundle, source):
         if row["seen"]:
             continue
-        if row["genre_label"].casefold() not in labels:
+        label = label_key(row["genre_label"])
+        if label in excluded:
+            reason = "excluded_genre_label"
+        elif label not in labels:
             reason = "undeclared_genre_label"
         elif not -1 <= row["review_age_days"] <= max_age:
             reason = "review_outside_age_limit"
         else:
             continue
-        dropped.append((reason, str(row["title"])))
+        dropped.append((reason, str(row["title"]), str(row["evidence_url"])))
     return dropped
 
 
@@ -972,7 +1076,7 @@ def dropped_row_counts(bundle: Mapping[str, Any], source: Mapping[str, Any]) -> 
     """
     counts: dict[str, int] = {}
     try:
-        for reason, _title in _dropped_rows(bundle, source):
+        for reason, _title, _url in _dropped_rows(bundle, source):
             counts[reason] = counts.get(reason, 0) + 1
     except (KirkusError, KeyError, TypeError, ValueError):
         return {}
@@ -992,7 +1096,19 @@ def left_out_titles(bundle: Mapping[str, Any], source: Mapping[str, Any]) -> lis
         dropped = _dropped_rows(bundle, source)
     except (KirkusError, KeyError, TypeError, ValueError):
         return []
-    return [title for reason, title in dropped if reason not in EXCLUDED_BY_DESIGN][:MAX_LEFT_OUT_TITLES]
+    return [title for reason, title, _url in dropped if reason not in EXCLUDED_BY_DESIGN][:MAX_LEFT_OUT_TITLES]
+
+
+def left_out_keys(bundle: Mapping[str, Any], source: Mapping[str, Any]) -> list[str]:
+    """The key of every book `left_out_titles` would name, uncapped and in listing order (#1261). Never raises.
+
+    Uncapped, so a book beyond the cap of the titles is still seen as newly left out.
+    """
+    try:
+        dropped = _dropped_rows(bundle, source)
+    except (KirkusError, KeyError, TypeError, ValueError):
+        return []
+    return list(dict.fromkeys(left_out_key(url) for reason, _title, url in dropped if reason not in EXCLUDED_BY_DESIGN))
 
 
 def coverage_debug(page: Mapping[str, Any], source: Mapping[str, Any], *records: Mapping[str, Any]) -> dict[str, Any]:
@@ -1000,8 +1116,11 @@ def coverage_debug(page: Mapping[str, Any], source: Mapping[str, Any], *records:
 
     Kirkus is a source the editor must not lose a book from (#873). Every
     listed book the run does not report is counted by reason. A book left out
-    for any reason other than a paid or self-published review is named in the
-    caveat, so the weekly summary and the review show it. Never raises.
+    for any reason other than one by design (a paid or self-published review,
+    an excluded genre label) is named in the caveat, so the weekly summary and
+    the review show it, and carries its key in `left_out_keys`. When those
+    books are the whole shortfall, `left_out_only` is true: the run asks for
+    attention only for a book not reported before (#1261). Never raises.
     """
     merged: dict[str, Any] = {}
     warnings: list[str] = []
@@ -1016,6 +1135,7 @@ def coverage_debug(page: Mapping[str, Any], source: Mapping[str, Any], *records:
     if unexpected:
         # The editor sees which books are missing, not only how many (#913).
         merged["left_out_titles"] = left_out_titles(bundle, source)  # type: ignore[arg-type]
+        merged["left_out_keys"] = left_out_keys(bundle, source)  # type: ignore[arg-type]
         total = sum(unexpected.values())
         reasons = ", ".join(f"{reason} {count}" for reason, count in unexpected.items())
         warnings.append(f"Kirkus left out {total} listed book{'s' if total != 1 else ''} ({reasons})")
@@ -1023,7 +1143,12 @@ def coverage_debug(page: Mapping[str, Any], source: Mapping[str, Any], *records:
             # The shortfall is reported in the form every incomplete source uses, so the review names it.
             # A pass cut short already reports its own counts, and the caveat names both shortfalls.
             listed = len(bundle["collection"]["rows"])  # type: ignore[index]
-            merged.update(incomplete_ranking=True, raw_row_count=listed - total, expected_raw_row_count=listed)
+            merged.update(
+                incomplete_ranking=True,
+                raw_row_count=listed - total,
+                expected_raw_row_count=listed,
+                left_out_only=True,
+            )
     if warnings:
         merged["incomplete_ranking_warning"] = "; ".join(warnings)
     return merged
@@ -1092,7 +1217,7 @@ def qualifying_rows(rows: list[dict[str, Any]], source: Mapping[str, Any]) -> li
     return [
         row
         for row in rows
-        if row["genre_label"].casefold() in labels and -1 <= row["review_age_days"] <= max_age and not row["seen"]
+        if label_key(row["genre_label"]) in labels and -1 <= row["review_age_days"] <= max_age and not row["seen"]
     ]
 
 

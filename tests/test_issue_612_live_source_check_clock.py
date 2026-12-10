@@ -19,9 +19,13 @@ from typing import Any
 import pytest
 
 import autoscout.source_check as source_check_module
-import autoscout.source_collectors as collectors_module
 from autoscout.source_check import _probe_reference_date
 from autoscout.source_check import check_sources
+from tests.door_fakes import DoorSeam
+
+# Since #1393 an Amazon Charts source's two requests wait the Host Policy's Amazon delay apart, on a virtual clock here.
+pytestmark = pytest.mark.usefixtures("amazon_waits_on_a_virtual_clock")
+
 
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURE = json.loads((ROOT / "tests/fixtures/issue-612/amazon-charts-week-resolution.json").read_text(encoding="utf-8"))
@@ -105,10 +109,10 @@ def test_an_explicit_caller_date_pins_both_modes() -> None:
 
 
 def test_live_probe_captures_both_amazon_sources_despite_a_stale_run_date(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+    door_seam: DoorSeam, tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The regression: a stale run_date label must not fail a healthy source."""
-    monkeypatch.setattr(collectors_module, "urlopen", _amazon_urlopen)
+    door_seam.opener(_amazon_urlopen)
     monkeypatch.setattr(source_check_module, "date", _FrozenDate)
     config_path = _stale_config(tmp_path, _amazon_sources())
     output_dir = tmp_path / "probe-out"
@@ -130,14 +134,14 @@ def test_live_probe_captures_both_amazon_sources_despite_a_stale_run_date(
 
 
 def test_a_stale_reference_date_still_fails_closed_with_the_source_specific_reason(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+    door_seam: DoorSeam, tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Fail-closed behaviour is preserved: an out-of-window landing page rejects.
 
     This is the exact failure Issue #612 reported, reproduced by pinning the
     probe clock back to the stale label.
     """
-    monkeypatch.setattr(collectors_module, "urlopen", _amazon_urlopen)
+    door_seam.opener(_amazon_urlopen)
     config_path = _stale_config(tmp_path, _amazon_sources())
 
     exit_code = check_sources(config_path, live=True, effective_date=STALE_RUN_DATE)

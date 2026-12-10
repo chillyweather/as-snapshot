@@ -14,6 +14,7 @@ from autoscout.title_evidence import TITLE_TYPE_GENERATED_RENDERING
 from autoscout.title_evidence import TITLE_TYPE_ORIGINAL
 from autoscout.title_evidence import TITLE_TYPE_SOURCED_PUBLISHED
 from autoscout.title_evidence import format_editor_english_title
+from autoscout.title_evidence import record_has_only_non_english_sources
 
 SPANISH_ONLY = [{"source_name": "TodosTusLibros", "language": "es"}]
 ENGLISH_ONLY = [{"source_name": "NPR", "language": "en"}]
@@ -152,3 +153,7 @@ def test_sourced_published_title_label_is_unchanged() -> None:
     assert rendered["editor_row"]["English title"] == ("The Book You Wish Your Parents Had Read (published title)")
     html = build_html_review([rendered], _summary())
     assert "The Book You Wish Your Parents Had Read (published title)" in html
+
+
+def test_a_null_source_language_is_not_a_non_english_source() -> None:
+    assert record_has_only_non_english_sources({"source_evidence": [{"language": None}]}) is False

@@ -29,6 +29,7 @@ from autoscout.source_collection import prepare_codex_extraction_worklist
 from autoscout.source_page_identity import between_editions_reason
 from autoscout.source_page_identity import validate_between_editions_declaration
 from autoscout.source_page_identity import validate_page_shape
+from tests.door_fakes import DoorSeam
 
 ROOT = Path(__file__).resolve().parents[1]
 PILOT_PATH = ROOT / "configs" / "current-weekly-pilot.json"
@@ -214,7 +215,9 @@ def test_replay_collection_records_the_same_named_skip(tmp_path: Path) -> None:
     assert result.source_mentions == []
 
 
-def test_the_live_fetch_reports_the_same_named_skip(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+def test_the_live_fetch_reports_the_same_named_skip(
+    door_seam: DoorSeam, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
     """The weekly run reads the page live, and that path validates the page
     shape itself. It has to reach the same verdict as the replay paths."""
     from autoscout.source_collectors import CollectorRunError
@@ -239,7 +242,7 @@ def test_the_live_fetch_reports_the_same_named_skip(monkeypatch: pytest.MonkeyPa
         def getheader(self, _name: str, default: str = "") -> str:
             return default
 
-    monkeypatch.setattr("autoscout.source_collectors.urlopen", lambda *_args, **_kwargs: Response())
+    door_seam.opener(lambda *_args, **_kwargs: Response())
     with pytest.raises(CollectorRunError) as raised:
         fetch_agent_source_page(tmp_path / "config.json", tmp_path, source)
 

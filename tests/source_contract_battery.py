@@ -12,6 +12,7 @@ from typing import Any
 from urllib.parse import urlparse
 
 from autoscout.annual_edition import ANNUAL_EDITION_FIELD
+from autoscout.annual_edition import annual_cadence_error
 from autoscout.annual_edition import is_annual_source
 from autoscout.annual_edition import validate_annual_edition_declaration
 from autoscout.cli.weekly import run_mvp
@@ -91,7 +92,8 @@ def assert_annual_source_metadata(source: dict[str, Any]) -> None:
     source_name = source.get("name")
     for field in ("url_stability", "refresh_cadence"):
         assert str(source.get(field, "")).strip(), f"annual source {source_name!r} is missing {field}"
-    assert source["refresh_cadence"] == "annual", f"annual source {source_name!r} must refresh annually"
+    cadence_error = annual_cadence_error(source)
+    assert not cadence_error, f"annual source {source_name!r}: {cadence_error}"
     assert ANNUAL_EDITION_FIELD in source, f"annual source {source_name!r} declares no {ANNUAL_EDITION_FIELD}"
     error = validate_annual_edition_declaration(source)
     assert not error, f"annual source {source_name!r}: {error}"

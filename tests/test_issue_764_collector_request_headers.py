@@ -7,10 +7,10 @@ from urllib.request import Request
 
 import pytest
 
-import autoscout.source_collectors as collectors_module
 from autoscout.source_collectors.agent_fetch import _fetch_bounded_page
 from autoscout.source_collectors.base import COLLECTOR_USER_AGENT
 from autoscout.source_collectors.base import collector_request_headers
+from tests.door_fakes import DoorSeam
 
 
 class _StopAfterRequest(Exception):
@@ -32,14 +32,16 @@ def test_each_call_returns_its_own_headers() -> None:
     assert "Content-Type" not in collector_request_headers()
 
 
-def test_a_source_page_request_carries_the_collector_headers(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_a_source_page_request_carries_the_collector_headers(
+    door_seam: DoorSeam, monkeypatch: pytest.MonkeyPatch
+) -> None:
     seen: list[Request] = []
 
     def recording_urlopen(request: Request, **_kwargs: Any) -> Any:
         seen.append(request)
         raise _StopAfterRequest
 
-    monkeypatch.setattr(collectors_module, "urlopen", recording_urlopen)
+    door_seam.opener(recording_urlopen)
     source = {"name": "Probe Source", "url": "https://example.test/list"}
     with pytest.raises(_StopAfterRequest):
         _fetch_bounded_page(source, "https://example.test/list")

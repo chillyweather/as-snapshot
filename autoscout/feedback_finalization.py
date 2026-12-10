@@ -17,17 +17,25 @@ import hashlib
 import json
 import os
 import tempfile
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
 from autoscout.editor_decisions import DECISION_LOG_FIELD
 from autoscout.editor_decisions import DECISION_ROW_COLUMNS
+from autoscout.editor_decisions import RETURN_DATE_COLUMN
+from autoscout.editor_decisions import RETURN_DATE_FIELD
+from autoscout.editor_decisions import apply_return_date
+from autoscout.editor_decisions import record_return_date
 from autoscout.editor_decisions import record_returned_decisions
 from autoscout.editor_feedback import EDITOR_STATUSES
 from autoscout.feedback_dimensions import dimensions_from_row
 from autoscout.feedback_dimensions import has_specified_dimensions
 from autoscout.json_io import read_json
 from autoscout.json_io import write_json
+from autoscout.pending_editor_rows import PendingRowsRewritten
+from autoscout.pending_editor_rows import PendingRowsRewrittenAfterApplying
+from autoscout.pending_editor_rows import pending_rows_after_consuming
 from autoscout.sort_utils import sort_by_key
 from autoscout.state_store import LEGACY_DIGEST_LABELS
 from autoscout.state_store import Collection
@@ -36,13 +44,14 @@ from autoscout.state_store import open_state_store
 from autoscout.weekly_report import RUN_HISTORY_COPY
 from autoscout.weekly_report import WeeklyReportSnapshot
 from autoscout.weekly_report import WeeklyReportStore
+from autoscout.weekly_report import WeeklyReportTransactionInProgress
 from autoscout.weekly_report import keeps_run_history_copy
 
 # Columns that are purely editorial decisions — their presence alone does
 # not disqualify safe finalization.  Any other column (e.g. Title, Author,
 # Russian Edition Status) requires the full pipeline.
 _DECISION_ONLY_COLUMNS = frozenset(
-    {"identity_key", "Editor Status", "Editor Note", "Feedback Dimensions", *DECISION_ROW_COLUMNS}
+    {"identity_key", "Editor Status", "Editor Note", "Feedback Dimensions", RETURN_DATE_COLUMN, *DECISION_ROW_COLUMNS}
 )
 
 # Canonical collections whose content (minus editor decisions and feedback
@@ -67,7 +76,7 @@ _GUARDED_COLLECTIONS = tuple(
 # Per-record fields to strip from state-guard digests so that feedback
 # finalization remains stable after it consumed pending rows.
 _STRIP_FROM_STATE_GUARD = frozenset(
-    {"editor_status", "editor_note", "memo_queue_marker", "feedback_dimensions", DECISION_LOG_FIELD}
+    {"editor_status", "editor_note", "memo_queue_marker", "feedback_dimensions", DECISION_LOG_FIELD, RETURN_DATE_FIELD}
 )
 
 
@@ -81,24 +90,28 @@ def _snapshot_digest(output_dir: Path, snapshot: WeeklyReportSnapshot | None = N
 
     Pure Python — no subprocesses, no timestamps, no random values.
     """
-    hasher = hashlib.sha256()
     if snapshot is not None:
         candidates = snapshot.json("scouting-candidates.json", None)
-        mentions_bytes = snapshot.bytes("source-mentions.json")
         if not isinstance(candidates, list):
             return None
-        if mentions_bytes is not None:
-            hasher.update(mentions_bytes)
-    else:
-        scouting_path = output_dir / "scouting-candidates.json"
-        mentions_path = output_dir / "source-mentions.json"
-        if not scouting_path.is_file():
-            return None
-        if mentions_path.is_file():
-            hasher.update(mentions_path.read_bytes())
-        # Digest scouting-candidates without editor-decision fields so the
-        # digest is stable after feedback is consumed.
-        candidates = read_json(scouting_path, default=[])
+        return _candidates_digest(candidates, snapshot.bytes("source-mentions.json"))
+    scouting_path = output_dir / "scouting-candidates.json"
+    mentions_path = output_dir / "source-mentions.json"
+    if not scouting_path.is_file():
+        return None
+    mentions_bytes = mentions_path.read_bytes() if mentions_path.is_file() else None
+    return _candidates_digest(read_json(scouting_path, default=[]), mentions_bytes)
+
+
+def _candidates_digest(candidates: Any, mentions_bytes: bytes | None) -> str:
+    """The snapshot digest of *candidates* beside the run's source mentions.
+
+    The candidates are digested without editor-decision fields, so the digest
+    is stable after feedback is consumed.
+    """
+    hasher = hashlib.sha256()
+    if mentions_bytes is not None:
+        hasher.update(mentions_bytes)
     if isinstance(candidates, list):
         for candidate in candidates:
             if not isinstance(candidate, dict):
@@ -181,14 +194,47 @@ def _read_marker(output_dir: Path) -> dict[str, Any] | None:
 
 def _write_marker(output_dir: Path, snapshot_digest: str, state_guard: str) -> None:
     """Persist a deterministic no-op marker for idempotency."""
-    write_json(
-        _marker_path(output_dir),
-        {
-            "snapshot_digest": snapshot_digest,
-            "state_guard": state_guard,
-            "finalization_version": 1,
-        },
-    )
+    write_json(_marker_path(output_dir), _marker_value(snapshot_digest, state_guard))
+
+
+def _marker_value(snapshot_digest: str, state_guard: str) -> dict[str, Any]:
+    return {
+        "snapshot_digest": snapshot_digest,
+        "state_guard": state_guard,
+        "finalization_version": 1,
+    }
+
+
+class FeedbackMarkerSeal:
+    """Keeps a marker that matches now matching after a change outside the pipeline (#749).
+
+    Build it inside the store transaction before anything is staged; after
+    the state is staged, ``resealed`` gives the marker to publish with the
+    new candidates. A stale, missing or unreadable marker gives ``None`` and
+    stays as it is, because a report nobody sealed is not sealed now.
+    """
+
+    def __init__(self, output_dir: Path, store: StateStore) -> None:
+        self._output_dir = output_dir
+        self._store = store
+        digest = _snapshot_digest(output_dir)
+        guard = _state_guard_digest(store)
+        try:
+            self._matched = digest is not None and _marker_matches(output_dir, digest, guard)
+        except ValueError:  # A marker that is not JSON matches nothing.
+            self._matched = False
+
+    def resealed(self, candidates: list[Any]) -> dict[str, Any] | None:
+        guard = _state_guard_digest(self._store) if self._matched else None
+        if guard is None:
+            return None
+        mentions_path = self._output_dir / "source-mentions.json"
+        mentions_bytes = mentions_path.read_bytes() if mentions_path.is_file() else None
+        return _marker_value(_candidates_digest(candidates, mentions_bytes), guard)
+
+
+def feedback_marker_path(output_dir: Path) -> Path:
+    return _marker_path(output_dir)
 
 
 def _marker_matches(output_dir: Path, snapshot_digest: str, state_guard: str | None) -> bool:
@@ -320,88 +366,99 @@ def _pending_has_decisions(pending: list[dict[str, Any]]) -> bool:
 
 def _apply_feedback_to_candidates(
     candidates: list[dict[str, Any]],
-    pending_by_id: dict[str, dict[str, Any]],
+    rows_by_id: dict[str, list[dict[str, Any]]],
 ) -> list[dict[str, Any]]:
-    """Apply editor_status and editor_note to scouting-candidates in-place.
+    """Apply each identity's pending rows, in order, to scouting-candidates in-place.
 
     Returns the (possibly modified) candidate list — same ordering preserved.
     """
     for candidate in candidates:
         identity_key = str(candidate.get("identity_key", "")).strip()
-        pending = pending_by_id.get(identity_key)
-        if pending is None:
-            continue
-        editor_status = str(pending.get("Editor Status", "")).strip()
-        if editor_status in EDITOR_STATUSES:
-            candidate["editor_status"] = editor_status
-        if "Editor Note" in pending:
-            candidate["editor_note"] = str(pending.get("Editor Note", ""))
-        dimensions = dimensions_from_row(pending)
-        if dimensions is not None:
-            candidate["feedback_dimensions"] = dimensions
-        candidate["memo_queue_marker"] = (
-            "needs_deeper_analysis" if candidate.get("editor_status") == "needs_deeper_analysis" else ""
-        )
+        for pending in rows_by_id.get(identity_key, []):
+            editor_status = str(pending.get("Editor Status", "")).strip()
+            if editor_status in EDITOR_STATUSES:
+                candidate["editor_status"] = editor_status
+            if "Editor Note" in pending:
+                candidate["editor_note"] = str(pending.get("Editor Note", ""))
+            dimensions = dimensions_from_row(pending)
+            if dimensions is not None:
+                candidate["feedback_dimensions"] = dimensions
+            candidate["memo_queue_marker"] = (
+                "needs_deeper_analysis" if candidate.get("editor_status") == "needs_deeper_analysis" else ""
+            )
     return candidates
 
 
 def _apply_feedback_to_history(
     history: list[dict[str, Any]],
-    pending_by_id: dict[str, dict[str, Any]],
-    rows_by_id: dict[str, list[dict[str, Any]]] | None = None,
+    rows_by_id: dict[str, list[dict[str, Any]]],
+    *,
+    log_decisions: bool = True,
 ) -> list[dict[str, Any]]:
-    """Apply editor_status and editor_note to candidate-history records in-place.
+    """Apply each identity's pending rows, in order, to candidate-history records in-place.
 
-    With ``rows_by_id`` (every pending row per identity, in order) each
-    record also logs its decisions (issue #1053); only Candidate History
-    keeps that log.
+    The rows apply one after another, as the full pipeline applies them, so a
+    note-only row after a decision keeps that decision's status and return
+    date. With ``log_decisions`` each record also logs its decisions (issue
+    #1053); only Candidate History keeps that log.
 
     Returns the same list object — ordering unchanged.
     """
     for record in history:
         identity_key = str(record.get("identity_key", "")).strip()
-        pending = pending_by_id.get(identity_key)
-        if pending is None:
+        rows = rows_by_id.get(identity_key)
+        if not rows:
             continue
         previous_status = str(record.get("editor_status", "") or "")
         previous_note = str(record.get("editor_note", "") or "")
-        editor_status = str(pending.get("Editor Status", "")).strip()
-        if editor_status in EDITOR_STATUSES:
-            record["editor_status"] = editor_status
-        if "Editor Note" in pending:
-            record["editor_note"] = str(pending.get("Editor Note", ""))
-        dimensions = dimensions_from_row(pending)
-        if dimensions is not None:
-            record["feedback_dimensions"] = dimensions
-        record["memo_queue_marker"] = (
-            "needs_deeper_analysis" if record.get("editor_status") == "needs_deeper_analysis" else ""
-        )
-        if rows_by_id is not None:
-            record_returned_decisions(record, previous_status, previous_note, rows_by_id.get(identity_key, [pending]))
+        previous_return_date = record_return_date(record)
+        for pending in rows:
+            editor_status = str(pending.get("Editor Status", "")).strip()
+            if editor_status in EDITOR_STATUSES:
+                record["editor_status"] = editor_status
+            if "Editor Note" in pending:
+                record["editor_note"] = str(pending.get("Editor Note", ""))
+            apply_return_date(record, pending)
+            dimensions = dimensions_from_row(pending)
+            if dimensions is not None:
+                record["feedback_dimensions"] = dimensions
+            record["memo_queue_marker"] = (
+                "needs_deeper_analysis" if record.get("editor_status") == "needs_deeper_analysis" else ""
+            )
+        if log_decisions:
+            record_returned_decisions(record, previous_status, previous_note, rows, previous_return_date)
     return history
 
 
 def _archive_and_clear_pending(state_dir: Path, store: StateStore, pending: list[dict[str, Any]]) -> None:
-    """Move pending rows to the archive, with a retry-safe transaction record."""
+    """Move the consumed pending rows to the archive, with a retry-safe transaction record.
+
+    Rows staged after *pending* was read stay pending (#1214): the pending
+    rows are read again inside the transaction and only *pending*, their
+    prefix, is taken off.
+    """
     transaction_path = state_dir / ".feedback-archive-transaction.json"
     pending_digest = hashlib.sha256(json.dumps(pending, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
-    transaction = read_json(transaction_path, default={})
-    if isinstance(transaction, dict) and transaction.get("pending_digest") == pending_digest:
-        desired_archive = transaction.get("desired_archive")
-    else:
-        archive = store.read(Collection.ARCHIVED_EDITOR_ROWS)
-        if not isinstance(archive, list):
-            archive = []
-        desired_archive = sort_by_key([*archive, *pending], "identity_key")
-        write_json(
-            transaction_path,
-            {"pending_digest": pending_digest, "desired_archive": desired_archive},
-        )
-    if not isinstance(desired_archive, list):
-        raise ValueError("invalid feedback archive transaction")
     with store.transaction():
+        # History and the run's files were written in the commit before this
+        # one, so a rewrite found now is not a clean refusal (#1214).
+        remaining_pending = pending_rows_after_consuming(store, pending, PendingRowsRewrittenAfterApplying)
+        transaction = read_json(transaction_path, default={})
+        if isinstance(transaction, dict) and transaction.get("pending_digest") == pending_digest:
+            desired_archive = transaction.get("desired_archive")
+        else:
+            archive = store.read(Collection.ARCHIVED_EDITOR_ROWS)
+            if not isinstance(archive, list):
+                archive = []
+            desired_archive = sort_by_key([*archive, *pending], "identity_key")
+            write_json(
+                transaction_path,
+                {"pending_digest": pending_digest, "desired_archive": desired_archive},
+            )
+        if not isinstance(desired_archive, list):
+            raise ValueError("invalid feedback archive transaction")
         store.replace(Collection.ARCHIVED_EDITOR_ROWS, desired_archive)
-        store.replace(Collection.PENDING_EDITOR_ROWS, [])
+        store.replace(Collection.PENDING_EDITOR_ROWS, remaining_pending)
     transaction_path.unlink(missing_ok=True)
 
 
@@ -409,11 +466,11 @@ def _write_editor_csv_patch(
     output_dir: Path,
     rows: list[dict[str, str]],
     fieldnames: list[str],
-    pending_by_id: dict[str, dict[str, Any]],
+    rows_by_id: dict[str, list[dict[str, Any]]],
 ) -> None:
     """Patch editor-facing.csv in-place: preserve row set, ordering, and
     every non-editor field.  Update only ``Editor status`` and ``Editor note``
-    for Candidate IDs in *pending_by_id*.
+    for Candidate IDs in *rows_by_id*, applying their rows in order.
 
     Hidden candidates (absent from the original row set) stay absent.
 
@@ -424,14 +481,12 @@ def _write_editor_csv_patch(
 
     for row in rows:
         candidate_id = str(row.get("Candidate ID", "") or "").strip()
-        pending = pending_by_id.get(candidate_id)
-        if pending is None:
-            continue
-        editor_status = str(pending.get("Editor Status", "")).strip()
-        if editor_status in EDITOR_STATUSES:
-            row["Editor status"] = editor_status
-        if "Editor Note" in pending:
-            row["Editor note"] = str(pending.get("Editor Note", ""))
+        for pending in rows_by_id.get(candidate_id, []):
+            editor_status = str(pending.get("Editor Status", "")).strip()
+            if editor_status in EDITOR_STATUSES:
+                row["Editor status"] = editor_status
+            if "Editor Note" in pending:
+                row["Editor note"] = str(pending.get("Editor Note", ""))
 
     tmp_name = ""
     try:
@@ -457,7 +512,7 @@ def _update_per_run_artifacts(
     output_dir: Path,
     candidates: list[dict[str, Any]],
     history: list[dict[str, Any]],
-    pending_by_id: dict[str, dict[str, Any]],
+    rows_by_id: dict[str, list[dict[str, Any]]],
     csv_rows: list[dict[str, str]],
     csv_fieldnames: list[str],
 ) -> None:
@@ -471,12 +526,12 @@ def _update_per_run_artifacts(
     output_dir.mkdir(parents=True, exist_ok=True)
     report_store = WeeklyReportStore(output_dir)
     report_store.write_json("scouting-candidates.json", candidates)
-    _write_editor_csv_patch(output_dir, csv_rows, csv_fieldnames, pending_by_id)
+    _write_editor_csv_patch(output_dir, csv_rows, csv_fieldnames, rows_by_id)
 
     queue_path = report_store.path("memo-queue.json")
     existing_queue = read_json(queue_path, default=[])
     queue = existing_queue if isinstance(existing_queue, list) else []
-    pending_ids = set(pending_by_id)
+    pending_ids = set(rows_by_id)
     queue = [
         row for row in queue if isinstance(row, dict) and str(row.get("identity_key", "")).strip() not in pending_ids
     ]
@@ -593,16 +648,14 @@ def attempt_finalization(
 
     # ── Apply feedback ──
 
-    # Build lookup
-    pending_by_id: dict[str, dict[str, Any]] = {}
+    # Every pending row per identity, in order: the rows apply one after another.
     rows_by_id: dict[str, list[dict[str, Any]]] = {}
     for row in pending:
         identity_key = str(row.get("identity_key", "")).strip()
         if identity_key:
-            pending_by_id[identity_key] = row
             rows_by_id.setdefault(identity_key, []).append(row)
 
-    if not pending_by_id:
+    if not rows_by_id:
         return "skipped"
 
     # ══ Validate outputs before any state or file mutation.
@@ -621,39 +674,88 @@ def attempt_finalization(
     candidates = snapshot.json("scouting-candidates.json", [])
     if not isinstance(candidates, list):
         return "skipped"
-    _apply_feedback_to_candidates(candidates, pending_by_id)
+    _apply_feedback_to_candidates(candidates, rows_by_id)
 
-    # 2-4. Prepare state changes in memory. All writes happen inside the
-    # report transaction so readers fail closed while either side changes.
-    history = store.read(Collection.CANDIDATE_HISTORY)
-    if not isinstance(history, list):
-        history = []
-    _apply_feedback_to_history(history, pending_by_id, rows_by_id)
-
-    output_history: list[dict[str, Any]] | None = None
-    output_history_path = report_store.path(RUN_HISTORY_COPY)
-    if keeps_run_history_copy(output_dir, state_dir, store) and output_history_path.is_file():
-        loaded_output_history = read_json(output_history_path, default=[])
-        if isinstance(loaded_output_history, list):
-            output_history = loaded_output_history
-            _apply_feedback_to_history(output_history, pending_by_id, rows_by_id)
-
-    # A latest snapshot without records stays as it is.
-    latest = store.read(Collection.LATEST_SCOUTING_CANDIDATES)
-    if isinstance(latest, list) and latest:
-        _apply_feedback_to_history(latest, pending_by_id)
-    else:
-        latest = None
-
+    # 2-4. The state changes. Candidate History and the latest snapshot are
+    # read again, changed and written in one store transaction inside the
+    # report transaction, so a value another writer stored since the checks
+    # above is kept and readers fail closed while either side changes (#1214).
+    refused: PendingRowsRewritten | WeeklyReportTransactionInProgress | None = None
     with report_store.transaction("feedback"):
-        with store.transaction():
-            store.replace(Collection.CANDIDATE_HISTORY, history)
-            if latest is not None:
-                store.replace(Collection.LATEST_SCOUTING_CANDIDATES, latest)
-        if output_history is not None:
-            write_json(output_history_path, output_history)
-        _update_per_run_artifacts(output_dir, candidates, history, pending_by_id, _csv_rows, _csv_fieldnames)
-        _archive_and_clear_pending(state_dir, store, pending)
-        _write_marker(output_dir, digest, state_guard)
+        try:
+            # The rows below come from the snapshot: a report another command
+            # rewrote before the transaction began is not overwritten (#749).
+            if any(_file_bytes(report_store.path(name)) != snapshot.bytes(name) for name in required_names):
+                raise WeeklyReportTransactionInProgress("Weekly Report changed while feedback was finalized")
+            output_history: list[dict[str, Any]] | None = None
+            output_history_path = report_store.path(RUN_HISTORY_COPY)
+            if keeps_run_history_copy(output_dir, state_dir, store) and output_history_path.is_file():
+                loaded_output_history = read_json(output_history_path, default=[])
+                if isinstance(loaded_output_history, list):
+                    output_history = loaded_output_history
+                    _apply_feedback_to_history(output_history, rows_by_id)
+            history, sealed_guard = _apply_feedback_to_stored_history(
+                store, pending, rows_by_id, lambda: _guard_to_seal(output_dir, digest, state_guard, store)
+            )
+        except (PendingRowsRewritten, WeeklyReportTransactionInProgress) as error:
+            # Nothing was written: the report transaction closes as it opened,
+            # and the refusal is raised once it has.
+            refused = error
+        else:
+            if output_history is not None:
+                write_json(output_history_path, output_history)
+            _update_per_run_artifacts(output_dir, candidates, history, rows_by_id, _csv_rows, _csv_fieldnames)
+            _archive_and_clear_pending(state_dir, store, pending)
+            _write_marker(output_dir, digest, sealed_guard)
+    if refused is not None:
+        raise refused
 
     return "applied"
+
+
+def _file_bytes(path: Path) -> bytes | None:
+    return path.read_bytes() if path.is_file() else None
+
+
+def _guard_to_seal(output_dir: Path, digest: str, checked_guard: str, store: StateStore) -> str:
+    """The state guard the finalized report is sealed with, judged on the state as stored now.
+
+    A command that changed the state since the checks and resealed the marker
+    for it keeps its seal. Any other change was checked by nobody, so the
+    guard of the checks stays, which then matches nothing (#749).
+    """
+    current = _state_guard_digest(store)
+    if current is not None and _marker_matches(output_dir, digest, current):
+        return current
+    return checked_guard
+
+
+def _apply_feedback_to_stored_history(
+    store: StateStore,
+    pending: list[dict[str, Any]],
+    rows_by_id: dict[str, list[dict[str, Any]]],
+    guard_to_seal: Callable[[], str],
+) -> tuple[list[dict[str, Any]], str]:
+    """Apply *pending* to Candidate History and the latest snapshot as stored now, and write both.
+
+    Returns the history and what *guard_to_seal* gives for the state it was
+    read from; the guard does not cover the decisions written here.
+
+    The read, the change and the write are one store transaction, so history
+    is never replaced from a copy read before it. The pending rows are
+    checked first: rewritten ones refuse before anything is written.
+    """
+    with store.transaction():
+        pending_rows_after_consuming(store, pending)
+        guard = guard_to_seal()
+        history = store.read(Collection.CANDIDATE_HISTORY)
+        if not isinstance(history, list):
+            history = []
+        _apply_feedback_to_history(history, rows_by_id)
+        store.replace(Collection.CANDIDATE_HISTORY, history)
+        # A latest snapshot without records stays as it is.
+        latest = store.read(Collection.LATEST_SCOUTING_CANDIDATES)
+        if isinstance(latest, list) and latest:
+            _apply_feedback_to_history(latest, rows_by_id, log_decisions=False)
+            store.replace(Collection.LATEST_SCOUTING_CANDIDATES, latest)
+    return history, guard

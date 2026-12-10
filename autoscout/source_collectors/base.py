@@ -17,12 +17,15 @@ from urllib.parse import urlparse
 from autoscout.autobiographical_context import NARRATIVE_CLASSIFICATIONS
 from autoscout.capture_bounds import DEFAULT_CAPTURE_MAX_RESPONSE_BYTES
 from autoscout.capture_bounds import CaptureKind
+from autoscout.capture_bounds import CaptureWriteError
 from autoscout.capture_bounds import retain_ranking_detail_pages
+from autoscout.capture_bounds import source_capture_limit
 from autoscout.capture_bounds import write_bounded_capture
 from autoscout.capture_sanitization import sanitize_captured_html
 from autoscout.helper_metadata import HELPER_METADATA_FIELDS
 from autoscout.helper_metadata import validate_helper_metadata
 from autoscout.identity import normalize_identity_text
+from autoscout.kept_within import kept_within
 from autoscout.ranking_author_policy import mention_author_exempt
 from autoscout.ranking_detail_route import RankingDetailRoute
 from autoscout.ranking_evidence import RankingPageEvidence
@@ -34,6 +37,7 @@ from autoscout.source_page_identity import RANKING_DETAIL_SKIPPED_FIELD
 from autoscout.source_page_identity import ParsedCapture
 from autoscout.source_page_identity import amazon_charts_dated_url_matches
 from autoscout.source_page_identity import amazon_charts_mention_is_grounded
+from autoscout.source_page_identity import audible_chart_hrefs_for_bare_url
 from autoscout.source_page_identity import capture_for
 from autoscout.source_page_identity import ranking_freshness_declared
 from autoscout.source_proposals import normalize_source_identity
@@ -134,6 +138,7 @@ def capture_content_evidence(page_data: Mapping[str, Any] | None) -> dict[str, i
     if isinstance(page_data, Mapping) and page_data.get("contract_family") in {
         "perlentaucher-daily-digest",
         "kirkus-coming-soon",
+        "json-book-list",
     }:
         # The page bodies are not retained, so the validated rows are the content this capture holds.
         text = page_data.get("text")
@@ -220,6 +225,18 @@ _AUDIOBOOK_UNSUPPORTED_CLAIMS = re.compile(
     r"\b(?:first|second|third) place\b|\bweek (?:of|ending)\b|\bdebut(?:ed)? at\b)",
     re.IGNORECASE,
 )
+# The prompt half of the filter above, stated for the same contract family
+# (``audiobook-ranking``) that the filter applies to. A model that explains the
+# list order by denying a sales rank ("not a measured sales rank") still trips
+# the filter, so the rule forbids the words outright, denial included, and the
+# example is checked against the filter by a test (Issue #1065).
+AUDIOBOOK_EVIDENCE_NOTE_EXAMPLE = "Listed among the retailer's nonfiction audiobook bestsellers on the captured page."
+AUDIOBOOK_EVIDENCE_NOTE_RULE = (
+    "Write evidence_note as one short sentence that says only where the book is listed. It must not mention "
+    "rank, position, place number, sales, sold, units, copies, the week or date of a chart, or a debut, "
+    "not even to deny them: a note that names any of them drops the row. "
+    f'Example: "{AUDIOBOOK_EVIDENCE_NOTE_EXAMPLE}"'
+)
 
 
 def normalized_candidate_category(value: Any) -> str:
@@ -248,6 +265,7 @@ CONTRACT_FAMILIES: tuple[str, ...] = (
     "pm-deal-email",
     "pw-issue-pdf",
     "ipc-top40-csv",
+    "json-book-list",
     "audible-chart",
     "amazon-charts",
     "audiobook-ranking",
@@ -472,6 +490,10 @@ def extraction_contract_violation(
         from autoscout.kirkus_listing import mention_violation as kirkus_mention_violation
 
         return kirkus_mention_violation(raw_entry, page_data, source)
+    if family == "json-book-list":
+        from autoscout.json_book_list import mention_violation as json_book_list_mention_violation
+
+        return json_book_list_mention_violation(raw_entry, page_data, source)
     if family == "award-list":
         from autoscout.award_list import mention_violation as award_list_mention_violation
 
@@ -550,7 +572,7 @@ def extraction_contract_violation(
                 configured_url
             ):
                 return "ranking table source_url is not the configured current page"
-            if not evidence_url or normalize_source_identity(evidence_url) == normalize_source_identity(configured_url):
+            if not evidence_url or detail_route.same_url(evidence_url, configured_url):
                 return "ranking table evidence_url must be the linked detail page"
         else:
             for field in ("source_url", "evidence_url"):
@@ -828,6 +850,7 @@ def _validate_exact_book_list_mention(
     parsed: ParsedCapture | None = None,
 ) -> str:
     """Require configured metadata and linked-entry grounding via ``exact_book_list_mention_is_grounded``."""
+    from autoscout.list_page_run import declared_book_link_pattern
     from autoscout.source_page_identity import exact_book_list_mention_is_grounded
 
     configured_url = str(source.get("url", "")).strip()
@@ -868,6 +891,7 @@ def _validate_exact_book_list_mention(
         if section_page is None:
             return f"exact book list entry section '{entry_section_heading}' is not present exactly once"
         grounding_page = section_page
+    exact_list = contract_family(source) == "exact-book-list"
     if not exact_book_list_mention_is_grounded(
         grounding_page.html_content,
         source_page,
@@ -875,6 +899,10 @@ def _validate_exact_book_list_mention(
         authors=authors,
         evidence_url=evidence_url,
         parsed=grounding_page,
+        # The declared entry rows bound each entry of an exact list (Issue #1311); a frontlist's normal form has none.
+        entry_scope_selector=str(source.get("entry_scope_selector") or "").strip() if exact_list else "",
+        # A declared book-link pattern decides which links are books of the list (Issue #1316).
+        book_link_pattern=declared_book_link_pattern(source) if exact_list else None,
     ):
         if entry_section_heading:
             return (
@@ -1034,8 +1062,22 @@ def normalize_chart_evidence_url(url: str, source: dict[str, Any]) -> str:
 
 
 def evidence_url_verified(
-    page_data: dict[str, Any], evidence_url: str, *, links: set[str] | None = None
+    page_data: dict[str, Any],
+    evidence_url: str,
+    *,
+    links: set[str] | None = None,
+    audible_chart: bool = False,
+    parsed: ParsedCapture | None = None,
 ) -> tuple[bool, str]:
+    """Return whether *evidence_url* is the source page or a link the capture carries, and why not.
+
+    *audible_chart* is set by callers that verify an entry of an Audible chart
+    source (``contract_family(source) == "audible-chart"``).  It also accepts
+    a chart entry's product link without its known tracking parameters, which
+    DeepSeek drops (Issue #1065); see :func:`audible_chart_hrefs_for_bare_url`.
+    No other source has this allowance.  *parsed*, when given, is the pass's
+    capture of this page (Issue #718).
+    """
     if not evidence_url:
         return False, "evidence URL is empty"
     source_page = str(page_data.get("source_page", "")).strip()
@@ -1072,6 +1114,8 @@ def evidence_url_verified(
     # Try the www-toggled variant before declaring a domain mismatch.
     evidence_www_swapped = _swap_www_host(evidence_url)
     if evidence_www_swapped is not None and evidence_www_swapped != evidence_url and evidence_www_swapped in links:
+        return True, ""
+    if audible_chart and audible_chart_hrefs_for_bare_url(html_text, source_page, evidence_url, parsed=parsed):
         return True, ""
     if not same_domain(source_page, evidence_url):
         return False, "evidence URL not found on source page and domain differs from source"
@@ -1148,16 +1192,29 @@ def _json_field_urls(markup: str, *, source_page: str = "") -> set[str]:
     return urls
 
 
+_HREF_PATTERN = re.compile(r"\bhref=[\"']([^\"']+)[\"']", re.IGNORECASE)
+
+
 def page_links(markup: str, source_page: str) -> set[str]:
-    links = set()
-    for href in re.findall(r"\bhref=[\"']([^\"']+)[\"']", markup, flags=re.IGNORECASE):
-        href = html.unescape(href.strip())
-        links.add(href)
-        links.add(urljoin(source_page, href))
-    for url in _json_field_urls(markup, source_page=source_page):
-        links.add(url)
-        links.add(urljoin(source_page, url))
-    return links
+    """Return every link of the page, as written and resolved against *source_page*.
+
+    Validation asks for the links of one capture once per entry, so the result
+    of the last few pages is kept (#1341); each caller gets its own set.
+    """
+    return set(_page_links(markup, source_page))
+
+
+# Eight pages and their links, as written and resolved: about 16 MiB for
+# pages of 976 KB (#1341). A page of many short links keeps far more than
+# itself, each link once more resolved, so what a page keeps is weighed and
+# the eight are kept within 16 MiB (``kept_within``); a heavier page is read
+# again each time.
+@kept_within(16 * 2**20, 8)
+def _page_links(markup: str, source_page: str) -> frozenset[str]:
+    # A page repeats most of its links, so each distinct one is resolved once.
+    hrefs = {html.unescape(href.strip()) for href in _HREF_PATTERN.findall(markup)}
+    hrefs |= _json_field_urls(markup, source_page=source_page)
+    return frozenset(hrefs | {urljoin(source_page, href) for href in hrefs})
 
 
 def _codex_artifact_source(item: Mapping[str, Any]) -> dict[str, Any]:
@@ -1180,17 +1237,28 @@ def normalize_codex_provenance_url(url: str, item: Mapping[str, Any]) -> str | N
 
 
 def codex_provenance_links(page_data: Mapping[str, Any], item: Mapping[str, Any]) -> set[str]:
-    """Return capture links normalized with the Codex artifact's source rules."""
-    html_text = str(page_data.get("html", ""))
-    source_page = str(page_data.get("source_page", "")).strip()
-    if not html_text:
+    """Return capture links normalized with the Codex artifact's source rules.
+
+    The capture of a declared exact-book-list page run gives the links of
+    every captured page (Issue #1306); a run its declaration refuses gives
+    page 1's links only, and its replay then fails on the run itself.
+    """
+    from autoscout.list_page_run import ListPageRunError
+    from autoscout.list_page_run import captured_pages
+
+    if not str(page_data.get("html", "")):
         return set()
     source = _codex_artifact_source(item)
+    try:
+        pages = captured_pages(page_data, source)
+    except ListPageRunError:
+        pages = [dict(page_data)]
     normalized_links: set[str] = set()
-    for link in page_links(html_text, source_page):
-        resolved = canonical_provenance_url(link, source)
-        if resolved is not None:
-            normalized_links.add(resolved)
+    for page in pages:
+        for link in page_links(str(page.get("html", "")), str(page.get("source_page", "")).strip()):
+            resolved = canonical_provenance_url(link, source)
+            if resolved is not None:
+                normalized_links.add(resolved)
     return normalized_links
 
 
@@ -1292,7 +1360,7 @@ def capture_live_response(
         return
     detail_route = RankingDetailRoute.from_source(source)
     identity_present = isinstance(data.get("identity_html"), str) and bool(data.get("identity_html"))
-    capture_limit = int(source.get("max_response_bytes", DEFAULT_CAPTURE_MAX_RESPONSE_BYTES))
+    capture_limit = source_capture_limit(source)
     retained_evidence = (
         RankingPageEvidence.from_mapping(data).sanitized(
             rows_max_bytes=capture_limit,
@@ -1343,13 +1411,27 @@ def capture_live_response(
         from autoscout.kirkus_listing import retained_capture_fields as kirkus_capture_fields
 
         captured.update(kirkus_capture_fields(data, source))
+    if contract_family(source) == "json-book-list":
+        from autoscout.json_book_list import retained_capture_fields as json_book_list_capture_fields
+
+        captured.update(json_book_list_capture_fields(data, source))
     if data.get("reference_date") is not None:
         captured["reference_date"] = data["reference_date"]
     if detail_route is None and retained_evidence is not None and retained_evidence.identity_html:
         captured["identity_html"] = retained_evidence.identity_html
+    # Issue #1306: a declared page run keeps every page here exactly as the Codex capture keeps it.
+    from autoscout.list_page_run import LIST_PAGES_CAPTURE_FIELD
+    from autoscout.list_page_run import ListPageRunError
+    from autoscout.list_page_run import retained_run_fields
+
+    try:
+        run_fields = retained_run_fields(data, source, capture_limit)
+    except ListPageRunError as exc:
+        raise CaptureWriteError(f"list page run capture is invalid: {exc}") from exc
+    captured.update(run_fields)
     write_bounded_capture(
         captured,
-        max_response_bytes=capture_limit,
+        max_response_bytes=capture_limit * (1 + len(run_fields.get(LIST_PAGES_CAPTURE_FIELD, []))),
         kind=CaptureKind.RANKING,
         destination=output_path(config_path, output_dir, raw_path),
     )
@@ -1452,6 +1534,31 @@ def _freshness_reference_date(
         ) from exc
 
 
+def retained_award_page(source: dict[str, Any], page_data: dict[str, Any], *, collector_kind: str) -> dict[str, Any]:
+    """Return a validated award-list page reduced to its heading, year and rows; any other page as it is.
+
+    Called after page validation and before any capture or model input is
+    made (Issue #1338), so an article's prose never leaves the fetch. The
+    reduced page must pass the validation a stored capture meets when it is
+    read again, or it is refused by name and nothing is written.
+    """
+    if contract_family(source) != "award-list":
+        return page_data
+    from autoscout import award_list
+
+    try:
+        reduced = award_list.retained_page_data(page_data, source)
+    except ValueError as exc:
+        raise _collector_error(f"award page could not be reduced to its rows: {exc}") from exc
+    try:
+        validate_extraction_page_identity(
+            source, reduced, collector_kind=collector_kind, freshness_reference="page_reference_date"
+        )
+    except CollectorRunError as exc:
+        raise _collector_error(f"reduced award page fails page validation: {exc}") from exc
+    return reduced
+
+
 def validate_extraction_page_identity(
     source: dict[str, Any],
     page_data: dict[str, Any],
@@ -1472,6 +1579,7 @@ def validate_extraction_page_identity(
     from autoscout.source_page_identity import BETWEEN_EDITIONS_SAFE_STATUS
     from autoscout.source_page_identity import BETWEEN_EDITIONS_SKIP_PREFIX
     from autoscout.source_page_identity import between_editions_reason
+    from autoscout.source_page_identity import page_shape_failure_status
     from autoscout.source_page_identity import validate_page_shape
 
     if contract_family(source) == "bookinfo-weekly-json":
@@ -1541,6 +1649,17 @@ def validate_extraction_page_identity(
             raise _collector_error(str(exc), debug_metadata={"safe_failure_status": exc.reason_code}) from exc
         # A pass the site cut short, or a listed book left out (#873), is collected with a named caveat.
         return kirkus_coverage_debug(page_data, source)
+    if contract_family(source) == "json-book-list":
+        from autoscout.json_book_list import JsonBookListError
+        from autoscout.json_book_list import validate_page_identity as validate_json_book_list_page_identity
+
+        try:
+            validate_json_book_list_page_identity(
+                page_data, source, (run_date or "") if freshness_reference == "active_run_date" else ""
+            )
+        except JsonBookListError as exc:
+            raise _collector_error(str(exc), debug_metadata={"safe_failure_status": exc.reason_code}) from exc
+        return {}
     resolved_url = str(page_data.get("resolved_url", "")).strip()
     configured_url = str(source.get("url", "")).strip()
     if contract_family(source) == "ranking-table":
@@ -1596,7 +1715,7 @@ def validate_extraction_page_identity(
             error,
             debug_metadata={
                 "collector_kind": collector_kind,
-                "safe_failure_status": "page_shape",
+                "safe_failure_status": page_shape_failure_status(error),
             },
         )
     if contract_family(source) == "ranking-table":
@@ -1694,10 +1813,12 @@ def collectors_pkg():
     """Return the ``autoscout.source_collectors`` package module.
 
     Patch seam kept from the pre-split single module: tests monkeypatch
-    ``urlopen``, ``fetch_agent_source_page``, ``live_agent_extraction_response``
-    and ``REAL_AGENT_EXTRACTION_TRANSPORT`` on the package. Internal call
-    sites resolve those names through this function at call time so the
-    package attribute stays the single point of truth.
+    ``fetch_agent_source_page``, ``live_agent_extraction_response`` and
+    ``REAL_AGENT_EXTRACTION_TRANSPORT`` on the package. Internal call sites
+    resolve those names through this function at call time so the package
+    attribute stays the single point of truth. A page request is not among
+    them: it goes through the Web Door, whose seam is ``web_door.transport``
+    (#1393).
     """
     import autoscout.source_collectors as pkg
 

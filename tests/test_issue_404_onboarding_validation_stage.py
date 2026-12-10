@@ -91,9 +91,80 @@ def test_stage_copy_never_copies_the_canonical_git_directory(tmp_path: Path) -> 
         shutil.rmtree(stage, ignore_errors=True)
 
 
-def test_git_dependent_repository_tests_pass_inside_a_staged_copy() -> None:
+def _repository_without_run_logs(destination: Path) -> Path:
+    """A copy of the repository without its committed run logs (``runs/``), the bulk of its bytes (#1341).
+
+    The Git-dependent tests read none of them, and staging them only made the
+    stage's ``git add`` and ``git status`` hash another hundred megabytes.
+    Bytecode and the tools' caches are left out too: other workers of the
+    suite write them while this copy runs, and a file renamed between the
+    directory listing and its copy would fail the copy.
+    """
+
+    def ignore(directory: str, names: list[str]) -> set[str]:
+        left_out = {"__pycache__"}
+        if Path(directory) == ROOT:
+            left_out |= {"runs", ".git", ".venv", ".mypy_cache", ".pytest_cache", ".ruff_cache", ".hypothesis"}
+        return left_out & set(names)
+
+    shutil.copytree(ROOT, destination, symlinks=True, ignore=ignore)
+    return destination
+
+
+def _with_the_repositorys_bytecode(stage: Path) -> None:
+    """Give the stage the bytecode this checkout already compiled for the same sources (#1341).
+
+    ``stage_copy`` leaves every ``__pycache__`` behind, so the nested suite
+    compiled the whole package and its tests again, most of its cost. Only
+    finished ``.pyc`` files are copied: Python and pytest write a temporary
+    file and rename it, and other workers may be doing that now, so a file
+    that is gone by the time it is copied is left out and compiled again in
+    the stage. The copies keep the sources' modification times, so Python
+    still recompiles any source whose bytecode does not match it;
+    ``__pycache__`` is ignored by Git, so the staged working tree stays clean.
+    """
+    for cache in (*ROOT.glob("autoscout/**/__pycache__"), *ROOT.glob("tests/**/__pycache__")):
+        target = stage / cache.relative_to(ROOT)
+        target.mkdir(parents=True, exist_ok=True)
+        for compiled in cache.glob("*.pyc"):
+            try:
+                shutil.copy2(compiled, target / compiled.name)
+            except FileNotFoundError:
+                continue
+
+
+def test_the_stage_gets_only_finished_bytecode_and_goes_on_when_a_file_has_gone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    checkout = tmp_path / "checkout"
+    for package in ("autoscout", "tests"):
+        (checkout / package / "__pycache__").mkdir(parents=True)
+        (checkout / package / "module.py").write_text("VALUE = 1\n", encoding="utf-8")
+        # Finished bytecode, one file another worker renames away, and one still being written.
+        for name in ("module.cpython-313.pyc", "gone.cpython-313.pyc", "module.cpython-313.pyc.4242"):
+            (checkout / package / "__pycache__" / name).write_bytes(b"bytecode")
+    monkeypatch.setattr(sys.modules[__name__], "ROOT", checkout)
+    copy_file = shutil.copyfile
+
+    def renamed_away_while_copied(source: Any, destination: Any, **options: Any) -> Any:
+        if Path(source).name.startswith("gone."):
+            Path(source).unlink()
+        return copy_file(source, destination, **options)
+
+    monkeypatch.setattr(shutil, "copyfile", renamed_away_while_copied)
+
+    stage = _repository_without_run_logs(tmp_path / "repository")
+    assert sorted(path.name for path in (stage / "autoscout").iterdir()) == ["module.py"]
+    _with_the_repositorys_bytecode(stage)
+
+    for package in ("autoscout", "tests"):
+        assert [path.name for path in (stage / package / "__pycache__").iterdir()] == ["module.cpython-313.pyc"]
+
+
+def test_git_dependent_repository_tests_pass_inside_a_staged_copy(tmp_path: Path) -> None:
     """The staged full suite must not fail for a missing Git context (#404)."""
-    stage = stage_copy(ROOT)
+    stage = stage_copy(_repository_without_run_logs(tmp_path / "repository"))
+    _with_the_repositorys_bytecode(stage)
     try:
         result = subprocess.run(
             [sys.executable, "-m", "pytest", "-q", *GIT_DEPENDENT_NODE_IDS],

@@ -64,6 +64,8 @@ LOG_RESIDUE_DIR = Path("data") / "workflow-log-residue"
 LOG_RESIDUE_KEEP = 30
 # A Stage 0 failure records its probe in the run summary under this key.
 RUN_SUMMARY_NAME = "run-summary.json"
+# The subject of every commit that saves a weekly run's state; the night replay finds a night by it (#1359).
+STATE_UPDATE_COMMIT_SUBJECT = "auto-scout: weekly workflow state update"
 TOOLCHAIN_SUMMARY_KEY = "toolchain_preflight"
 # The prefix each set-aside file gets in the residue folder; one set shares a stamp.
 _RESIDUE_PREFIXES = {"workflow-log.json": "workflow-log", RUN_SUMMARY_NAME: "run-summary"}
@@ -234,6 +236,21 @@ _GIT_NO_PROMPT_ENVIRONMENT = {
 }
 # The reason a preflight, update or finalize reports for a command over its limit.
 GIT_TIMED_OUT = "git_timed_out"
+# Why finalize did not replay the run's commits after a rejected push (see
+# ``_catch_up_and_push``); the rejection itself is reported as Git's text.
+PUSH_REJECTED_REMOTE_CHANGED_STATE = "push_rejected_remote_changed_run_state"
+PUSH_REJECTED_CHECKOUT_NOT_CLEAN = "push_rejected_checkout_not_clean"
+PUSH_REJECTED_REPLAY_FAILED = "push_rejected_replay_failed"
+# The state files finalize publishes wherever they are, besides the run directory.
+_RUN_STATE_FILES = frozenset(
+    {
+        "candidate-history.json",
+        "excluded-candidate-history.json",
+        "candidate-visibility.json",
+        "source-proposals.json",
+        "editorial-taste-profile.json",
+    }
+)
 
 
 class GitTimedOut(Exception):
@@ -381,6 +398,14 @@ def _reports_git_timeout(method: Callable[..., dict[str, Any]]) -> Callable[...,
 def _git_lines(repo_path: Path, *args: str) -> list[str]:
     proc = _git(repo_path, *args)
     return proc.stdout.strip().splitlines() if proc.returncode == 0 else []
+
+
+def _git_z_paths(repo_path: Path, *args: str) -> list[str] | None:
+    """The NUL-separated paths a Git command prints (``-z``), or None when it fails."""
+    proc = _git(repo_path, *args)
+    if proc.returncode != 0:
+        return None
+    return [path for path in proc.stdout.split("\0") if path]
 
 
 def _git_status_paths(repo_path: Path) -> tuple[subprocess.CompletedProcess[str], list[str]]:
@@ -1189,13 +1214,7 @@ class GitRepositoryAdapter:
             clear_awaiting_publication(self._repo_path, output_dir)
             return {"status": "ok", "committed": False, "pushed": False}
 
-        known_files = {
-            "candidate-history.json",
-            "excluded-candidate-history.json",
-            "candidate-visibility.json",
-            "source-proposals.json",
-            "editorial-taste-profile.json",
-        }
+        known_files = _RUN_STATE_FILES
         output_dir_resolved = output_dir.resolve()
         # Candidate History is the single file or, one file per book, every
         # file under candidate-history/ (#1073); a removed book's file shows as
@@ -1229,8 +1248,7 @@ class GitRepositoryAdapter:
             if added.returncode != 0:
                 return {"status": "unsafe", "reason": "stage_failed", "detail": added.stderr.strip()}
 
-        commit_msg = "auto-scout: weekly workflow state update"
-        proc = _git(self._repo_path, "commit", "-m", commit_msg)
+        proc = _git(self._repo_path, "commit", "-m", STATE_UPDATE_COMMIT_SUBJECT)
         if proc.returncode != 0:
             return {"status": "unsafe", "reason": "commit_failed", "detail": proc.stderr.strip()}
 
@@ -1240,31 +1258,87 @@ class GitRepositoryAdapter:
         branch = str(preflight.get("branch", ""))
         try:
             push_proc = _git(self._repo_path, "push", self._remote, branch)
+            if push_proc.returncode != 0:
+                caught_up = self._catch_up_and_push(branch, output_dir_resolved, push_proc.stderr.strip())
+                if caught_up["status"] != "ok":
+                    return {**caught_up, "status": "push_failed", "committed": True, "pushed": False}
+                commit_hash = caught_up["commit_hash"]
         except GitTimedOut:
+            # A replay may have moved HEAD before the time ran out.
+            head = _git_lines(self._repo_path, "rev-parse", "HEAD")
             return {
                 "status": "push_failed",
                 "committed": True,
                 "pushed": False,
-                "commit_hash": commit_hash,
+                "commit_hash": head[0] if head else commit_hash,
                 "reason": GIT_TIMED_OUT,
-            }
-        if push_proc.returncode != 0:
-            return {
-                "status": "push_failed",
-                "committed": True,
-                "pushed": False,
-                "commit_hash": commit_hash,
-                "reason": push_proc.stderr.strip(),
             }
 
         # The run directory is published, carried leftovers included (#1161).
         clear_awaiting_publication(self._repo_path, output_dir)
-        return {
+        result: dict[str, Any] = {
             "status": "ok",
             "committed": True,
             "pushed": True,
             "commit_hash": commit_hash,
         }
+        if push_proc.returncode != 0:
+            result["caught_up"] = caught_up["caught_up"]
+        return result
+
+    def _catch_up_and_push(self, branch: str, output_dir: Path, rejection: str) -> dict[str, Any]:
+        """After a rejected push, replay the run's commits on the remote branch and push once more.
+
+        A commit merged on GitHub while the run worked (a pull request merged in
+        the day) makes the push non-fast-forward. When the remote's new commits
+        change no file the run publishes, nothing is lost by putting the run's
+        commits after them, so the run does that itself. Otherwise, or when
+        anything goes wrong, the checkout is left as it was and the rejection is
+        reported as before. Never a merge, a stash or a forced push.
+        """
+        remote_ref = f"{self._remote}/{branch}"
+
+        def refused(reason: str, detail: str = rejection) -> dict[str, Any]:
+            head = _git_lines(self._repo_path, "rev-parse", "HEAD")
+            return {"status": "refused", "reason": reason, "detail": detail, "commit_hash": head[0] if head else ""}
+
+        if _git(self._repo_path, "fetch", self._remote, branch).returncode != 0:
+            return refused(rejection)
+        remote_new = _git_lines(self._repo_path, "rev-list", "--count", f"HEAD..{remote_ref}")
+        if not remote_new or remote_new[0] == "0":
+            # Not behind the remote: the push failed for some other reason.
+            return refused(rejection)
+
+        remote_paths = _git_z_paths(self._repo_path, "diff", "--name-only", "-z", f"HEAD...{remote_ref}")
+        own_paths = _git_z_paths(self._repo_path, "diff", "--name-only", "-z", f"{remote_ref}...HEAD")
+        if remote_paths is None or own_paths is None:
+            return refused(rejection)
+        own = set(own_paths)
+        touched = [
+            f
+            for f in remote_paths
+            if f in own
+            or Path(f).name in _RUN_STATE_FILES
+            or is_candidate_history_path(f)
+            or _path_within(self._repo_path, f, output_dir)
+        ]
+        if touched:
+            return refused(PUSH_REJECTED_REMOTE_CHANGED_STATE, ", ".join(touched[:10]))
+
+        tracked_changes = _git(self._repo_path, "status", "--porcelain=v1", "--untracked-files=no")
+        if tracked_changes.returncode != 0 or tracked_changes.stdout.strip():
+            return refused(PUSH_REJECTED_CHECKOUT_NOT_CLEAN)
+
+        rebased = _git(self._repo_path, "rebase", "--no-autostash", remote_ref)
+        if rebased.returncode != 0:
+            _git(self._repo_path, "rebase", "--abort")
+            return refused(PUSH_REJECTED_REPLAY_FAILED, rebased.stderr.strip())
+
+        push_proc = _git(self._repo_path, "push", self._remote, branch)
+        if push_proc.returncode != 0:
+            return refused(push_proc.stderr.strip())
+        head = _git_lines(self._repo_path, "rev-parse", "HEAD")
+        return {"status": "ok", "commit_hash": head[0] if head else "", "caught_up": int(remote_new[0])}
 
     def check_prohibited(self, command: str) -> bool:
         for unsafe in NOT_SAFE_COMMANDS:

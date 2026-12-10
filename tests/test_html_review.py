@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from autoscout.html_review import _link
 from autoscout.html_review import build_html_review
+from autoscout.review_rendering import _render_neutral_row
 
 
 def _row(**overrides):
@@ -457,14 +458,14 @@ class BuildHtmlReviewTests:
         # The column headers should not include an Updated column.
         assert 'data-key="updated"' not in html
 
-    def test_sort_tie_break_uses_rendered_row_number_stably(self):
-        """Equal values tie-break on rendered row order."""
+    def test_sort_tie_break_uses_rendered_row_position_stably(self):
+        """Equal values tie-break on rendered row order, not on the book number (#1246)."""
         html = build_html_review(
             [_row()],
             _summary(),
         )
         assert "dataset.idKey" not in html
-        assert "parseFloat(a.dataset.num)" in html
+        assert "parseFloat(a.dataset.pos)" in html
 
     def test_numeric_columns_support_descending_sort(self):
         """Numeric compare() applies dir for descending sort on Priority/Signal/Editor."""
@@ -531,3 +532,125 @@ class LinkSchemeTests:
         assert 'href="/relative/path"' not in html
         assert "<script>alert(1)</script>" not in html
         assert '<a href="https://example.test/list"' in html
+
+
+def _translated_row(languages, **overrides):
+    """A row whose English title is a machine rendering of a book found on sources in *languages*."""
+    fields = {
+        "title": "Die Vermessung der Welt",
+        "english_title": "Measuring the World",
+        "english_title_type": "generated_rendering",
+        "english_title_provenance": {"kind": "generated_rendering", "research_sources": []},
+        "source_evidence": [{"language": language} for language in languages],
+    }
+    fields.update(overrides)
+    return _row(**fields)
+
+
+def _title_cell(html):
+    start = html.index('<span class="title-cell">')
+    return html[start : html.index('<span class="author c-author">', start)]
+
+
+class RowEnglishTitleTests:
+    """The row shows the English title of a book in a language the editor does not read (#1206)."""
+
+    def test_german_only_book_shows_its_english_title_under_the_title(self):
+        html = build_html_review([_translated_row(["de"])], _summary())
+        assert _title_cell(html) == (
+            '<span class="title-cell"><span class="title">Die Vermessung der Welt</span>'
+            '<span class="sub" title="machine translation">Measuring the World</span></span>'
+        )
+
+    def test_english_or_spanish_source_shows_no_second_line(self):
+        for language in ("en", "es", "EN", "Spanish"):
+            html = build_html_review([_translated_row([language])], _summary())
+            assert 'class="sub"' not in _title_cell(html), language
+
+    def test_dutch_and_english_sources_show_no_second_line(self):
+        html = build_html_review([_translated_row(["nl", "en"])], _summary())
+        assert 'class="sub"' not in _title_cell(html)
+
+    def test_no_english_title_shows_no_second_line(self):
+        html = build_html_review([_translated_row(["de"], english_title="")], _summary())
+        assert 'class="sub"' not in _title_cell(html)
+
+    def test_no_declared_source_language_shows_no_second_line(self):
+        for evidence in ([], [{"language": ""}], [{"language": None}], None):
+            html = build_html_review([_translated_row([], source_evidence=evidence)], _summary())
+            assert 'class="sub"' not in _title_cell(html), evidence
+
+    def test_english_title_repeating_the_row_title_shows_no_second_line(self):
+        row = _translated_row(["pl"], title="Solaris", english_title="Solaris")
+        html = build_html_review([row], _summary())
+        assert 'class="sub"' not in _title_cell(html)
+
+    def test_english_title_repeating_the_row_title_up_to_case_shows_no_second_line(self):
+        row = _translated_row(["pl"], title="Solaris", english_title="SOLARIS")
+        html = build_html_review([row], _summary())
+        assert 'class="sub"' not in _title_cell(html)
+
+    def test_a_shared_main_title_with_a_translated_subtitle_shows_the_english_title(self):
+        for title, english_title in (
+            ("2026: Hoe vond je zelf dat het ging?", "2026: How Do You Think It Went?"),
+            ("Power: Die 48 Gesetze der Macht", "Power: The 48 Laws of Power"),
+        ):
+            html = build_html_review([_translated_row(["nl"], title=title, english_title=english_title)], _summary())
+            assert f'<span class="sub" title="machine translation">{english_title}</span>' in _title_cell(html), title
+
+    def test_tooltip_names_the_kind_of_the_english_title(self):
+        published = _translated_row(
+            ["no"],
+            title="Is-slottet",
+            authors="Tarjei Vesaas",
+            primary_authors=["Tarjei Vesaas"],
+            english_title="The Ice Palace",
+            english_title_type="sourced_published",
+            english_title_provenance={
+                "kind": "sourced_published",
+                "research_sources": ["https://example.test/ice-palace"],
+                "mapping": {
+                    "original_title": "Is-slottet",
+                    "original_authors": ["Tarjei Vesaas"],
+                    "published_title": "The Ice Palace",
+                    "published_authors": ["Tarjei Vesaas"],
+                },
+            },
+        )
+        unverified = _translated_row(["no"], english_title="The Ice Palace", english_title_type="")
+        assert '<span class="sub" title="published title">The Ice Palace</span>' in build_html_review(
+            [published], _summary()
+        )
+        assert '<span class="sub" title="unverified">The Ice Palace</span>' in build_html_review(
+            [unverified], _summary()
+        )
+
+    def test_title_and_tooltip_are_escaped(self):
+        html = build_html_review([_translated_row(["de"], english_title='Tom & "Jerry" <1>')], _summary())
+        assert '<span class="sub" title="machine translation">Tom &amp; &quot;Jerry&quot; &lt;1&gt;</span>' in html
+
+    def test_a_row_without_the_line_keeps_its_markup(self):
+        # Deliberate tripwire: the title cell of a book in English, as it was before #1206.
+        html = build_html_review([_translated_row(["en"])], _summary())
+        assert _title_cell(html) == (
+            '<span class="title-cell"><span class="title">Die Vermessung der Welt</span></span>'
+        )
+
+    def test_a_null_english_title_from_the_renderer_shows_nothing(self):
+        candidate = {
+            "identity_key": "die vermessung der welt|daniel kehlmann",
+            "title": "Die Vermessung der Welt",
+            "primary_authors": ["Daniel Kehlmann"],
+            "english_title": None,
+            "source_evidence": [{"source_name": "Perlentaucher", "language": "de"}],
+        }
+        csv_row = {"Title": "", "Author": "", "Update delta": "new", "Signal count": "1", "Source": "Perlentaucher"}
+        html = build_html_review([_render_neutral_row(candidate, csv_row)], _summary())
+        card = html[html.index('<details class="cand') : html.index("</details>", html.index('<details class="cand'))]
+        assert 'class="sub"' not in _title_cell(html)
+        assert "Английское название" not in card
+        assert "None" not in card
+
+    def test_sorting_by_title_keeps_the_source_title(self):
+        html = build_html_review([_translated_row(["de"])], _summary())
+        assert 'data-title="die vermessung der welt"' in html

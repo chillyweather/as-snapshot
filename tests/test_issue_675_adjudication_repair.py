@@ -14,12 +14,13 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
+from adjudication_test_support import FakeTransport
 from adjudication_test_support import citation as _citation
-from adjudication_test_support import fetcher as _fetcher_for_pages
 from adjudication_test_support import page as _page
 from adjudication_test_support import response as _response
 from state_store_support import read_state
 from state_store_support import seed_state
+from virtual_pacing import fetcher_on_virtual_clock
 
 from autoscout.content_description import DESCRIPTION_FALLBACK
 from autoscout.content_description import apply_description_artifacts
@@ -199,11 +200,13 @@ def _canned(text_by_key: dict[str, str]) -> dict[str, dict[str, Any]]:
 
 def _fetcher() -> Any:
     subject = "A novel about memory, society and public life."
-    return _fetcher_for_pages(
-        {
-            canonicalize_url(PUBLISHER_URL): _page(title="Test Book", author="Test Author", subject=subject),
-            canonicalize_url(CATALOGUE_URL): _page(title="Test Book", author="Test Author", subject=subject),
-        }
+    return fetcher_on_virtual_clock(
+        FakeTransport(
+            {
+                canonicalize_url(PUBLISHER_URL): _page(title="Test Book", author="Test Author", subject=subject),
+                canonicalize_url(CATALOGUE_URL): _page(title="Test Book", author="Test Author", subject=subject),
+            }
+        )
     )
 
 

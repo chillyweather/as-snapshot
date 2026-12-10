@@ -7,11 +7,15 @@ from typing import Any
 
 from autoscout.autobiographical_context import AUTOBIOGRAPHICAL_SUBJECT_CONTEXT_REQUIREMENT
 from autoscout.autobiographical_context import NARRATIVE_CLASSIFICATIONS
+from autoscout.list_page_run import list_page_run_declared
+from autoscout.ranking_contributors import ranking_contributors_declared
 from autoscout.ranking_detail_route import RankingDetailRoute
 from autoscout.ranking_detail_route import ranking_detail_requested_fields
 from autoscout.ranking_freshness import ranking_undated_declared
 from autoscout.ranking_identity import ranking_identity_declared
 from autoscout.source_collectors.agent_model_input import model_bounded_page_data
+from autoscout.source_collectors.base import AUDIOBOOK_EVIDENCE_NOTE_EXAMPLE
+from autoscout.source_collectors.base import AUDIOBOOK_EVIDENCE_NOTE_RULE
 from autoscout.source_collectors.base import NON_ENGLISH_STRICT_CHART_SEARCH_TRANSLATION_RULE
 from autoscout.source_collectors.base import contract_family
 from autoscout.source_collectors.row_families import ROW_FAMILIES
@@ -19,6 +23,7 @@ from autoscout.source_collectors.row_families import row_family
 from autoscout.source_language import apply_english_helper_contract
 from autoscout.source_language import english_helper_authority_rules
 from autoscout.source_language import requires_english_helper_fields
+from autoscout.source_metadata import PAGE_CATEGORY_ALLOWLIST_FIELD
 from autoscout.source_metadata import declared_source_metadata
 
 # Stated so it matches ``evidence_url_verified`` exactly: that check accepts
@@ -26,7 +31,10 @@ from autoscout.source_metadata import declared_source_metadata
 # of the page's links. Asking for a plain verbatim substring would be stricter
 # than the collector and would tell extractors to drop grounded mentions --
 # every ranking-table mention cites the configured page, which is not
-# necessarily linked from its own markup.
+# necessarily linked from its own markup. On an Audible chart source only, the
+# check also accepts a chart row's product link without its known tracking
+# parameters (Issue #1065); the rule does not invite that, so a model keeps
+# copying the link as the page gives it.
 EVIDENCE_URL_GROUNDING_RULE = (
     "Every evidence_url must be either the configured source page URL, matched exactly, or a link "
     "that appears in the provided list-page HTML. For a ranking detail route it must be the exact "
@@ -186,7 +194,7 @@ def _audiobook_ranking(
             "Use the configured category URL as source_url and the book-level audiobook page URL as evidence_url (or item_url). Both must appear in the provided HTML.",
             "Do not invent numeric ranks, sales units, or chart positions. Bestselling ordering is implicit retailer popularity only.",
             'Use signal_strength "minor mention" - there is no measured top/sales placement.',
-            "Write a concise evidence note describing the source page evidence without claiming measured sales or numeric rank.",
+            AUDIOBOOK_EVIDENCE_NOTE_RULE,
         ]
     )
     # Extend mention shape with audiobook-specific required fields.
@@ -195,6 +203,7 @@ def _audiobook_ranking(
     mention_shape["publication_status"] = '"published" (never "forthcoming" or "coming soon")'
     mention_shape["source_url"] = "The configured category URL (not a book URL)"
     mention_shape["evidence_url"] = "Book-level audiobook page URL from the provided HTML"
+    mention_shape["evidence_note"] = AUDIOBOOK_EVIDENCE_NOTE_EXAMPLE
     mention_shape["signal_type"] = "audiobook ranking"
     mention_shape["signal_strength"] = "minor mention"
     _add_english_helpers(source, rules, mention_shape, required_fields)
@@ -270,6 +279,13 @@ def _ranking_table(
             note_rule,
         ]
     )
+    if source.get("ranking_row_selector") and ranking_contributors_declared(source):
+        # Issue #1277: the rows reach the extractor with the declarations already applied.
+        rules.append(
+            "The captured rows are ranking-row elements with the declared contributor roles and title suffixes "
+            "already applied. Return title exactly as the row's title element shows it, and primary_authors as "
+            "every name its author element shows, in order, where ' / ' separates two names."
+        )
     mention_shape.update(
         {
             "isbn": (
@@ -327,7 +343,9 @@ def _award_list(
     source: dict[str, Any], rules: list[str], mention_shape: dict[str, Any], required_fields: list[str]
 ) -> None:
     from autoscout.award_list import CATEGORY_LABEL_ELEMENT_FIELD
+    from autoscout.award_list import ROW_FIELDS_FIELD
     from autoscout.award_list import ROW_FORMAT_FIELD
+    from autoscout.award_list import ROWS_CONTAINER_FIELD
     from autoscout.award_list import TITLE_ELEMENT_FIELD
     from autoscout.award_list import YEAR_FIELD
     from autoscout.award_list import category_headings
@@ -357,12 +375,26 @@ def _award_list(
             f"Each row sets its title in one <{title_element}> element. The title is the text of that element "
             "without the separator that follows it, even when the title itself contains that separator."
         )
+    container = str(source.get(ROWS_CONTAINER_FIELD) or "").strip()
+    row_fields = source.get(ROW_FIELDS_FIELD)
     rules.extend(
         [
-            f"Extract only the rows listed under {heading_phrase} for the "
-            f"{source.get(YEAR_FIELD)} award. Rows under any other heading are not entries of this source.",
-            f"Each row is written as {str(source.get(ROW_FORMAT_FIELD, '')).strip()!r}. Take the title and the "
-            "primary authors from that row exactly as written; never complete them from outside knowledge.",
+            (
+                f"Extract only the rows inside the page's {container!r} element for the {source.get(YEAR_FIELD)} "
+                "award. Rows outside that element are not entries of this source."
+                if container
+                else f"Extract only the rows listed under {heading_phrase} for the "
+                f"{source.get(YEAR_FIELD)} award. Rows under any other heading are not entries of this source."
+            ),
+            (
+                f"Each row states its title in its {str(row_fields.get('title', '')).strip()!r} element and its "
+                f"authors in its {str(row_fields.get('author', '')).strip()!r} element. Take the title and the "
+                "primary authors from those elements exactly as written; text outside them, such as a series "
+                "name, is part of neither. Never complete them from outside knowledge."
+                if isinstance(row_fields, dict) and row_fields
+                else f"Each row is written as {str(source.get(ROW_FORMAT_FIELD, '')).strip()!r}. Take the title and "
+                "the primary authors from that row exactly as written; never complete them from outside knowledge."
+            ),
             "Return every author the row names, in row order, each as one complete name in primary_authors. "
             "Names are separated by a comma, semicolon, slash, ampersand, or the configured "
             "award_author_conjunction word. A partial author list or a shortened name is not grounded.",
@@ -433,6 +465,14 @@ def _exact_book_list(
         rules.append(
             f"Extract only the linked entries inside the page section headed {entry_section_heading!r}. "
             "Books linked in any other section of the page are not entries of this source."
+        )
+    if list_page_run_declared(source):
+        # Issue #1306: each extraction input holds one page of the run.
+        rules.append(
+            "This list spans several numbered pages of the configured URL, and each extraction input holds one "
+            "of them; its source_page is that page's own URL. Extract every linked book of the page you are "
+            f"given. On every page, set source_url to the configured source URL {str(source.get('url', ''))!r}, "
+            "and set evidence_url to the book's own link on that page."
         )
     mention_shape["candidate_category"] = eligible_category
     mention_shape["source_url"] = "The configured source page"
@@ -526,6 +566,13 @@ def extraction_contract(
         EXTRACTION_COMPLETENESS_RULE,
         EXTRACTION_EMPTY_RESULT_RULE,
     ]
+    if PAGE_CATEGORY_ALLOWLIST_FIELD in source:
+        # Asked for here and checked against the captured page by code (Issue #1205).
+        headings = ", ".join(f"'{heading}'" for heading in source[PAGE_CATEGORY_ALLOWLIST_FIELD])
+        rules.append(
+            f"Return only the books the page lists under these category headings: {headings}. "
+            "Set candidate_category to that heading."
+        )
     if source.get("headline_card_titles"):
         rules.append(
             "Use the book title named on the card, never its article headline; drop round-ups and cards without a specific book."

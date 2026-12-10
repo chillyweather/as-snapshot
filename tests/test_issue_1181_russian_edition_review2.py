@@ -114,7 +114,8 @@ def test_command_refuses_when_a_weekly_run_starts_during_the_lookups(tmp_path, c
     monkeypatch.setattr(
         "autoscout.russian_edition_completion.CodexSameWorkMatcher", lambda: FakeMatcher({CLEAR: "Атомные привычки"})
     )
-    monkeypatch.setattr("autoscout.russian_edition_completion.time.sleep", lambda seconds: None)
+    monkeypatch.setattr("autoscout.russian_edition_completion.CodexAuthorSpellingProposer", lambda: None)
+    monkeypatch.setattr("time.sleep", lambda seconds: None)
     before = state_snapshot(state_dir)
     arguments = ["complete-russian-editions", "--state-dir", str(state_dir), "--output-dir", str(output_dir)]
 

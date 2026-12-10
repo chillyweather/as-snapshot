@@ -26,11 +26,14 @@ autoscout = "autoscout.__main__:main"
 
 [project.optional-dependencies]
 pw = ["pypdf==6.21.4"]
+# The web tape of a Run Tape (ADR 0027): only autoscout.web_tape imports it, lazily.
+tape = ["vcrpy==9.4.2"]
 dev = [
     "pytest==8.4.2",
     "pytest-xdist==3.8.0",
     "ruff==0.11.13",
     "mypy==1.20.2",
+    "hypothesis==6.170.15",
 ]
 
 [tool.hatch.build.targets.wheel]

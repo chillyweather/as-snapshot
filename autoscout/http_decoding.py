@@ -28,13 +28,34 @@ class BoundedHttpBody:
     truncated: bool = False
     decode_failure: str = ""
     compressed: bool = False
+    # The bytes received, before any decompression, so a caller can hold them to a declared Content-Length.
+    raw_byte_count: int = 0
     # The caller's deadline passed while the body was being read, or had passed
     # by the time it arrived.  Nothing was decoded: an overdue body is not
     # evidence, and the caller fails its source closed instead of publishing it.
     timed_out: bool = False
+    # A compressed body that ended before its stream did fails to decode and
+    # keeps no ``text``; what it decoded to so far is kept here, for a caller
+    # that checks it for a refusal and never reads it as a page.
+    recovered_text: str = ""
 
 
-def _charset(response: Any) -> str:
+def _text_codec(name: str) -> str | None:
+    """*name* when it names a text codec Python knows, else ``None``.
+
+    The name comes from the response's own header, so anything may arrive: an
+    unknown name, a bytes-to-bytes codec such as ``base64``, or a name Python
+    cannot even look up.  Both decoders then read the body as UTF-8 with
+    replacement rather than fail.
+    """
+    try:
+        info = codecs.lookup(name)
+    except (LookupError, ValueError):
+        return None
+    return name if getattr(info, "_is_text_encoding", True) else None
+
+
+def _declared_charset(response: Any) -> str:
     headers = getattr(response, "headers", None)
     if headers is None:
         return "utf-8"
@@ -51,6 +72,10 @@ def _charset(response: Any) -> str:
         if separator and name.strip().casefold() == "charset":
             return value.strip().strip('"') or "utf-8"
     return "utf-8"
+
+
+def _charset(response: Any) -> str:
+    return _text_codec(_declared_charset(response)) or "utf-8"
 
 
 def _content_encoding(response: Any) -> str:
@@ -102,6 +127,14 @@ def _decode_compressed(encoded: bytes, encoding: str, limit: int) -> tuple[bytes
     if len(decoded) > limit:
         return decoded[:limit], True, ""
     return decoded, False, ""
+
+
+def _recovered_text(decoded: bytes, limit: int, charset: str) -> str:
+    """The text of what an incomplete compressed body decoded to before it ended; empty when nothing did."""
+    try:
+        return _bounded_text(decoded, limit, charset)[0]
+    except UnicodeError:
+        return ""
 
 
 def _narrow_socket_timeout(response: Any, seconds: float) -> None:
@@ -194,13 +227,18 @@ def decode_bounded_http_body(
     if isinstance(raw, str):
         encoded = raw.encode("utf-8", errors="replace")
         charset = "utf-8"
+        charset_fallback = False
         compressed = False
         raw_truncated = len(encoded) > max_bytes
         decoded = encoded[:max_bytes]
         failure = ""
+        raw_byte_count = len(encoded)
     else:
         encoded = bytes(raw)
-        charset = _charset(response)
+        raw_byte_count = len(encoded)
+        declared_codec = _text_codec(_declared_charset(response))
+        charset = declared_codec or "utf-8"
+        charset_fallback = declared_codec is None
         encoding = _content_encoding(response)
         if not encoding and encoded.startswith(b"\x1f\x8b"):
             encoding = "gzip"
@@ -218,13 +256,27 @@ def decode_bounded_http_body(
             truncated=True if raw_truncated or compressed else False,
             decode_failure=failure,
             compressed=compressed,
+            raw_byte_count=raw_byte_count,
+            recovered_text=_recovered_text(decoded, max_bytes, charset),
         )
-    text, byte_count, text_truncated = _bounded_text(decoded, max_bytes, charset)
+    try:
+        text, byte_count, text_truncated = _bounded_text(decoded, max_bytes, charset)
+    except UnicodeError as exc:
+        # As in stream_http_text: a codec that refuses errors="replace" (idna) fails cleanly.
+        return BoundedHttpBody(
+            truncated=True,
+            decode_failure=f"undecodable text: {exc}",
+            compressed=compressed,
+            raw_byte_count=raw_byte_count,
+        )
     return BoundedHttpBody(
         text=text,
         byte_count=byte_count,
-        truncated=raw_truncated or (text_truncated and compressed),
+        # Read as UTF-8 in place of an unusable charset, a body that fits in bytes
+        # can still outgrow the bound in text; that clipped page is not complete.
+        truncated=raw_truncated or (text_truncated and (compressed or charset_fallback)),
         compressed=compressed,
+        raw_byte_count=raw_byte_count,
     )
 
 
@@ -248,10 +300,7 @@ class _TextSink:
     """Decoded text handed on to the caller, held to the ceiling in UTF-8 bytes."""
 
     def __init__(self, charset: str, ceiling: int, consume: Callable[[str], None]) -> None:
-        try:
-            self.decoder = codecs.getincrementaldecoder(charset)(errors="replace")
-        except LookupError:
-            self.decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+        self.decoder = codecs.getincrementaldecoder(charset)(errors="replace")
         self.ceiling = ceiling
         self.consume = consume
         self.byte_count = 0

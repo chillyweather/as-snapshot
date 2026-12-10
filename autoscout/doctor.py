@@ -3,7 +3,9 @@
 Provides a stable, typed diagnostic report that tells the editor *why*
 AutoScout is blocked or what safe next action is available — without
 writing any files, removing locks, fetching/pulling/committing/pushing,
-accessing the network, or invoking any model.
+accessing the network, or invoking any model. The one exception is the
+informational Housedb access check (#1238): when Housedb is configured, the
+``doctor`` command sends one read-only GET to it with a short timeout.
 
 All editor-facing strings are Russian and follow the clean editor-output
 contract (no secrets, no absolute local paths, no raw Git directives, no
@@ -27,6 +29,13 @@ from datetime import date
 from pathlib import Path
 from typing import Any
 
+from autoscout.codex_model_pin import ADJUDICATION_PIN_KEY
+from autoscout.codex_model_pin import CODEX_CLI_BACKEND
+from autoscout.codex_model_pin import OPENCODE_CLI_BACKEND
+from autoscout.codex_model_pin import PIN_FILE_NAME
+from autoscout.codex_model_pin import CodexModelPin
+from autoscout.codex_model_pin import ModelPinError
+from autoscout.codex_model_pin import load_stage_model_pins
 from autoscout.doctor_state_store import finding_for
 from autoscout.doctor_state_store import inspection_facts
 from autoscout.doctor_state_store import look_at_state_store
@@ -35,18 +44,25 @@ from autoscout.git_envelope import CANONICAL_BRANCH
 from autoscout.git_envelope import CANONICAL_REMOTE_URL
 from autoscout.git_envelope import GUARD_STALE_SECONDS
 from autoscout.git_envelope import resolve_repo_root
+from autoscout.host_policy import HOST_POLICY_INVALID
+from autoscout.host_policy import POLICY_FILE_NAME
 from autoscout.late_failure_leftovers import LATE_FAILURE_LEFTOVERS_STAGE
 from autoscout.late_failure_leftovers import LeftoverScope
 from autoscout.late_failure_leftovers import leftover_scope
 from autoscout.model_client import exec_help_command
+from autoscout.model_client import opencode_cli_binary
 from autoscout.progress_snapshot import PROGRESS_SNAPSHOT_FILE
 from autoscout.progress_snapshot import snapshot_stale_after_seconds
 from autoscout.progress_snapshot import summarize_snapshot_rows
 from autoscout.russian_workflow import snapshot_progress_line
 from autoscout.source_failure_streaks import broken_entries
 from autoscout.source_failure_streaks import needs_attention
+from autoscout.source_failure_streaks import newly_left_out
 from autoscout.source_failure_streaks import run_view
 from autoscout.source_failure_streaks import view_lines_ru
+from autoscout.toolchain_preflight import CODEX_MODEL_PIN_INVALID
+from autoscout.toolchain_preflight import OPENCODE_CLI_MISSING
+from autoscout.toolchain_preflight import check_host_policy
 from autoscout.weekly_progress import KIRKUS_PROGRESS_SNAPSHOT_FILE
 from autoscout.weekly_report import WeeklyReportStore
 
@@ -224,6 +240,31 @@ def _codex_compat_probe(timeout_seconds: float = 5.0) -> dict[str, Any]:
     return {"codex_compatible": True}
 
 
+def _opencode_cli_fact(pins: dict[str, CodexModelPin], find_binary: Callable[[], str | None]) -> dict[str, Any] | None:
+    """The fact that adjudication's OpenCode CLI is missing; ``None`` when it is found or not needed.
+
+    Only looks for the binary and never runs it. Informational, as in Stage 0:
+    a run without the binary loses adjudication alone, so this never blocks.
+    """
+    if pins[ADJUDICATION_PIN_KEY].backend != OPENCODE_CLI_BACKEND:
+        return None
+    try:
+        found = find_binary() is not None
+    except OSError:
+        found = False
+    if found:
+        return None
+    return {"status": "missing", "reason_code": OPENCODE_CLI_MISSING, "role": ADJUDICATION_PIN_KEY}
+
+
+def opencode_cli_line() -> str:
+    """One Russian line on the missing OpenCode CLI (#1245)."""
+    return (
+        "Программа OpenCode не найдена: дополнительная проверка описаний через интернет не будет выполнена. "
+        "Остальному поиску это не мешает."
+    )
+
+
 def _is_weekly_review_present(output_dir: Path) -> bool:
     store = WeeklyReportStore(output_dir)
     return not store.transaction_in_progress() and store.path("weekly-review.html").is_file()
@@ -248,12 +289,25 @@ class DoctorSeams:
     # does. Separate from codex_probe because availability and compatibility
     # are distinct diagnoses (#317).
     codex_compat_probe: Callable[[], dict[str, Any]] | None = None
+    # The model pins a resumed run would use, by role (#1245): the dict
+    # load_stage_model_pins returns, or ModelPinError. They decide which
+    # tools a resume needs.
+    model_pins: Callable[[], dict[str, CodexModelPin]] | None = None
+    # Finds the OpenCode CLI without running it, as opencode_cli_binary does.
+    opencode_binary: Callable[[], str | None] | None = None
     guard_status: Callable[[], dict[str, Any]] | None = None
     # Expected repository envelope for the default inspector. Defaults to the
     # canonical branch/remote so a checkout pointing elsewhere is not
     # diagnosed as safe; tests that build a temporary remote override it.
     expected_branch: str = CANONICAL_BRANCH
     expected_remote_url: str | None = CANONICAL_REMOTE_URL
+    # Housedb access check (#1238): returns the doctor's Housedb fact, or ``None``
+    # when Housedb is not configured. ``None`` here means no check at all: only
+    # the read-only ``doctor`` command binds ``housedb_doctor_check``, so repairs
+    # and recovery, which also diagnose, never reach the network for it.
+    housedb_check: Callable[[], dict[str, Any] | None] | None = None
+    # Where the Ourhouse tunnel's interface is looked up (#1239); ``None`` means ``/sys/class/net``.
+    housedb_tunnel_net_dir: Path | None = None
 
 
 def _default_repo_inspect(
@@ -320,12 +374,34 @@ def render_russian(report: DoctorReport) -> str:
     if isinstance(leftovers, dict) and not report.facts.get("late_failure_leftovers_in_verdict"):
         lines.append(late_failure_leftovers_line(leftovers))
 
+    if isinstance(report.facts.get("opencode_cli"), dict):
+        lines.append(opencode_cli_line())
+
     pm_status = report.facts.get("pm_deals")
     if isinstance(pm_status, dict):
         lines.append(pm_status_line(pm_status))
     pw_status = report.facts.get("pw_issue")
     if isinstance(pw_status, dict):
         lines.append(pw_status_line(pw_status))
+    amazon_lists = report.facts.get("amazon_lists")
+    if isinstance(amazon_lists, dict):
+        from autoscout.amazon_list_reporting import doctor_lines as amazon_lines
+
+        lines.extend(amazon_lines(amazon_lists))
+    housedb = report.facts.get("housedb")
+    if isinstance(housedb, dict):
+        from autoscout.housedb_check import doctor_line as housedb_line
+
+        lines.append(housedb_line(housedb))
+    housedb_requests = report.facts.get("housedb_rights_requests")
+    if isinstance(housedb_requests, dict):
+        from autoscout.housedb_rights_cache import stale_cache_line
+
+        lines.append(stale_cache_line(housedb_requests))
+    if isinstance(report.facts.get("housedb_tunnel"), dict):
+        from autoscout.housedb_tunnel import left_up_line
+
+        lines.append(left_up_line(report.facts["housedb_tunnel"]))
 
     russian_edition = report.facts.get("russian_edition")
     if isinstance(russian_edition, dict) and russian_edition.get("line"):
@@ -386,12 +462,18 @@ def diagnose(
 
     Whatever the diagnosis, the report also carries the last PM deals pass
     (issue #946) when PM is configured beside *config_path*: its attempt and
-    result, read from their files without taking the pass lock.
+    result, read from their files without taking the pass lock. It also
+    carries the Amazon lists (#1324) when their configuration lies beside
+    *config_path*: the last pass and each configured list, from the history
+    opened read-only, or that this machine has no history.
     """
     notes: dict[str, Any] = {}
     report = _diagnose(config_path, output_dir, state_dir, seams=seams, notes=notes)
     report = _with_state_store(report, config_path, state_dir)
     _add_late_failure_leftovers(report, output_dir, notes.get("late_failure_leftovers"))
+    if notes.get("opencode_cli") is not None:
+        # Advisory (#1245): added after the diagnosis is settled.
+        report.facts["opencode_cli"] = notes["opencode_cli"]
     from autoscout.pm_precollection import last_pass_status
 
     pm_status = last_pass_status(config_path)
@@ -432,7 +514,165 @@ def diagnose(
                     review_available=report.review_available,
                     results_saved=report.results_saved,
                 )
+    _add_amazon_lists(report, config_path)
+    _add_housedb(report, seams)
+    _add_housedb_rights_cache(report, seams)
+    if report.diagnosis is not DiagnosisClass.RUN_IN_PROGRESS:
+        _add_housedb_tunnel(report, seams)
     return report
+
+
+def housedb_doctor_check(deadline_seconds: float | None = None, net_dir: Path | None = None) -> dict[str, Any] | None:
+    """The Housedb fact for the doctor; ``None`` (and no network) when Housedb is not configured.
+
+    The whole inspection, reading the configuration included, runs under one
+    total deadline (``DOCTOR_DEADLINE_SECONDS``, #1238); past it the fact is a
+    timeout. When the configuration names a tunnel interface that is down,
+    there is no live check (#1240): since #1239 the tunnel is up only during
+    the run's windows, so the fact says that, with the date of the last pull
+    of the rights requests.
+    """
+    import threading
+
+    from autoscout.housedb_check import DOCTOR_DEADLINE_SECONDS
+
+    deadline = DOCTOR_DEADLINE_SECONDS if deadline_seconds is None else deadline_seconds
+    outcome: list[dict[str, Any] | None] = []
+
+    def inspect() -> None:
+        try:
+            outcome.append(_housedb_doctor_fact(deadline, net_dir))
+        except Exception:
+            outcome.append({"status": "failed", "reason_code": "unexpected_error"})
+
+    worker = threading.Thread(target=inspect, name="housedb-doctor-check", daemon=True)
+    worker.start()
+    worker.join(deadline)
+    if not outcome:
+        return {"status": "failed", "reason_code": "timeout", "route_verified": False}
+    return outcome[0]
+
+
+def _housedb_doctor_fact(deadline_seconds: float, net_dir: Path | None) -> dict[str, Any] | None:
+    """The doctor's Housedb fact without a deadline of its own: :func:`housedb_doctor_check` bounds it."""
+    from autoscout import housedb_client
+    from autoscout.housedb_check import DOCTOR_TIMEOUT_SECONDS
+    from autoscout.housedb_check import check_access
+    from autoscout.housedb_check import doctor_fact
+    from autoscout.housedb_check import window_only_fact
+    from autoscout.housedb_tunnel import SYS_CLASS_NET
+    from autoscout.housedb_tunnel import interface_is_up
+
+    if not housedb_client.is_configured():
+        return None
+    try:
+        config: housedb_client.HousedbConfig | None = housedb_client.load_config()
+    except housedb_client.HousedbError:
+        # Not configured or malformed: the access check names it, as before.
+        config = None
+    if (
+        config is not None
+        and config.interface is not None
+        and not interface_is_up(config.interface, net_dir or SYS_CLASS_NET)
+    ):
+        return window_only_fact(_last_pull_date())
+    return doctor_fact(
+        check_access(
+            config=config,
+            connect_timeout=DOCTOR_TIMEOUT_SECONDS,
+            read_timeout=DOCTOR_TIMEOUT_SECONDS,
+            deadline_seconds=deadline_seconds,
+        )
+    )
+
+
+def _add_housedb(report: DoctorReport, seams: DoctorSeams | None) -> None:
+    """Add the Housedb fact (#1238). Informational: it never changes the diagnosis, verdict or action."""
+    check = None if seams is None else seams.housedb_check
+    if check is None:
+        return
+    try:
+        fact = check()
+    except Exception:
+        fact = {"status": "failed", "reason_code": "unexpected_error"}
+    if fact is not None:
+        report.facts["housedb"] = fact
+
+
+def _add_amazon_lists(report: DoctorReport, config_path: Path) -> None:
+    """Add the Amazon list fact (#1324): the last pass and each list. Read-only and informational: never the verdict.
+
+    Only where the list configuration lies beside *config_path*, as the
+    checkout's ``configs/`` holds it. A machine without a history file never
+    ran a pass; that is named, not a finding.
+    """
+    from autoscout.amazon_list_history import history_path
+    from autoscout.amazon_list_reporting import doctor_fact
+    from autoscout.amazon_list_stage import CONFIG_RELATIVE_PATH
+
+    config = config_path.parent / CONFIG_RELATIVE_PATH.name
+    try:
+        if config.is_file():
+            report.facts["amazon_lists"] = doctor_fact(history_file=history_path(), config_file=config)
+    except Exception:
+        return
+
+
+def _add_housedb_rights_cache(report: DoctorReport, seams: DoctorSeams | None) -> None:
+    """Add the stale rights-request cache fact (#1241). Offline and informational: never a change of the verdict."""
+    from autoscout.housedb_rights_cache import stale_cache_fact
+
+    today = (seams or DoctorSeams()).today()
+    try:
+        fact = stale_cache_fact(today)
+    except Exception:
+        return
+    if fact is not None:
+        report.facts["housedb_rights_requests"] = fact
+
+
+def _configured_interface() -> str | None:
+    """The configured Housedb interface, read offline; ``None`` when Housedb's configuration cannot be read."""
+    from autoscout.housedb_client import HousedbError
+    from autoscout.housedb_client import load_config
+
+    try:
+        return load_config().interface
+    except HousedbError:
+        return None
+
+
+def _last_pull_date() -> str | None:
+    """The day of the rights-request cache's last pull, read offline; ``None`` without a readable cache."""
+    from autoscout.housedb_rights_cache import cache_path
+    from autoscout.housedb_rights_cache import location_refused
+    from autoscout.housedb_rights_cache import pulled_at
+    from autoscout.housedb_rights_cache import read_cache
+
+    try:
+        target = cache_path()
+        cache = None if location_refused(target) else read_cache(target)[0]
+    except Exception:
+        return None
+    stamp = None if cache is None else pulled_at(cache)
+    return None if stamp is None else stamp.date().isoformat()
+
+
+def _add_housedb_tunnel(report: DoctorReport, seams: DoctorSeams | None) -> None:
+    """Add the fact of a tunnel an interrupted run left up (#1239). Offline and informational: never the verdict."""
+    from autoscout.housedb_rights_cache import cache_path
+    from autoscout.housedb_rights_cache import location_refused
+    from autoscout.housedb_tunnel import SYS_CLASS_NET
+    from autoscout.housedb_tunnel import left_up_fact
+
+    net_dir = (seams or DoctorSeams()).housedb_tunnel_net_dir or SYS_CLASS_NET
+    try:
+        target = cache_path()
+        fact = None if location_refused(target) else left_up_fact(target.parent, net_dir, _configured_interface())
+    except Exception:
+        return
+    if fact is not None:
+        report.facts["housedb_tunnel"] = fact
 
 
 def _ran_on_earlier_code(output_dir: Path) -> dict[str, Any] | None:
@@ -609,6 +849,10 @@ def pm_status_line(status: dict[str, Any]) -> str:
         )
     elif attempt is not None:
         line += " Результата сбора PM нет."
+    awaiting = status.get("messages_awaiting_retry")
+    if type(awaiting) is int and awaiting > 0:
+        # Counts only (#1227): the unreadable emails are read again on the next passes.
+        line += f" Писем PM ждут повторного чтения: {awaiting}."
     return line
 
 
@@ -621,6 +865,8 @@ _PW_REASONS_RU = {
     "pw_declaration_invalid": "ошибка в описании источника PW",
     "pw_subscriber_link_rejected": "подписка не открыла выпуск (подтвердите аккаунт в цифровой библиотеке PW)",
     "pw_download_failed": "выпуск не скачался",
+    "pw_not_run_server": "выпуски PW скачиваются только на сервере поиска; с этого компьютера ничего не отправлено",
+    "pw_web_door_refused": "запрос к PW отклонён правилами доступа к сайтам (Host Policy); подтверждать аккаунт PW не нужно",
     "pw_pdf_too_large": "файл выпуска больше допустимого",
     "pw_pdf_parse_failed": "файл выпуска не читается",
     "pw_page_unreadable": "страница с рецензиями не читается",
@@ -750,7 +996,43 @@ def _diagnose(
     # ── Precedence (b): Tool incompatibility ──────────────────────────────
     needs_resume = evidence.needs_resume
 
+    needs_codex = False
     if needs_resume:
+        # A resume needs the tools its pins run on, and no others (#1245).
+        # Stage 0 refuses a pin it cannot read, so the doctor does too.
+        try:
+            pins = (s.model_pins or load_stage_model_pins)()
+        except ModelPinError:
+            # With nothing to resume, a possible credential leak (4a) is the graver finding.
+            leak = None if is_resumable else _credential_leak_report(_output_dir, log)
+            if leak is not None:
+                return leak
+            return _unusable_pin_report(
+                verdict=(
+                    f"AutoScout не может продолжить — файл с настройками моделей {PIN_FILE_NAME} "
+                    "отсутствует или содержит ошибку."
+                ),
+                facts=_merge_guard_facts({}, guard_facts),
+                review_available=False,
+            )
+        # Stage 0 refuses a Host Policy that does not validate (#1388), so the doctor does too.
+        if check_host_policy() is not None:
+            leak = None if is_resumable else _credential_leak_report(_output_dir, log)
+            if leak is not None:
+                return leak
+            return _unusable_host_policy_report(
+                verdict=(
+                    f"AutoScout не может продолжить — файл с правилами обращения к сайтам {POLICY_FILE_NAME} "
+                    "отсутствует или содержит ошибку."
+                ),
+                facts=_merge_guard_facts({}, guard_facts),
+                review_available=False,
+            )
+        needs_codex = any(pin.backend == CODEX_CLI_BACKEND for pin in pins.values())
+        if notes is not None:
+            notes["opencode_cli"] = _opencode_cli_fact(pins, s.opencode_binary or opencode_cli_binary)
+
+    if needs_codex:
         codex = (s.codex_probe or _codex_probe)()
         if codex.get("codex_available"):
             # Available but possibly too old to accept the required flags.
@@ -816,10 +1098,43 @@ def _diagnose(
     # ── Precedence (d): Persistence failure ───────────────────────────────
     if persistence_failed and has_completed_outcome:
         review_available = _is_weekly_review_present(_output_dir)
+        facts: dict[str, Any] = {
+            # Recovery must know whether the operation identity is still
+            # valid: resuming a stale operation would recapture sources
+            # (#319 forbids resuming a stale or mismatched operation).
+            "is_current_operation": is_current,
+            "operation_date": evidence.operation_date,
+            "log_stages": [e.get("stage") for e in log],
+            "finalize_status": list(evidence.repository_finalize_statuses),
+            "guard": guard_facts if guard_facts else {},
+        }
         # A retry is only offerable while the operation is still current;
         # for a stale operation the single safe action is escalation, so the
         # verdict must not invite a repeat that recovery will refuse.
         if is_current:
+            # The retry is a weekly run, which Stage 0 refuses without usable pins (#1245).
+            try:
+                (s.model_pins or load_stage_model_pins)()
+            except ModelPinError:
+                return _unusable_pin_report(
+                    verdict=(
+                        "Результаты поиска готовы, но не удалось сохранить их в репозиторий. "
+                        f"Повторить сохранение пока нельзя — файл с настройками моделей {PIN_FILE_NAME} "
+                        "отсутствует или содержит ошибку. Данные не потеряны — диагностика сохранена."
+                    ),
+                    facts=facts,
+                    review_available=review_available,
+                )
+            if check_host_policy() is not None:
+                return _unusable_host_policy_report(
+                    verdict=(
+                        "Результаты поиска готовы, но не удалось сохранить их в репозиторий. "
+                        f"Повторить сохранение пока нельзя — файл с правилами обращения к сайтам {POLICY_FILE_NAME} "
+                        "отсутствует или содержит ошибку. Данные не потеряны — диагностика сохранена."
+                    ),
+                    facts=facts,
+                    review_available=review_available,
+                )
             persistence_action = "Проверьте состояние репозитория и повторите сохранение."
             persistence_question = "Попробовать сохранить результаты ещё раз?"
         else:
@@ -833,16 +1148,7 @@ def _diagnose(
             ),
             recommended_action=persistence_action,
             editor_question=persistence_question,
-            facts={
-                # Recovery must know whether the operation identity is still
-                # valid: resuming a stale operation would recapture sources
-                # (#319 forbids resuming a stale or mismatched operation).
-                "is_current_operation": is_current,
-                "operation_date": evidence.operation_date,
-                "log_stages": [e.get("stage") for e in log],
-                "finalize_status": list(evidence.repository_finalize_statuses),
-                "guard": guard_facts if guard_facts else {},
-            },
+            facts=facts,
             review_available=review_available,
             results_saved=False,
         )
@@ -896,18 +1202,9 @@ def _diagnose(
     # ── 4a: Incomplete run without completed outcome ──────────────────────
     if has_any_work_done and not has_completed_outcome:
         # Secret scan first — credential patterns block everything.
-        flagged = _secret_scan_flagged(_output_dir)
-        if flagged:
-            return DoctorReport(
-                diagnosis=DiagnosisClass.ARTIFACT_FAILURE,
-                verdict=(
-                    "Обнаружена проблема в артефактах поиска — возможна утечка учётных данных. "
-                    "Дальнейшая работа заблокирована."
-                ),
-                recommended_action="Свяжитесь с Димой для безопасной очистки артефактов.",
-                editor_question="Связаться с Димой для диагностики?",
-                facts={"flagged_artifacts": flagged, "log_stages": [e.get("stage") for e in log]},
-            )
+        leak = _credential_leak_report(_output_dir, log)
+        if leak is not None:
+            return leak
 
         failed_stage = evidence.failed_stage
         # Capture/codex failures → source-failure (recoverable, re-run).
@@ -980,6 +1277,51 @@ def _diagnose(
 
 
 # ── Internal helpers ──────────────────────────────────────────────────────
+
+
+def _unusable_pin_report(*, verdict: str, facts: dict[str, Any], review_available: bool) -> DoctorReport:
+    """The verdict when a weekly run is needed and its model pin file cannot be used (#1245).
+
+    The loader's error text can carry a local path, so only the file's name is reported.
+    """
+    return DoctorReport(
+        diagnosis=DiagnosisClass.TOOL_INCOMPATIBLE,
+        verdict=verdict,
+        recommended_action=f"Свяжитесь с Димой, чтобы исправить файл {PIN_FILE_NAME}.",
+        editor_question="Связаться с Димой для исправления файла с настройками моделей?",
+        facts={"error": CODEX_MODEL_PIN_INVALID, "pin_file": PIN_FILE_NAME, **facts},
+        review_available=review_available,
+        results_saved=False,
+    )
+
+
+def _unusable_host_policy_report(*, verdict: str, facts: dict[str, Any], review_available: bool) -> DoctorReport:
+    """The verdict when a weekly run is needed and the Host Policy file cannot be used (#1388)."""
+    return DoctorReport(
+        diagnosis=DiagnosisClass.TOOL_INCOMPATIBLE,
+        verdict=verdict,
+        recommended_action=f"Свяжитесь с Димой, чтобы исправить файл {POLICY_FILE_NAME}.",
+        editor_question="Связаться с Димой для исправления файла с правилами обращения к сайтам?",
+        facts={"error": HOST_POLICY_INVALID, "policy_file": POLICY_FILE_NAME, **facts},
+        review_available=review_available,
+        results_saved=False,
+    )
+
+
+def _credential_leak_report(output_dir: Path, log: list[dict[str, Any]]) -> DoctorReport | None:
+    """The verdict when run artifacts contain credential patterns; ``None`` when they are clean."""
+    flagged = _secret_scan_flagged(output_dir)
+    if not flagged:
+        return None
+    return DoctorReport(
+        diagnosis=DiagnosisClass.ARTIFACT_FAILURE,
+        verdict=(
+            "Обнаружена проблема в артефактах поиска — возможна утечка учётных данных. Дальнейшая работа заблокирована."
+        ),
+        recommended_action="Свяжитесь с Димой для безопасной очистки артефактов.",
+        editor_question="Связаться с Димой для диагностики?",
+        facts={"flagged_artifacts": flagged, "log_stages": [e.get("stage") for e in log]},
+    )
 
 
 def _unsaved_results_report(pending: dict[str, Any]) -> DoctorReport:
@@ -1441,9 +1783,10 @@ def _classify_source_streaks(
 
     A source at or over the threshold, or a failure of more than half of the
     sources the run attempted, makes the run a source failure (exit 2) and is
-    named first. A source below the threshold, and a recovery, are only
-    listed: the run stays healthy (exit 0) and the healthy verdict carries
-    them (``source_streak_notes``).
+    named first. A book a source left out for the first time (#1261) makes it
+    a source failure too, in one line of its own. A source below the
+    threshold, and a recovery, are only listed: the run stays healthy (exit 0)
+    and the healthy verdict carries them (``source_streak_notes``).
     """
     if not needs_attention(view):
         return None
@@ -1461,6 +1804,13 @@ def _classify_source_streaks(
         verdict = f"Поиск завершён, но есть сломанные источники. {' '.join(lines)} Остальные результаты доступны."
         action = "Проверьте сломанные источники: почините их или отключите."
         question = "Проверить сломанные источники или продолжить с доступными результатами?"
+    elif not view.get("pass_problem_sources"):
+        # Only a book a source left out for the first time asks for attention (#1261).
+        verdict = (
+            f"Поиск завершён, но источник впервые пропустил книги. {' '.join(lines)} Остальные результаты доступны."
+        )
+        action = "Проверьте в обзоре, почему источник пропустил эти книги."
+        question = "Проверить пропущенные книги или продолжить с доступными результатами?"
     else:
         verdict = (
             f"Поиск завершён, но отдельный проход сбора дал сбой. {' '.join(lines)} Остальные результаты доступны."
@@ -1492,6 +1842,7 @@ def _streak_facts(view: dict[str, Any]) -> dict[str, Any]:
         "source_streaks": list(view.get("failing") or []),
         "recovered_sources": list(view.get("recovered") or []),
         "pass_problem_sources": list(view.get("pass_problem_sources") or []),
+        "newly_left_out_sources": newly_left_out(view),
     }
 
 

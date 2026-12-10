@@ -14,6 +14,9 @@ from autoscout.codex_recovery import ExtractionAttempt
 from autoscout.codex_recovery import ExtractionStatus
 from autoscout.observed_extraction import observe_extraction
 
+# These tests run the Codex CLI path from the default pin (#1065).
+pytestmark = pytest.mark.usefixtures("pin_on_codex_cli")
+
 
 class _Clock:
     def __init__(self) -> None:

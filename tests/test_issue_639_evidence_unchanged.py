@@ -22,14 +22,15 @@ from adjudication_test_support import AUTHOR
 from adjudication_test_support import OPERATION_DATE
 from adjudication_test_support import SUBJECT
 from adjudication_test_support import VALID_TEXT
+from adjudication_test_support import FakeTransport
 from adjudication_test_support import citation as _citation
-from adjudication_test_support import fetcher as _fetcher
 from adjudication_test_support import page as _page
 from adjudication_test_support import record as _record
 from adjudication_test_support import response as _response
 from adjudication_test_support import workspace as _workspace
 from state_store_support import read_state
 from state_store_support import state_snapshot
+from virtual_pacing import fetcher_on_virtual_clock
 
 from autoscout.description_adjudication import ADJUDICATION_PREVIEW_ARTIFACT_NAME
 from autoscout.description_adjudication import ADJUDICATION_PROVENANCE
@@ -55,6 +56,10 @@ PUBLISHER_URL = "https://publisher-example.test/work-one"
 CATALOGUE_URL = "https://catalog-example.test/work-one"
 PRESS_URL = "https://press-example.test/work-one"
 REVIEW_URL = "https://review-example.test/work-one"
+
+
+def _fetcher(pages: dict[str, str | None]) -> Any:
+    return fetcher_on_virtual_clock(FakeTransport(pages))
 
 
 def _citations() -> list[dict[str, Any]]:

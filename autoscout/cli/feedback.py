@@ -37,6 +37,11 @@ def _register_record_feedback(subparsers: SubParsers) -> None:
     record_parser.add_argument("--status", required=True)
     record_parser.add_argument("--note", default="")
     record_parser.add_argument(
+        "--return-date",
+        default="",
+        help="Only with --status maybe_watch: the ISO day YYYY-MM-DD to come back to the book. Omit for no date.",
+    )
+    record_parser.add_argument(
         "--appeal",
         default="",
         help="Structured dimension: editorial appeal (appealing, not_appealing). Omit when not discussed.",
@@ -86,6 +91,7 @@ def _handle_record_feedback(args: argparse.Namespace) -> int:
         args.state_dir,
         args.confirmed_by_editor,
         dimensions,
+        return_date=args.return_date,
     )
 
 
@@ -100,7 +106,8 @@ def _register_record_feedback_batch(subparsers: SubParsers) -> None:
         type=Path,
         help=(
             "JSON list of decisions: identity_key or candidate_id, status, note (verbatim), "
-            "and optional appeal, rights, quality_problem, info_needed."
+            "and optional appeal, rights, quality_problem, info_needed, and return_date (YYYY-MM-DD, "
+            "maybe_watch only)."
         ),
     )
     batch_parser.add_argument("--state-dir", required=True, type=Path)

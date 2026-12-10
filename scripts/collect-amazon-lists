@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+# Blessed repository launcher for the Amazon Best Sellers list pass (#1319, #1320).
+#
+# Reads the configured amazon.com Best Sellers lists that have no snapshot
+# since their due date into the Amazon list history, two pages a list, 90
+# seconds between requests, at most two lists and 15 minutes a pass. It
+# prints counts only. A refusal by Amazon ends the pass; one pass runs at a
+# time.
+#
+# Usage (from repository root or any subdirectory):
+#   ./scripts/collect-amazon-lists
+#   ./scripts/collect-amazon-lists --list history   (only this list, when missing)
+#   ./scripts/collect-amazon-lists --scheduled      (the server's timer: today's lists, once a date)
+
+set -euo pipefail
+
+REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+
+declare VENV_PYTHON="${REPO_ROOT}/.venv/bin/python"
+if [[ -x "${VENV_PYTHON}" ]]; then
+    INTERPRETER="${VENV_PYTHON}"
+elif command -v python3 >/dev/null 2>&1; then
+    INTERPRETER="$(command -v python3)"
+else
+    echo "auto-scout: no usable Python interpreter found" >&2
+    echo "  checked: ${VENV_PYTHON} (not executable)" >&2
+    echo "  python3 not on PATH" >&2
+    exit 1
+fi
+
+cd "${REPO_ROOT}"
+
+exec "${INTERPRETER}" -m autoscout collect-amazon-lists \
+    --config configs/amazon-best-sellers.json \
+    "$@"

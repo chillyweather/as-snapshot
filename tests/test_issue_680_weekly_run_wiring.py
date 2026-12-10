@@ -133,7 +133,10 @@ def test_the_live_portfolio_reports_its_known_checks() -> None:
     # National Book Awards left this set when it rolled over to 2026 (Issue
     # #826), and PW Best Books and Goodreads Choice Awards when they did
     # (Issue #996). Release windows (#680) add the Andrew Carnegie Medals:
-    # the 2027 longlist would have been published in October 2026.
+    # the 2027 longlist would have been published in October 2026. NPR Books
+    # We Love 2026 (#1337) and Smithsonian Ten Best Science Books 2026 (#1338)
+    # are configured for editions whose windows open on 15 November, so on
+    # this date the audit asks to confirm their years.
     assert result["status"] == "attention_required"
     assert result["audit_date"] == "2026-11-13"
     assert result["sources"] == [
@@ -143,7 +146,21 @@ def test_the_live_portfolio_reports_its_known_checks() -> None:
             "reason": "newer-edition-expected-evidence-required",
             "edition_year": 2026,
             "url": "https://www.ala.org/carnegie-medals/2026-winners",
-        }
+        },
+        {
+            "source_name": "NPR Books We Love 2026",
+            "verdict": "unable-to-determine",
+            "reason": "edition-year-ahead",
+            "edition_year": 2026,
+            "url": "https://apps.npr.org/best-books/#tags=nonfiction&view=covers&year=2026",
+        },
+        {
+            "source_name": "Smithsonian Ten Best Science Books 2026",
+            "verdict": "unable-to-determine",
+            "reason": "edition-year-ahead",
+            "edition_year": 2026,
+            "url": "https://www.smithsonianmag.com/science-nature/the-ten-best-science-books-of-2026-180989935/",
+        },
     ]
 
 

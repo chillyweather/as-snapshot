@@ -16,6 +16,8 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from built_once import copy_of_built
+from built_once import without_background_git_maintenance
 from state_store_support import SINGLE_FILE
 from state_store_support import history_shards
 from state_store_support import read_run_output
@@ -61,18 +63,33 @@ def _git(repo: Path, *args: str) -> str:
 
 
 def _repository(tmp_path: Path) -> Path:
+    """A checkout on main with one commit, pushed to a bare remote beside it.
+
+    Built once per process and copied (#1341). The copy points its origin at
+    its own remote, the one path the build holds, and refreshes the index's
+    file stat data, which the copy changed.
+    """
+    copy_of_built(__name__ + "._repository", _build_repository, tmp_path)
+    repo = tmp_path / "repo"
+    _git(repo, "remote", "set-url", "origin", str(tmp_path / "remote.git"))
+    _git(repo, "update-index", "-q", "--refresh")
+    return repo
+
+
+def _build_repository(tmp_path: Path) -> None:
     repo = tmp_path / "repo"
     repo.mkdir()
     _git(repo, "init", "-q", "-b", "main")
+    without_background_git_maintenance(repo)
     _git(repo, "config", "user.email", "test@test.test")
     _git(repo, "config", "user.name", "Test")
     (repo / ".gitkeep").write_text("", encoding="utf-8")
     _git(repo, "add", ".gitkeep")
     _git(repo, "commit", "-q", "-m", "initial")
     _git(repo, "init", "-q", "--bare", str(tmp_path / "remote.git"))
+    without_background_git_maintenance(tmp_path / "remote.git")
     _git(repo, "remote", "add", "origin", str(tmp_path / "remote.git"))
     _git(repo, "push", "-q", "--set-upstream", "origin", "main")
-    return repo
 
 
 def _commit_all(repo: Path, message: str) -> str:

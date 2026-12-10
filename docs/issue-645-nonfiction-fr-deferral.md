@@ -26,8 +26,7 @@ Proven by `test_helper_sidecar_attaches_english_helpers_to_french_mentions`.
 
 ## What is deferred
 
-No curated sidecar exists for this source yet, so current rows still carry
-no English title.
+Nobody curated a sidecar for this source, so the collector itself still writes no English title.
 Proven by `test_replay_without_sidecar_reports_zero_attached_helpers`,
 which pins `helper_attached_count == 0` and no `english_title` key.
 
@@ -35,11 +34,9 @@ The 9 existing rows are covered by the Issue #645 English-title backfill
 like every other affected row: they are existing history, not a forward
 collection decision.
 
-## What remains
+## Resolved by #1252
 
-Curate one sidecar row per reviewed French book, preferring the real
-published English edition title with the provenance contract from
-`docs/issue-458-title-evidence-contract.md`, and configure the two
-`helper_metadata_*` fields on the source.
-Until then the next extraction still produces helper-less mentions, and
-that is a recorded gap, not a silent one.
+The English title of a book from this source, or from any other deterministic non-English collector, now comes from the original-edition completion pass (`autoscout/original_edition_completion.py`).
+Its proposal model, which already reads every new book from a non-English list, also renders the edition's title in English when the book has none.
+The rendering is stored fill-only as a `generated_rendering`, so the review marks it as a machine translation, and a sourced published title from a confirmed English original wins over it.
+The collector stays deterministic and invents nothing; a curated sidecar row still wins over a later rendering, because the pass never replaces an existing English title.

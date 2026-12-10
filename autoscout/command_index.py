@@ -40,6 +40,11 @@ GROUPS: tuple[Group, ...] = (
                 "read-only; --repair and --recover change state",
             ),
             Command(
+                "./scripts/review-cards [--id <ID> | --number <n> | --search <text>] [--since <date>] [--undecided]",
+                "Read cards of the latest review in pages of at most 20, as JSON",
+                "read-only; reads data/review-cards/",
+            ),
+            Command(
                 "./scripts/code-gate [--run]",
                 "Say whether this checkout's code passed ./scripts/check on this machine",
                 "read-only; --run runs the check and writes data/code-gate/",
@@ -50,9 +55,44 @@ GROUPS: tuple[Group, ...] = (
                 "network, read-only",
             ),
             Command(
+                "./scripts/check-housedb [--json] [--deadline <seconds>]",
+                "Check that AutoScout can read Ourhouse's Housedb database",
+                "network through the Ourhouse tunnel, read-only",
+            ),
+            Command(
+                "./scripts/collect-housedb-requests [--json]",
+                "Pull Ourhouse's rights requests from Housedb for the review cards' marks",
+                "network through the Ourhouse tunnel, read-only towards Housedb, writes data/housedb/",
+            ),
+            Command(
+                "./scripts/complete-ourhouse-catalogue [--candidate-id <ID>] [--scope all] [--limit N] [--json]",
+                "Check books against Ourhouse's catalogue in Housedb: book or author already there (preview; --apply checks)",
+                "network through the Ourhouse tunnel on --apply, read-only towards Housedb; --apply writes Candidate History",
+            ),
+            Command(
+                "./scripts/autoscout-requests-report [--since <date>] [--json]",
+                "Count the rights requests that came from AutoScout and how far they got",
+                "offline, read-only; reads data/housedb/ and Candidate History",
+            ),
+            Command(
+                "./scripts/rights-holder-notes list | add --group <name> --kind cannot|works --text <words> | remove --id <id>",
+                "List, add or remove the editor's notes on rights holders shown on review cards",
+                "offline; list and previews read-only, --confirmed-by-editor writes rights-holder-notes.json",
+            ),
+            Command(
+                "./scripts/apply-description --identity-key <key> | --number <n> --origin editor|agent --text-file <file>",
+                "Apply one Content Description, the editor's or an agent's, to one book",
+                "offline, read-only preview; --confirmed-by-editor --digest writes state, the run's reports and the review",
+            ),
+            Command(
                 "./scripts/collect-kirkus",
                 "Refresh Kirkus outside a weekly run, in about 30 minutes",
                 "network, writes data/kirkus-precollection/",
+            ),
+            Command(
+                "./scripts/collect-amazon-lists [--list <id> | --scheduled]",
+                "Read the missing Amazon Best Sellers lists into the Amazon list history, at most 15 minutes a pass",
+                "network (amazon.com list pages), writes the Amazon list history outside the checkout",
             ),
             Command(
                 "./scripts/collect-pw-issue",
@@ -182,6 +222,11 @@ GROUPS: tuple[Group, ...] = (
                 "Find a ranking row's missing author by ISBN in the DNB",
                 "network, read-only",
             ),
+            Command(
+                "./scripts/read-page <url> [--out <file>]",
+                "Read one web page through the Web Door, instead of curl or wget",
+                "network through the Web Door, read-only; writes only --out",
+            ),
         ),
     ),
     Group(
@@ -211,6 +256,11 @@ GROUPS: tuple[Group, ...] = (
                 "./scripts/ranking-benchmark",
                 "Test each ordering against the current review order on the same books",
                 "offline, read-only",
+            ),
+            Command(
+                "./scripts/reason-catalogue draft|sort|report",
+                "Draft a catalogue of the editor's reasons from her notes, sort the notes into it, print the report",
+                "draft and sort are live billed model calls; writes beside data/decision-corpus/",
             ),
             Command(
                 "./scripts/work-age-report",
@@ -273,6 +323,11 @@ GROUPS: tuple[Group, ...] = (
                 "offline",
             ),
             Command(
+                "./scripts/setup-venv [--dry-run] [<extras>]",
+                "Build this checkout's .venv on a uv-managed Python with a current OpenSSL",
+                "network; replaces .venv, keeps the old one as .venv.previous",
+            ),
+            Command(
                 "./scripts/install-hooks",
                 "Turn on the pre-push hook: a task branch is pushed only after the gate passed",
                 "offline, changes this clone's Git config",
@@ -281,6 +336,12 @@ GROUPS: tuple[Group, ...] = (
                 "./scripts/check-artifact-parity --stage <stage> <a> <b>",
                 "Compare the artifacts of two runs",
                 "offline, read-only",
+            ),
+            Command(
+                "./scripts/replay-night <YYYY-MM-DD> | <FROM>..<TO> | --list [--first-half] [--summary] [--jobs <N>]",
+                "Replay past nights on this checkout's code, whole from a Run Tape or the first half from Git, "
+                "or list them: identical, differs, tape miss or not replayable per night",
+                "offline, read-only; works in a temporary directory",
             ),
             Command(
                 "./scripts/replay-history-identity-keys",

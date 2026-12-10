@@ -1,4 +1,8 @@
-"""Candidate deadlines bound the real transport without live HTTP requests."""
+"""Candidate deadlines bound the real transport without live HTTP requests.
+
+The transport sends through the Web Door (#1392), so the fake network is the
+door's one seam, ``web_door.transport``.
+"""
 
 from __future__ import annotations
 
@@ -9,13 +13,14 @@ from email.message import Message
 from io import BytesIO
 from types import SimpleNamespace
 from typing import Any
-from urllib.request import HTTPHandler
+from urllib.error import HTTPError
 from urllib.request import Request
 from urllib.response import addinfourl
 
 import pytest
 
 import autoscout.grounded_description as grounded
+from autoscout import web_door
 
 URL = "https://example.test/book"
 
@@ -87,7 +92,7 @@ class FakeResponse:
 
 
 def install_opener(monkeypatch: pytest.MonkeyPatch, response: FakeResponse) -> None:
-    monkeypatch.setattr(grounded, "build_opener", lambda *_args: SimpleNamespace(open=lambda *_a, **_kw: response))
+    monkeypatch.setattr(web_door, "transport", lambda *_a, **_kw: response)
 
 
 def request(**kwargs: Any) -> grounded.HTTPResponse:
@@ -129,7 +134,7 @@ def test_blocking_request_returns_at_deadline(monkeypatch: pytest.MonkeyPatch, b
         release.wait(0.5)
         return response if blocked_phase == "headers" else b"body"
 
-    def open_response(_request: Request, *, timeout: float) -> FakeResponse:
+    def open_response(_request: Request, timeout: float, handlers: Any = ()) -> FakeResponse:
         opened_timeouts.append(timeout)
         if blocked_phase == "headers":
             return blocking()
@@ -144,7 +149,7 @@ def test_blocking_request_returns_at_deadline(monkeypatch: pytest.MonkeyPatch, b
     monkeypatch.setattr(response, "close", close)
     if blocked_phase == "body":
         monkeypatch.setattr(response, "read1", blocking)
-    monkeypatch.setattr(grounded, "build_opener", lambda *_args: SimpleNamespace(open=open_response))
+    monkeypatch.setattr(web_door, "transport", open_response)
     started = time.monotonic()
     deadline = started + 0.05
     try:
@@ -168,24 +173,20 @@ def test_redirects_share_candidate_deadline(
 ) -> None:
     clock = FakeClock()
     timeouts: list[float] = []
-    build_opener = grounded.build_opener
 
-    class Redirects(HTTPHandler):
-        def http_open(self, req: Any) -> Any:
-            timeouts.append(req.timeout)
-            clock.now += hop_seconds[len(timeouts) - 1]
-            headers = Message()
-            if len(timeouts) < 3:
-                headers["Location"] = f"http://example.test/hop{len(timeouts)}"
-                response = addinfourl(BytesIO(b""), headers, req.full_url, 302)
-                response.msg = "Found"
-            else:
-                headers["Content-Length"] = "4"
-                response = addinfourl(BytesIO(b"body"), headers, req.full_url, 200)
-                response.msg = "OK"
-            return response
+    def redirects(req: Any, timeout: float, handlers: Any = ()) -> Any:
+        timeouts.append(timeout)
+        clock.now += hop_seconds[len(timeouts) - 1]
+        headers = Message()
+        if len(timeouts) < 3:
+            headers["Location"] = f"http://example.test/hop{len(timeouts)}"
+            raise HTTPError(req.full_url, 302, "Found", headers, BytesIO(b""))
+        headers["Content-Length"] = "4"
+        response = addinfourl(BytesIO(b"body"), headers, req.full_url, 200)
+        response.msg = "OK"
+        return response
 
-    monkeypatch.setattr(grounded, "build_opener", lambda *handlers: build_opener(*handlers, Redirects()))
+    monkeypatch.setattr(web_door, "transport", redirects)
 
     def fetch() -> grounded.HTTPResponse:
         return grounded.StandardLibraryHTTPTransport().request(

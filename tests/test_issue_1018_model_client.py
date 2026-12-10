@@ -36,6 +36,7 @@ from autoscout.model_client import ModelRequest
 from autoscout.model_client import PriorExchange
 from autoscout.model_client import model_client
 from autoscout.model_client import model_client_for
+from tests.repo_sources import may_hold_string
 
 PACKAGE_DIR = Path(autoscout.__file__).resolve().parent
 MODEL_CLIENT_FILE = Path(model_client_module.__file__).resolve()
@@ -47,7 +48,10 @@ def test_only_the_model_client_passes_exec_to_a_subprocess() -> None:
     for path in sorted(PACKAGE_DIR.rglob("*.py")):
         if path.resolve() == MODEL_CLIENT_FILE:
             continue
-        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        text = path.read_text(encoding="utf-8")
+        if not may_hold_string(text, "exec"):
+            continue
+        tree = ast.parse(text, filename=str(path))
         for node in ast.walk(tree):
             if isinstance(node, ast.Constant) and node.value == "exec":
                 offenders.append(f"{path.relative_to(PACKAGE_DIR)}:{node.lineno}")
@@ -196,7 +200,10 @@ def test_only_the_model_client_talks_to_the_claude_api_or_reads_its_key() -> Non
     for path in sorted(PACKAGE_DIR.rglob("*.py")):
         if path.resolve() == MODEL_CLIENT_FILE:
             continue
-        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        text = path.read_text(encoding="utf-8")
+        if not any(may_hold_string(text, marker, casefold=True) for marker in CLAUDE_API_MARKERS):
+            continue
+        tree = ast.parse(text, filename=str(path))
         for node in ast.walk(tree):
             if isinstance(node, ast.Constant) and isinstance(node.value, str):
                 if any(marker.casefold() in node.value.casefold() for marker in CLAUDE_API_MARKERS):

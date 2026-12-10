@@ -123,13 +123,16 @@ def ranking_row_fingerprint(rows: Iterable[Any]) -> str:
     The fingerprint covers rank, title, author, and the row identifier of every
     bounded row, in the order the page presents them.  It deliberately covers
     the whole set: a stale list that gains one new row is still a stale list,
-    and a fingerprint over a sample would hide that.
+    and a fingerprint over a sample would hide that.  A printed title or author
+    counts as printed, so a role or suffix declaration does not change it. A
+    row without a printed author counts with its catalog author, which a
+    changed suffix declaration can add or remove (Issue #1277).
     """
     payload = [
         [
             str(getattr(row, "rank", "")),
-            str(getattr(row, "title", "")),
-            str(getattr(row, "author", "")),
+            str(getattr(row, "raw_title", "") or getattr(row, "title", "")),
+            str(getattr(row, "raw_author", "") or getattr(row, "author", "")),
             str(getattr(row, "identifier", "")),
         ]
         for row in rows

@@ -20,6 +20,7 @@ from autoscout import operator_notice
 from autoscout import weekly_workflow
 from autoscout.git_envelope import GUARD_FILENAME
 from autoscout.git_envelope import GitRepositoryAdapter
+from autoscout.isbn_completion import ProductionIsbnCompletionStage
 from autoscout.operator_notice import REPORT_RECORD_ENV
 from autoscout.operator_notice import SECOND_ATTEMPT_JOURNAL
 from autoscout.operator_notice import deliver
@@ -28,8 +29,15 @@ from autoscout.operator_notice import run_report
 from autoscout.second_attempt import PRIOR_INTERRUPTED
 from autoscout.second_attempt import PriorRun
 from autoscout.second_attempt import report_line
+from autoscout.state_store import SQLITE_BACKEND
+from autoscout.state_store import STATE_BACKEND_ENV
 from autoscout.weekly_workflow import WeeklyWorkflow
+from autoscout.weekly_workflow import deterministic_adapters
 from autoscout.weekly_workflow import run_weekly_workflow
+from autoscout.work_age import ProductionWorkAgeCompletionStage
+from tests.built_once import built_once
+from tests.built_once import copy_of_built
+from tests.built_once import without_background_git_maintenance
 from tests.test_issue_880_parallel_kirkus import _offline_other_capture  # noqa: F401  (autouse fixture)
 from tests.test_issue_1057_nightly_run import _fixture_run
 from tests.test_issue_1057_nightly_run import _git
@@ -88,7 +96,7 @@ def test_a_search_that_ended_without_its_record_gets_the_report(tmp_path, job, e
     assert report_needed(job, end, tmp_path / "record.json") is True
 
 
-@pytest.mark.parametrize("job", ["run", "retry", "kirkus"])
+@pytest.mark.parametrize("job", ["run", "retry", "kirkus", "amazon-lists"])
 @pytest.mark.parametrize("end", [_end("timeout"), _end("exit-code", "exited", "1"), _end("signal")])
 def test_a_start_whose_report_is_recorded_gets_none(tmp_path, job, end):
     record = tmp_path / "record.json"
@@ -97,7 +105,7 @@ def test_a_start_whose_report_is_recorded_gets_none(tmp_path, job, end):
     assert report_needed(job, end, record) is False
 
 
-@pytest.mark.parametrize("job", ["run", "retry", "kirkus"])
+@pytest.mark.parametrize("job", ["run", "retry", "kirkus", "amazon-lists"])
 def test_a_start_whose_report_went_to_the_journal_gets_none(tmp_path, job):
     record = tmp_path / "record.json"
     record_report(record, "not_configured")
@@ -105,7 +113,7 @@ def test_a_start_whose_report_went_to_the_journal_gets_none(tmp_path, job):
     assert report_needed(job, _end("timeout"), record) is False
 
 
-@pytest.mark.parametrize("job", ["run", "retry", "kirkus"])
+@pytest.mark.parametrize("job", ["run", "retry", "kirkus", "amazon-lists"])
 def test_a_unit_that_succeeded_gets_none(tmp_path, job):
     assert report_needed(job, UnitEnd(result="success", exit_code="exited", exit_status="0"), None) is False
 
@@ -524,21 +532,35 @@ def test_the_first_attempt_stops_early_enough_for_the_second_to_run_the_same_day
 
 
 def _published(tmp_path: Path):
-    """A checkout and its origin, whose run log is committed, as on the server."""
+    """A checkout and its origin, whose run log is committed, as on the server.
+
+    Built once per process and copied (#1341); the copy points its origin at
+    its own remote, the only path the build holds, and refreshes the index's
+    file stat data, which the copy changed.
+    """
+    copy_of_built(__name__ + "._published", _build_published, tmp_path)
+    repo = tmp_path / "repo"
+    _git(repo, "remote", "set-url", "origin", str(tmp_path / "remote.git"))
+    _git(repo, "update-index", "-q", "--refresh")
+    return repo, repo / "config.json", repo / "run", deterministic_adapters()
+
+
+def _build_published(tmp_path: Path) -> None:
     remote, repo = tmp_path / "remote.git", tmp_path / "repo"
     repo.mkdir()
     _git(tmp_path, "init", "--bare", "-b", "main", str(remote))
     _git(repo, "init", "-b", "main")
+    without_background_git_maintenance(remote)
+    without_background_git_maintenance(repo)
     _git(repo, "config", "user.email", "test@test.test")
     _git(repo, "config", "user.name", "Test")
     (repo / ".gitignore").write_text(f"/{LOG_RESIDUE_DIR.as_posix()}/\n/data/\n/{GUARD_FILENAME}\n", encoding="utf-8")
-    config, output_dir, adapters = _fixture_run(repo)
+    _, output_dir, _ = _fixture_run(repo)
     (output_dir / "workflow-log.json").write_text("[]\n", encoding="utf-8")
     _git(repo, "add", ".")
     _git(repo, "commit", "-m", "fixture")
     _git(repo, "remote", "add", "origin", str(remote))
     _git(repo, "push", "--set-upstream", "origin", "main")
-    return repo, config, output_dir, adapters
 
 
 def _kill_first_attempt(monkeypatch, repo, config, output_dir, adapters, after_stage: str, *, lock_age: float) -> None:
@@ -568,6 +590,42 @@ def _kill_first_attempt(monkeypatch, repo, config, output_dir, adapters, after_s
     os.utime(lock, (written, written))
 
 
+def _killed(tmp_path: Path, monkeypatch, after_stage: str, *, lock_age: float):
+    """``_published`` after a first attempt killed after *after_stage*, its dead owner's lock *lock_age* old.
+
+    The killed attempt is built once per process for each stage and copied
+    (#1341), not under SQLite, whose state lives outside the copied directory.
+    The copy names its own directory where the build named its own (the run
+    log, the last fetch), points its origin at its own remote, refreshes the index's stat
+    data, and gets a lock of its own: a fresh dead owner, written *lock_age*
+    ago. Its adapters are fresh, as those of a real second attempt are.
+    """
+    if os.environ.get(STATE_BACKEND_ENV) == SQLITE_BACKEND:
+        repo, config, output_dir, adapters = _published(tmp_path)
+        _kill_first_attempt(monkeypatch, repo, config, output_dir, adapters, after_stage, lock_age=lock_age)
+        return repo, config, output_dir, adapters
+    key = (__name__, "_killed", after_stage)
+
+    def build(directory: Path) -> None:
+        repo, config, output_dir, adapters = _published(directory)
+        with pytest.MonkeyPatch.context() as patch:
+            _kill_first_attempt(patch, repo, config, output_dir, adapters, after_stage, lock_age=0)
+
+    built = str(built_once(key, build))
+    copy_of_built(key, build, tmp_path)
+    repo = tmp_path / "repo"
+    for path in (*(repo / "run").iterdir(), repo / ".git" / "FETCH_HEAD"):
+        if path.is_file() and built.encode("utf-8") in (content := path.read_bytes()):
+            path.write_bytes(content.replace(built.encode("utf-8"), str(tmp_path).encode("utf-8")))
+    _git(repo, "remote", "set-url", "origin", str(tmp_path / "remote.git"))
+    _git(repo, "update-index", "-q", "--refresh")
+    lock = repo / GUARD_FILENAME
+    lock.write_text(str(_dead_pid()), encoding="utf-8")
+    written = lock.stat().st_mtime - lock_age
+    os.utime(lock, (written, written))
+    return repo, repo / "config.json", repo / "run", deterministic_adapters()
+
+
 def _dead_pid() -> int:
     child = subprocess.Popen([sys.executable, "-c", "pass"])
     child.wait()
@@ -593,8 +651,7 @@ KILL_POINTS = [
 def test_a_second_attempt_after_a_first_killed_mid_run_completes_and_publishes(
     tmp_path, monkeypatch, after_stage, lock_age
 ):
-    repo, config, output_dir, adapters = _published(tmp_path)
-    _kill_first_attempt(monkeypatch, repo, config, output_dir, adapters, after_stage, lock_age=lock_age)
+    repo, config, output_dir, adapters = _killed(tmp_path, monkeypatch, after_stage, lock_age=lock_age)
     seen: list = []
     adapters.repository = GitRepositoryAdapter(repo, expected_branch="main")
 
@@ -610,8 +667,7 @@ def test_a_second_attempt_after_a_first_killed_mid_run_completes_and_publishes(
 
 
 def test_a_first_attempt_still_refuses_a_young_lock_of_a_dead_owner(tmp_path, monkeypatch):
-    repo, config, output_dir, adapters = _published(tmp_path)
-    _kill_first_attempt(monkeypatch, repo, config, output_dir, adapters, "_capture", lock_age=0)
+    repo, config, output_dir, adapters = _killed(tmp_path, monkeypatch, "_capture", lock_age=0)
     adapters.repository = GitRepositoryAdapter(repo, expected_branch="main")
 
     first = run_weekly_workflow(config, output_dir, adapters=adapters, scheduled=True)
@@ -657,6 +713,10 @@ def test_a_night_with_a_stopped_first_attempt_sends_two_reports_that_agree(tmp_p
     monkeypatch.setattr(weekly_workflow, "weekly_adapters", lambda *args, **kwargs: adapters)
     # The fixture's run directory is not under runs/, so the real gate would count it as new code.
     monkeypatch.setattr(weekly_workflow, "bind_code_gate", lambda *args, **kwargs: None)
+    # The command binds the live ISBN and work-age stages, which would ask Open Library and the books'
+    # source sites; the suite is offline, so both run their offline methods only (#1341).
+    adapters.isbn_completion = ProductionIsbnCompletionStage(getter_factory=lambda: None)
+    adapters.work_age_completion = ProductionWorkAgeCompletionStage(getter_factory=lambda: None)
     monkeypatch.chdir(repo)
     second = _Transport()
 
@@ -769,7 +829,7 @@ def test_the_journal_line_is_the_one_deliver_prints():
     assert report_needed("run", _end("timeout"), None, unconfigured[:1]) is True
 
 
-@pytest.mark.parametrize("job", ["run", "retry", "kirkus"])
+@pytest.mark.parametrize("job", ["run", "retry", "kirkus", "amazon-lists"])
 def test_a_job_systemd_could_not_start_is_reported_as_not_started(tmp_path, job):
     end = UnitEnd(result="exit-code", exit_code="exited", exit_status="203", invocation_id=INVOCATION)
     unit = {value: key for key, value in UNIT_JOBS.items()}[job]

@@ -6,9 +6,9 @@ the prepared matcher must give exactly the results of the code below. The
 functions are copied unchanged from ``autoscout/editorial_taste_profile.py``
 at commit 41522335; the helpers #1165 did not touch are imported.
 
-The two normalisers are pure functions of one string. They are memoised here
-only so the oracle runs fast enough for the suite; that cannot change a
-result.
+The two normalisers are pure functions of one string, and ``_topic_term_match``
+is a pure function of two (#1341). They are memoised here only so the oracle
+runs fast enough for the suite; that cannot change a result.
 """
 
 from __future__ import annotations
@@ -100,6 +100,7 @@ def _term_word_matches(term_word: str, value_word: str) -> bool:
     return term_word == value_word
 
 
+@cache
 def _topic_term_match(normalized_term: str, normalized_value: str) -> bool:
     """Check whether a normalised topic term matches *normalized_value*.
 

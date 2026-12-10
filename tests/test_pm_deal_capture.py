@@ -34,6 +34,7 @@ from autoscout.source_rules import is_skipped_source
 from autoscout.weekly_workflow import _source_problems_from_capture
 from tests.pm_deal_fixtures import DAILY_DEALS_SUBJECT
 from tests.pm_deal_fixtures import PM_SENDER
+from tests.pm_deal_fixtures import deal_text
 from tests.pm_deal_fixtures import message
 from tests.pm_deal_fixtures import profile
 
@@ -174,6 +175,30 @@ def test_a_category_outside_the_declared_list_yields_no_mention(tmp_path: Path) 
 
     assert [m["title"] for m in result.mentions] == ["THE SALT ROADS: HOW TRADE MADE THE SEA"]
     assert result.debug_metadata["pm_dropped_rows"]["undeclared_category"] == 1
+
+
+def _shipped_pm_source() -> dict[str, Any]:
+    live = load_validated_config(ROOT / "configs/current-weekly-pilot-live.json")
+    return next(source for source in live["sources"] if source["name"] == PM_NAME)
+
+
+def test_the_shipped_config_drops_religion_deals_and_keeps_every_other_declared_category(tmp_path: Path) -> None:
+    # Issue #1210: the editor rejects religious books, and PM files them under Religion/Spirituality.
+    labels = _shipped_pm_source()["pm_category_labels"]
+    categories = [*labels, "Religion/Spirituality"]
+    # Each deal under its own category heading, all in the one Non-fiction section.
+    deals = "".join(
+        deal_text(f"THE BOOK NUMBER {index}", category=category, footer=False).split("\n\n", 1)[1]
+        for index, category in enumerate(categories)
+    )
+    _collect(tmp_path, message("**Non-fiction**\n\n" + deals + "**Manage Your Information**\n"))
+
+    result = _live(tmp_path, pm_category_labels=labels)
+
+    religion_title = f"THE BOOK NUMBER {len(labels)}"
+    assert sorted(m["title"] for m in result.mentions) == sorted(f"THE BOOK NUMBER {i}" for i in range(len(labels)))
+    assert religion_title not in {m["title"] for m in result.mentions}
+    assert result.debug_metadata["pm_dropped_rows"] == {"undeclared_category": 1}
 
 
 def test_the_evidence_link_is_the_agent_profile_then_the_agency_then_the_publisher(tmp_path: Path) -> None:

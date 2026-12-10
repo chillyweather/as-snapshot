@@ -16,6 +16,7 @@ from autoscout.__main__ import main
 from autoscout.http_decoding import MAX_RESPONSE_BYTES
 from autoscout.source_probe import SourceCandidateLedgerError
 from autoscout.source_probe import run_source_candidate_probe
+from tests.door_fakes import DoorSeam
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -80,9 +81,10 @@ def _accepted_plan(url: str = SOURCE_URL) -> dict[str, list[FakeResponse]]:
     return {url: [FakeResponse(200), FakeResponse(200, _page())]}
 
 
-def test_clean_accept_reports_grounded_evidence_and_exit_zero(tmp_path: Path) -> None:
+def test_clean_accept_reports_grounded_evidence_and_exit_zero(door_seam: DoorSeam, tmp_path: Path) -> None:
     transport = FakeTransport(_accepted_plan())
-    report, code = run_source_candidate_probe([SOURCE_URL], ledger_path=_ledger_path(tmp_path), opener=transport)
+    door_seam.opener(transport)
+    report, code = run_source_candidate_probe([SOURCE_URL], ledger_path=_ledger_path(tmp_path))
 
     result = report["candidates"][0]
     assert code == 0
@@ -100,22 +102,21 @@ def test_clean_accept_reports_grounded_evidence_and_exit_zero(tmp_path: Path) ->
     assert [method for method, _url in transport.calls] == ["HEAD", "GET"]
 
 
-def test_default_probe_report_omits_visible_title_selector(tmp_path: Path) -> None:
-    report, code = run_source_candidate_probe(
-        [SOURCE_URL], ledger_path=_ledger_path(tmp_path), opener=FakeTransport(_accepted_plan())
-    )
+def test_default_probe_report_omits_visible_title_selector(door_seam: DoorSeam, tmp_path: Path) -> None:
+    door_seam.opener(FakeTransport(_accepted_plan()))
+    report, code = run_source_candidate_probe([SOURCE_URL], ledger_path=_ledger_path(tmp_path))
 
     assert code == 0
     assert "visible_title_selector" not in report["candidates"][0]
 
 
-def test_default_retained_capture_omits_visible_title_selector(tmp_path: Path) -> None:
+def test_default_retained_capture_omits_visible_title_selector(door_seam: DoorSeam, tmp_path: Path) -> None:
     captures = tmp_path / "captures"
+    door_seam.opener(FakeTransport(_accepted_plan()))
     report, code = run_source_candidate_probe(
         [SOURCE_URL],
         keep_captures=captures,
         ledger_path=_ledger_path(tmp_path),
-        opener=FakeTransport(_accepted_plan()),
     )
 
     assert code == 0
@@ -124,28 +125,30 @@ def test_default_retained_capture_omits_visible_title_selector(tmp_path: Path) -
     assert "visible_title_selector" not in capture
 
 
-def test_default_duplicate_probe_report_omits_visible_title_selector(tmp_path: Path) -> None:
+def test_default_duplicate_probe_report_omits_visible_title_selector(door_seam: DoorSeam, tmp_path: Path) -> None:
     ledger = _ledger_path(tmp_path)
-    run_source_candidate_probe([SOURCE_URL], ledger_path=ledger, opener=FakeTransport(_accepted_plan()))
-    report, code = run_source_candidate_probe([SOURCE_URL], ledger_path=ledger, opener=FakeTransport({}))
+    door_seam.opener(FakeTransport(_accepted_plan()))
+    run_source_candidate_probe([SOURCE_URL], ledger_path=ledger)
+    door_seam.opener(FakeTransport({}))
+    report, code = run_source_candidate_probe([SOURCE_URL], ledger_path=ledger)
 
     assert code == 0
     assert "visible_title_selector" not in report["candidates"][0]
 
 
-def test_explicit_visible_title_selector_is_reported_and_retained(tmp_path: Path) -> None:
+def test_explicit_visible_title_selector_is_reported_and_retained(door_seam: DoorSeam, tmp_path: Path) -> None:
     html = (
         b'<html><body><div class="pn-editoria-titulo">Visible list</div><ul>'
         b'<li><a href="https://example.test/list/book-1">Book One</a>'
         b'<span class="author">Jane Author</span></li></ul></body></html>'
     )
     captures = tmp_path / "captures"
+    door_seam.opener(FakeTransport({SOURCE_URL: [FakeResponse(200), FakeResponse(200, html)]}))
     report, code = run_source_candidate_probe(
         [SOURCE_URL],
         visible_title_selectors=[".pn-editoria-titulo"],
         keep_captures=captures,
         ledger_path=_ledger_path(tmp_path),
-        opener=FakeTransport({SOURCE_URL: [FakeResponse(200), FakeResponse(200, html)]}),
     )
 
     assert code == 0
@@ -154,7 +157,7 @@ def test_explicit_visible_title_selector_is_reported_and_retained(tmp_path: Path
     assert capture["visible_title_selector"] == ".pn-editoria-titulo"
 
 
-def test_all_defer_all_reject_and_mixed_exit_codes(tmp_path: Path) -> None:
+def test_all_defer_all_reject_and_mixed_exit_codes(door_seam: DoorSeam, tmp_path: Path) -> None:
     defer_url = "https://example.test/defer"
     reject_url = "https://example.test/reject"
     defer_transport = FakeTransport(
@@ -165,30 +168,28 @@ def test_all_defer_all_reject_and_mixed_exit_codes(tmp_path: Path) -> None:
             ],
         }
     )
-    report, code = run_source_candidate_probe([defer_url], ledger_path=tmp_path / "defer.json", opener=defer_transport)
+    door_seam.opener(defer_transport)
+    report, code = run_source_candidate_probe([defer_url], ledger_path=tmp_path / "defer.json")
     assert code == 3
     assert report["candidates"][0]["outcome"] == "defer"
 
     reject_transport = FakeTransport({reject_url: [FakeResponse(403)]})
-    report, code = run_source_candidate_probe(
-        [reject_url], ledger_path=tmp_path / "reject.json", opener=reject_transport
-    )
+    door_seam.opener(reject_transport)
+    report, code = run_source_candidate_probe([reject_url], ledger_path=tmp_path / "reject.json")
     assert code == 1
     assert report["candidates"][0]["outcome"] == "reject"
 
     mixed_transport = FakeTransport({**_accepted_plan(), reject_url: [FakeResponse(429)]})
-    report, code = run_source_candidate_probe(
-        [reject_url, SOURCE_URL], ledger_path=tmp_path / "mixed.json", opener=mixed_transport
-    )
+    door_seam.opener(mixed_transport)
+    report, code = run_source_candidate_probe([reject_url, SOURCE_URL], ledger_path=tmp_path / "mixed.json")
     assert code == 0
     assert [candidate["outcome"] for candidate in report["candidates"]] == ["reject", "accept"]
 
 
-def test_malformed_url_does_not_isolate_other_candidates(tmp_path: Path) -> None:
+def test_malformed_url_does_not_isolate_other_candidates(door_seam: DoorSeam, tmp_path: Path) -> None:
     transport = FakeTransport(_accepted_plan())
-    report, code = run_source_candidate_probe(
-        ["not a url", SOURCE_URL], ledger_path=_ledger_path(tmp_path), opener=transport
-    )
+    door_seam.opener(transport)
+    report, code = run_source_candidate_probe(["not a url", SOURCE_URL], ledger_path=_ledger_path(tmp_path))
 
     assert code == 0
     assert report["candidates"][0]["reason_code"] == "invalid_url"
@@ -197,49 +198,53 @@ def test_malformed_url_does_not_isolate_other_candidates(tmp_path: Path) -> None
     assert transport.calls == [("HEAD", SOURCE_URL), ("GET", SOURCE_URL)]
 
 
-@pytest.mark.parametrize("status", [403, 429, 500, 502, 503])
-def test_denied_or_error_head_never_gets(tmp_path: Path, status: int) -> None:
+@pytest.mark.parametrize("status", [429, 500, 502, 503])
+def test_denied_or_error_head_never_gets(door_seam: DoorSeam, tmp_path: Path, status: int) -> None:
     url = f"https://example.test/{status}"
     transport = FakeTransport({url: [FakeResponse(status, url=url)]})
-    report, code = run_source_candidate_probe([url], ledger_path=tmp_path / f"{status}.json", opener=transport)
+    door_seam.opener(transport)
+    report, code = run_source_candidate_probe([url], ledger_path=tmp_path / f"{status}.json")
 
     assert code == 1
     assert report["candidates"][0]["reason_code"] == "head_denied"
     assert [method for method, _url in transport.calls] == ["HEAD"]
 
 
-@pytest.mark.parametrize("status", [405, 501])
-def test_head_method_not_supported_gets_exactly_once(tmp_path: Path, status: int) -> None:
+@pytest.mark.parametrize("status", [403, 405, 501])
+def test_head_method_not_supported_gets_exactly_once(door_seam: DoorSeam, tmp_path: Path, status: int) -> None:
     url = f"https://example.test/{status}"
     transport = FakeTransport({url: [FakeResponse(status, url=url), FakeResponse(200, _page(), url=url)]})
-    report, code = run_source_candidate_probe([url], ledger_path=tmp_path / f"{status}.json", opener=transport)
+    door_seam.opener(transport)
+    report, code = run_source_candidate_probe([url], ledger_path=tmp_path / f"{status}.json")
 
     assert code == 0
     assert report["candidates"][0]["outcome"] == "accept"
     assert [method for method, _url in transport.calls] == ["HEAD", "GET"]
 
 
-def test_head_unrelated_redirect_rejects_before_get(tmp_path: Path) -> None:
+def test_head_unrelated_redirect_rejects_before_get(door_seam: DoorSeam, tmp_path: Path) -> None:
     transport = FakeTransport({SOURCE_URL: [FakeResponse(200, url="https://other.test/list")]})
-    report, code = run_source_candidate_probe([SOURCE_URL], ledger_path=tmp_path / "ledger.json", opener=transport)
+    door_seam.opener(transport)
+    report, code = run_source_candidate_probe([SOURCE_URL], ledger_path=tmp_path / "ledger.json")
 
     assert code == 1
     assert report["candidates"][0]["reason_code"] == "unrelated_redirect"
     assert [method for method, _url in transport.calls] == ["HEAD"]
 
 
-def test_head_trailing_slash_normalization_still_gets_once(tmp_path: Path) -> None:
+def test_head_trailing_slash_normalization_still_gets_once(door_seam: DoorSeam, tmp_path: Path) -> None:
     transport = FakeTransport(
         {SOURCE_URL: [FakeResponse(200, url=f"{SOURCE_URL}/"), FakeResponse(200, _page(), f"{SOURCE_URL}/")]}
     )
-    report, code = run_source_candidate_probe([SOURCE_URL], ledger_path=tmp_path / "ledger.json", opener=transport)
+    door_seam.opener(transport)
+    report, code = run_source_candidate_probe([SOURCE_URL], ledger_path=tmp_path / "ledger.json")
 
     assert code == 0
     assert report["candidates"][0]["outcome"] == "accept"
     assert [method for method, _url in transport.calls] == ["HEAD", "GET"]
 
 
-def test_get_http_failure_and_transport_failure_are_isolated(tmp_path: Path) -> None:
+def test_get_http_failure_and_transport_failure_are_isolated(door_seam: DoorSeam, tmp_path: Path) -> None:
     http_url = "https://example.test/get-http-error"
     transport_url = "https://example.test/get-transport-error"
     transport = FakeTransport(
@@ -248,9 +253,8 @@ def test_get_http_failure_and_transport_failure_are_isolated(tmp_path: Path) -> 
             transport_url: [FakeResponse(200, url=transport_url), URLError("offline fake")],
         }
     )
-    report, code = run_source_candidate_probe(
-        [http_url, transport_url], ledger_path=_ledger_path(tmp_path), opener=transport
-    )
+    door_seam.opener(transport)
+    report, code = run_source_candidate_probe([http_url, transport_url], ledger_path=_ledger_path(tmp_path))
 
     assert code == 1
     assert report["candidates"][0]["reason_code"] == "http_error"
@@ -258,7 +262,7 @@ def test_get_http_failure_and_transport_failure_are_isolated(tmp_path: Path) -> 
     assert len(transport.calls) == 4
 
 
-def test_bot_wall_and_unrelated_redirect_are_rejected_without_captures(tmp_path: Path) -> None:
+def test_bot_wall_and_unrelated_redirect_are_rejected_without_captures(door_seam: DoorSeam, tmp_path: Path) -> None:
     bot_url = "https://example.test/bot"
     redirect_url = "https://example.test/redirect"
     bot_html = b"<html><body><h1>Verify you are human</h1><p>captcha challenge</p></body></html>"
@@ -272,11 +276,11 @@ def test_bot_wall_and_unrelated_redirect_are_rejected_without_captures(tmp_path:
         }
     )
     captures = tmp_path / "captures"
+    door_seam.opener(transport)
     report, code = run_source_candidate_probe(
         [bot_url, redirect_url],
         keep_captures=captures,
         ledger_path=_ledger_path(tmp_path),
-        opener=transport,
     )
 
     assert code == 1
@@ -287,31 +291,34 @@ def test_bot_wall_and_unrelated_redirect_are_rejected_without_captures(tmp_path:
     assert not captures.exists()
 
 
-def test_body_reads_are_bounded_and_oversize_evidence_defers(tmp_path: Path) -> None:
+def test_body_reads_are_bounded_and_oversize_evidence_defers(door_seam: DoorSeam, tmp_path: Path) -> None:
     transport = FakeTransport(
         {
             SOURCE_URL: [FakeResponse(200), FakeResponse(200, b"<h1>List</h1>" + b"x" * (MAX_RESPONSE_BYTES + 10))],
         }
     )
-    report, code = run_source_candidate_probe([SOURCE_URL], ledger_path=_ledger_path(tmp_path), opener=transport)
+    door_seam.opener(transport)
+    report, code = run_source_candidate_probe([SOURCE_URL], ledger_path=_ledger_path(tmp_path))
 
     assert code == 3
     assert report["candidates"][0]["reason_code"] == "response_too_large"
     assert transport.responses[-1].read_sizes == [MAX_RESPONSE_BYTES + 1]
 
 
-def test_captures_are_discarded_by_default_and_retained_only_for_accept(tmp_path: Path) -> None:
+def test_captures_are_discarded_by_default_and_retained_only_for_accept(door_seam: DoorSeam, tmp_path: Path) -> None:
     ledger = _ledger_path(tmp_path)
     transport = FakeTransport(_accepted_plan())
-    report, code = run_source_candidate_probe([SOURCE_URL], ledger_path=ledger, opener=transport)
+    door_seam.opener(transport)
+    report, code = run_source_candidate_probe([SOURCE_URL], ledger_path=ledger)
     assert code == 0
     assert not (tmp_path / "captures").exists()
     assert "capture_file" not in report["candidates"][0]
 
     keep = tmp_path / "captures"
     transport = FakeTransport(_accepted_plan())
+    door_seam.opener(transport)
     report, code = run_source_candidate_probe(
-        [SOURCE_URL], keep_captures=keep, ledger_path=tmp_path / "kept-ledger.json", opener=transport
+        [SOURCE_URL], keep_captures=keep, ledger_path=tmp_path / "kept-ledger.json"
     )
     assert code == 0
     capture_files = list(keep.glob("*.json"))
@@ -323,16 +330,17 @@ def test_captures_are_discarded_by_default_and_retained_only_for_accept(tmp_path
     assert len(capture["html"].encode()) <= MAX_RESPONSE_BYTES
 
 
-def test_accepted_capture_respects_utf8_byte_bound_at_partial_multibyte_boundary(tmp_path: Path) -> None:
+def test_accepted_capture_respects_utf8_byte_bound_at_partial_multibyte_boundary(
+    door_seam: DoorSeam, tmp_path: Path
+) -> None:
     page = _page()
     body = page + b"x" * (MAX_RESPONSE_BYTES - len(page) - 2) + b"\xe2\x82"
     assert len(body) == MAX_RESPONSE_BYTES
     transport = FakeTransport({SOURCE_URL: [FakeResponse(200), FakeResponse(200, body)]})
     keep = tmp_path / "captures"
 
-    report, code = run_source_candidate_probe(
-        [SOURCE_URL], keep_captures=keep, ledger_path=tmp_path / "ledger.json", opener=transport
-    )
+    door_seam.opener(transport)
+    report, code = run_source_candidate_probe([SOURCE_URL], keep_captures=keep, ledger_path=tmp_path / "ledger.json")
 
     assert code == 0
     assert report["candidates"][0]["outcome"] == "accept"
@@ -340,7 +348,7 @@ def test_accepted_capture_respects_utf8_byte_bound_at_partial_multibyte_boundary
     assert len(capture["html"].encode("utf-8")) <= MAX_RESPONSE_BYTES
 
 
-def test_retained_capture_redacts_csrf_and_preserves_book_evidence(tmp_path: Path) -> None:
+def test_retained_capture_redacts_csrf_and_preserves_book_evidence(door_seam: DoorSeam, tmp_path: Path) -> None:
     html = (
         b'<meta name="csrf-token" content="csrf-secret-value">'
         b'<h1>Current list</h1><ul><li><a href="https://example.test/book">Token Economy</a>'
@@ -348,9 +356,8 @@ def test_retained_capture_redacts_csrf_and_preserves_book_evidence(tmp_path: Pat
     )
     transport = FakeTransport({SOURCE_URL: [FakeResponse(200), FakeResponse(200, html)]})
     keep = tmp_path / "captures"
-    report, code = run_source_candidate_probe(
-        [SOURCE_URL], keep_captures=keep, ledger_path=tmp_path / "ledger.json", opener=transport
-    )
+    door_seam.opener(transport)
+    report, code = run_source_candidate_probe([SOURCE_URL], keep_captures=keep, ledger_path=tmp_path / "ledger.json")
 
     assert code == 0
     assert report["candidates"][0]["outcome"] == "accept"
@@ -361,11 +368,12 @@ def test_retained_capture_redacts_csrf_and_preserves_book_evidence(tmp_path: Pat
     assert "https://example.test/book" in capture["html"]
 
 
-def test_ledger_is_deterministic_and_duplicate_is_no_network(tmp_path: Path) -> None:
+def test_ledger_is_deterministic_and_duplicate_is_no_network(door_seam: DoorSeam, tmp_path: Path) -> None:
     ledger = _ledger_path(tmp_path)
     second = "https://example.test/second"
     transport = FakeTransport({**_accepted_plan(), second: [FakeResponse(200), FakeResponse(200, _page(), second)]})
-    report, code = run_source_candidate_probe([second, SOURCE_URL], ledger_path=ledger, opener=transport)
+    door_seam.opener(transport)
+    report, code = run_source_candidate_probe([second, SOURCE_URL], ledger_path=ledger)
     assert code == 0
     assert len(report["candidates"]) == 2
 
@@ -383,7 +391,8 @@ def test_ledger_is_deterministic_and_duplicate_is_no_network(tmp_path: Path) -> 
         def __call__(self, *_args: Any, **_kwargs: Any) -> Any:
             raise AssertionError("ledger duplicate made a network request")
 
-    report, code = run_source_candidate_probe([SOURCE_URL], ledger_path=ledger, opener=NoNetwork())
+    door_seam.opener(NoNetwork())
+    report, code = run_source_candidate_probe([SOURCE_URL], ledger_path=ledger)
     assert code == 0
     assert report["candidates"][0]["reason_code"] == "already_evaluated"
     assert report["candidates"][0]["prior_outcome"] == "accept"
@@ -395,7 +404,8 @@ def test_ledger_is_deterministic_and_duplicate_is_no_network(tmp_path: Path) -> 
     duplicate_data["entries"] = [*list(data["entries"]), dict(data["entries"][0])]
     duplicate_ledger.write_text(json.dumps(duplicate_data), encoding="utf-8")
     with pytest.raises(SourceCandidateLedgerError, match="duplicate normalized_url"):
-        run_source_candidate_probe([SOURCE_URL], ledger_path=duplicate_ledger, opener=NoNetwork())
+        door_seam.opener(NoNetwork())
+        run_source_candidate_probe([SOURCE_URL], ledger_path=duplicate_ledger)
 
     missing_section_ledger = tmp_path / "missing-http-section.json"
     missing_section_data = dict(data)
@@ -406,10 +416,11 @@ def test_ledger_is_deterministic_and_duplicate_is_no_network(tmp_path: Path) -> 
     missing_section_data["entries"] = [missing_section_entry]
     missing_section_ledger.write_text(json.dumps(missing_section_data), encoding="utf-8")
     with pytest.raises(SourceCandidateLedgerError, match="head and get sections"):
-        run_source_candidate_probe([SOURCE_URL], ledger_path=missing_section_ledger, opener=NoNetwork())
+        door_seam.opener(NoNetwork())
+        run_source_candidate_probe([SOURCE_URL], ledger_path=missing_section_ledger)
 
 
-def test_legacy_minimal_ledger_is_rejected_before_network(tmp_path: Path) -> None:
+def test_legacy_minimal_ledger_is_rejected_before_network(door_seam: DoorSeam, tmp_path: Path) -> None:
     ledger = tmp_path / "legacy.json"
     original = json.dumps({"version": 1, "entries": [{"url": SOURCE_URL, "outcome": "defer"}]}).encode("utf-8")
     ledger.write_bytes(original)
@@ -419,7 +430,8 @@ def test_legacy_minimal_ledger_is_rejected_before_network(tmp_path: Path) -> Non
             raise AssertionError("legacy ledger reached the network")
 
     with pytest.raises(SourceCandidateLedgerError):
-        run_source_candidate_probe([SOURCE_URL], ledger_path=ledger, opener=NoNetwork())
+        door_seam.opener(NoNetwork())
+        run_source_candidate_probe([SOURCE_URL], ledger_path=ledger)
     assert ledger.read_bytes() == original
 
 
@@ -433,7 +445,7 @@ def test_legacy_minimal_ledger_is_rejected_before_network(tmp_path: Path) -> Non
     ],
 )
 def test_ledger_schema_rejects_legacy_aliases_and_unknown_outcomes_before_network(
-    tmp_path: Path, ledger_data: Any
+    door_seam: DoorSeam, tmp_path: Path, ledger_data: Any
 ) -> None:
     ledger = tmp_path / "invalid.json"
     original = json.dumps(ledger_data).encode("utf-8")
@@ -444,12 +456,13 @@ def test_ledger_schema_rejects_legacy_aliases_and_unknown_outcomes_before_networ
             raise AssertionError("invalid ledger reached the network")
 
     with pytest.raises(SourceCandidateLedgerError):
-        run_source_candidate_probe([SOURCE_URL], ledger_path=ledger, opener=NoNetwork())
+        door_seam.opener(NoNetwork())
+        run_source_candidate_probe([SOURCE_URL], ledger_path=ledger)
     assert ledger.read_bytes() == original
 
 
 def test_protected_paths_and_existing_config_are_contained_before_network(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any
+    door_seam: DoorSeam, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any
 ) -> None:
     protected_names = (
         "config.json",
@@ -471,7 +484,7 @@ def test_protected_paths_and_existing_config_are_contained_before_network(
             network_calls.append((args, kwargs))
             raise AssertionError("protected path reached the network")
 
-    monkeypatch.setattr("autoscout.source_probe.urlopen", NoNetwork())
+    door_seam.opener(NoNetwork())
     for path in protected_files:
         code = main(
             [
@@ -491,7 +504,7 @@ def test_protected_paths_and_existing_config_are_contained_before_network(
 
 
 def test_protected_weekly_config_and_state_directories_are_contained_before_network(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any
+    door_seam: DoorSeam, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any
 ) -> None:
     locations = (
         Path("configs") / "ledger.json",
@@ -506,7 +519,7 @@ def test_protected_weekly_config_and_state_directories_are_contained_before_netw
             network_calls.append((args, kwargs))
             raise AssertionError("protected directory reached the network")
 
-    monkeypatch.setattr("autoscout.source_probe.urlopen", NoNetwork())
+    door_seam.opener(NoNetwork())
     for relative_path in locations:
         ledger = tmp_path / relative_path
         ledger.parent.mkdir(parents=True, exist_ok=True)
@@ -528,7 +541,7 @@ def test_protected_weekly_config_and_state_directories_are_contained_before_netw
 
 
 def test_keep_captures_protected_weekly_state_is_rejected_before_network(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any
+    door_seam: DoorSeam, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any
 ) -> None:
     state = tmp_path / "runs" / "current-weekly-pilot-russian"
     state.mkdir(parents=True)
@@ -542,7 +555,7 @@ def test_keep_captures_protected_weekly_state_is_rejected_before_network(
             network_calls.append((args, kwargs))
             raise AssertionError("protected capture directory reached the network")
 
-    monkeypatch.setattr("autoscout.source_probe.urlopen", NoNetwork())
+    door_seam.opener(NoNetwork())
     code = main(
         [
             "probe-source-candidate",
@@ -564,6 +577,7 @@ def test_keep_captures_protected_weekly_state_is_rejected_before_network(
 
 
 def test_missing_nested_capture_through_alias_to_protected_directory_is_rejected_before_network(
+    door_seam: DoorSeam,
     tmp_path: Path,
 ) -> None:
     protected_dir = tmp_path / "runs"
@@ -579,11 +593,11 @@ def test_missing_nested_capture_through_alias_to_protected_directory_is_rejected
             raise AssertionError("protected capture directory reached the network")
 
     with pytest.raises(SourceCandidateLedgerError):
+        door_seam.opener(NoNetwork())
         run_source_candidate_probe(
             [SOURCE_URL],
             keep_captures=alias / "nested" / "captures",
             ledger_path=tmp_path / "safe-ledger.json",
-            opener=NoNetwork(),
         )
 
     assert protected.read_bytes() == before
@@ -591,6 +605,7 @@ def test_missing_nested_capture_through_alias_to_protected_directory_is_rejected
 
 
 def test_missing_nested_ledger_through_alias_to_protected_directory_is_rejected_before_network(
+    door_seam: DoorSeam,
     tmp_path: Path,
 ) -> None:
     protected_dir = tmp_path / "runs"
@@ -606,17 +621,17 @@ def test_missing_nested_ledger_through_alias_to_protected_directory_is_rejected_
             raise AssertionError("protected ledger directory reached the network")
 
     with pytest.raises(SourceCandidateLedgerError):
+        door_seam.opener(NoNetwork())
         run_source_candidate_probe(
             [SOURCE_URL],
             ledger_path=alias / "nested" / "ledger.json",
-            opener=NoNetwork(),
         )
 
     assert protected.read_bytes() == before
     assert not (protected_dir / "nested").exists()
 
 
-def test_ledger_markdown_sidecar_rejects_symlink_target_before_network(tmp_path: Path) -> None:
+def test_ledger_markdown_sidecar_rejects_symlink_target_before_network(door_seam: DoorSeam, tmp_path: Path) -> None:
     protected = tmp_path / "editorial-profile.json"
     original = b"protected state\n"
     protected.write_bytes(original)
@@ -628,16 +643,17 @@ def test_ledger_markdown_sidecar_rejects_symlink_target_before_network(tmp_path:
             raise AssertionError("unsafe sidecar reached the network")
 
     with pytest.raises(SourceCandidateLedgerError):
-        run_source_candidate_probe([SOURCE_URL], ledger_path=tmp_path / "ledger.json", opener=NoNetwork())
+        door_seam.opener(NoNetwork())
+        run_source_candidate_probe([SOURCE_URL], ledger_path=tmp_path / "ledger.json")
     assert protected.read_bytes() == original
 
 
 def test_probe_cli_emits_json_and_does_not_touch_weekly_state(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any
+    door_seam: DoorSeam, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any
 ) -> None:
     ledger = _ledger_path(tmp_path)
     transport = FakeTransport(_accepted_plan())
-    monkeypatch.setattr("autoscout.source_probe.urlopen", transport)
+    door_seam.opener(transport)
     state = tmp_path / "weekly-state"
     state.mkdir()
     state_files = {

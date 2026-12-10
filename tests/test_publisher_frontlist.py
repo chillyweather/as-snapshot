@@ -142,7 +142,7 @@ def test_merchandise_is_explicitly_excluded_and_replay_is_bounded() -> None:
     assert "merchandise" not in replay_html(VERSO_HTML, VERSO, [frontlist_cards(VERSO_HTML, VERSO)[0].url])
 
 
-@pytest.mark.parametrize("status", [403, 429])
+@pytest.mark.parametrize("status", [401, 429])
 def test_http_refusals_win(status: int) -> None:
     assert not evaluate_source_feasibility(
         source(VERSO), {**evidence(VERSO, VERSO_HTML), "head_status": status}

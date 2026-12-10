@@ -25,6 +25,7 @@ from autoscout.perlentaucher_digest import read_seen_items
 from autoscout.perlentaucher_digest import record_seen_items
 from autoscout.perlentaucher_digest import validate_bundle
 from autoscout.perlentaucher_digest import validate_declaration
+from tests.door_fakes import DoorSeam
 
 FIXTURES = Path(__file__).parent / "fixtures/perlentaucher"
 INDEX = (FIXTURES / "index.html").read_text(encoding="utf-8")
@@ -684,7 +685,7 @@ def test_collected_extraction_records_seen_items_beside_the_replay_config(tmp_pa
     assert len(recorded) == 15 and recorded["9783406853098"] == "2026-10-12"
 
 
-def test_probe_retains_a_replayable_bundle_and_builds_grounded_fixtures(tmp_path, monkeypatch):
+def test_probe_retains_a_replayable_bundle_and_builds_grounded_fixtures(door_seam: DoorSeam, tmp_path, monkeypatch):
     import autoscout.source_probe as probe
 
     class Clock(date):
@@ -718,13 +719,13 @@ def test_probe_retains_a_replayable_bundle_and_builds_grounded_fixtures(tmp_path
         return Response(url, INDEX if url == SOURCE_URL else PAGES[url.rsplit("/", 1)[1].removesuffix(".html")])
 
     monkeypatch.setattr(probe, "date", Clock)
+    door_seam.opener(opener)
     report, code = probe.run_source_candidate_probe(
         [SOURCE_URL],
         [SOURCE["name"]],
         ["media/curated list"],
         contract_families=[FAMILY],
         contract_metadata=[SOURCE],
-        opener=opener,
         keep_captures=tmp_path / "captures",
         ledger_path=tmp_path / "ledger.json",
         feasibility_dir=tmp_path / "drafts",
@@ -790,7 +791,7 @@ def test_probe_retains_a_replayable_bundle_and_builds_grounded_fixtures(tmp_path
     assert observation.valid, observation.diagnostic_class
 
 
-def test_probe_reports_a_named_refusal(tmp_path, monkeypatch):
+def test_probe_reports_a_named_refusal(door_seam: DoorSeam, tmp_path, monkeypatch):
     import autoscout.source_probe as probe
 
     class Clock(date):
@@ -814,13 +815,13 @@ def test_probe_reports_a_named_refusal(tmp_path, monkeypatch):
             pass
 
     monkeypatch.setattr(probe, "date", Clock)
+    door_seam.opener(lambda request, **kwargs: Response())
     report, code = probe.run_source_candidate_probe(
         [SOURCE_URL],
         [SOURCE["name"]],
         ["media/curated list"],
         contract_families=[FAMILY],
         contract_metadata=[SOURCE],
-        opener=lambda request, **kwargs: Response(),
         ledger_path=tmp_path / "ledger.json",
         feasibility_dir=tmp_path / "drafts",
     )
@@ -855,7 +856,8 @@ def test_capture_allowance_pays_for_every_declared_daily_page():
     assert declared_extra_request_count(SOURCE) == 3
     assert declared_extra_request_count({**SOURCE, "perlentaucher_max_daily_pages": 8}) == 8
     assert declared_extra_request_count({**SOURCE, "contract_family": "generic"}) == 0
-    assert capture_source_allowance_for({**SOURCE, "perlentaucher_max_daily_pages": 8}, 10.0) == 90.0
+    # Since #1395 the Host Policy's perlentaucher entry asks 1 second before each of the 8 daily pages: 90 + 8.
+    assert capture_source_allowance_for({**SOURCE, "perlentaucher_max_daily_pages": 8}, 10.0) == 98.0
 
 
 def test_a_capture_with_nothing_new_counts_no_rows_so_an_empty_extraction_is_correct():

@@ -14,11 +14,11 @@ from __future__ import annotations
 
 import os
 import subprocess
-import sys
 import tempfile
 import unittest
 from pathlib import Path
 
+from cli_support import run_cli
 from state_store_support import read_state
 from state_store_support import seed_state
 from state_store_support import state_databases
@@ -55,12 +55,7 @@ def _write_candidate_state(
 
 
 def _run(*args: str) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
-        [sys.executable, "-m", "autoscout", *args],
-        check=False,
-        capture_output=True,
-        text=True,
-    )
+    return run_cli(*args)
 
 
 def _pending_feedback(state_dir: Path) -> list[dict]:

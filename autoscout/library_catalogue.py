@@ -25,8 +25,9 @@ Another library is one more :class:`LibraryCatalogue` in
 :data:`ALL_LIBRARY_CATALOGUES`; nothing else needs to change. A library whose
 key is in :data:`PAUSED_LIBRARY_KEYS` is left out of
 :data:`LIBRARY_CATALOGUES`, the libraries the pass asks. A library's
-``isbn_prefixes`` and ``min_request_interval_seconds`` (its robots crawl
-delay) are honoured by the pass that asks it.
+``isbn_prefixes`` and ``min_request_interval_seconds`` (the delay of its
+search host's Host Policy entry, which records its robots crawl delay) are
+honoured by the pass that asks it.
 
 A record without a translation statement is not a "no": it only means the
 library does not say, and the caller treats it as no answer. Nothing here
@@ -45,6 +46,7 @@ from dataclasses import field
 from urllib.parse import quote
 from urllib.parse import urlsplit
 
+from autoscout.host_policy import committed_policy
 from autoscout.isbn_completion import isbn13
 from autoscout.original_edition import OPEN_LIBRARY_LANGUAGE
 
@@ -105,14 +107,18 @@ class LibraryRecord:
     page_count: int | None = None
 
 
+# Any ISBN-13: a library's search URL for it names the host the library is asked on.
+_ANY_ISBN = "9780000000002"
+
+
 @dataclass(frozen=True)
 class LibraryCatalogue:
     """One library that can be asked about an edition by its ISBN.
 
     ``key`` names the library in reports; ``name`` is its full name.
     ``isbn_prefixes`` limits the ISBN-13s worth asking (empty: every ISBN);
-    ``min_request_interval_seconds`` is the spacing between two requests the
-    library's robots file asks for.
+    ``min_request_interval_seconds`` is the spacing between two requests to
+    the library: the delay of its Host Policy entry (#1392), none without one.
     """
 
     key: str
@@ -121,7 +127,12 @@ class LibraryCatalogue:
     search_url: Callable[[str], str]
     parse: Callable[[str], list[LibraryRecord] | None]
     isbn_prefixes: tuple[str, ...] = ()
-    min_request_interval_seconds: float = 0.0
+
+    @property
+    def min_request_interval_seconds(self) -> float:
+        """The Host Policy's delay for the library's search host; ``0.0`` for a host with no entry."""
+        entry = committed_policy().entry_for_url(self.search_url(_ANY_ISBN))
+        return entry.min_delay_seconds if entry is not None else 0.0
 
     def serves(self, source_languages: Collection[str]) -> bool:
         """True when the book was found on a list in one of this library's languages."""
@@ -348,10 +359,9 @@ BNE_SRU_URL = "https://catalogo.bne.es/view/sru/34BNE_INST"
 BNE_RECORD_URL = "https://catalogo.bne.es/discovery/fulldisplay/alma{}/34BNE_INST:CATALOGO"
 # The BNE is Spain's legal-deposit library: books with a Spanish ISBN
 # (978-84, 979-13). A Latin American edition on a Spanish-language list is
-# rarely there, and every request costs the robots file's crawl delay.
+# rarely there, and every request costs the robots file's crawl delay, which
+# is the ``bne`` entry's delay in the Host Policy (configs/host-policy.json).
 BNE_ISBN_PREFIXES = ("97884", "97913")
-# ``Crawl-delay: 10`` in https://catalogo.bne.es/robots.txt (read 2026-11-19).
-BNE_REQUEST_INTERVAL_SECONDS = 10.0
 
 
 def bne_search_url(isbn: str) -> str:
@@ -424,7 +434,6 @@ BNE = LibraryCatalogue(
     search_url=bne_search_url,
     parse=parse_bne,
     isbn_prefixes=BNE_ISBN_PREFIXES,
-    min_request_interval_seconds=BNE_REQUEST_INTERVAL_SECONDS,
 )
 ALL_LIBRARY_CATALOGUES: tuple[LibraryCatalogue, ...] = (DNB, BNF, BNE)
 # Libraries the original-edition pass does not ask. The DNB has refused every

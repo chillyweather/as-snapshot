@@ -40,6 +40,7 @@ from tests.test_issue_1057_nightly_run import _fixture_run
 from tests.test_issue_1124_code_gate import _Check
 from tests.test_issue_1124_code_gate import _checkout
 from tests.test_issue_1124_code_gate import _commit
+from tests.test_issue_1124_code_gate import _copied_checkout
 from tests.test_issue_1124_code_gate import _Gate
 from tests.test_issue_1124_code_gate import _git
 from tests.test_issue_1124_code_gate import _OrderedRepository
@@ -92,7 +93,20 @@ def _launcher_module() -> types.ModuleType:
 
 
 def _server_checkout(tmp_path: Path, *, protocol: str = PROTOCOLS, record_pass: bool = True) -> tuple[Path, str]:
-    """A checkout whose recorded pass has a working command, now on a commit whose command import raises."""
+    """A checkout whose recorded pass has a working command, now on a commit whose command import raises.
+
+    Built once per process for each variant and copied (#1341). The passed
+    commit is the parent of the one that breaks the command.
+    """
+    repo, _ = _copied_checkout(
+        (__name__, "_server_checkout", protocol, record_pass),
+        lambda built: _build_server_checkout(built, protocol=protocol, record_pass=record_pass),
+        tmp_path,
+    )
+    return repo, _git(repo, "rev-parse", "HEAD~1")
+
+
+def _build_server_checkout(tmp_path: Path, *, protocol: str, record_pass: bool) -> None:
     repo, _ = _checkout(tmp_path)
     ignored = (repo / ".gitignore").read_text(encoding="utf-8") + "/.venv/\n__pycache__/\n"
     _commit(repo, ".gitignore", ignored, "ignore what the server keeps")
@@ -111,7 +125,7 @@ def _server_checkout(tmp_path: Path, *, protocol: str = PROTOCOLS, record_pass: 
     _commit(repo, "autoscout/__main__.py", BROKEN_MAIN, "a merge that breaks the command")
     (repo / ".venv" / "bin").mkdir(parents=True)
     (repo / ".venv" / "bin" / "python").symlink_to(sys.executable)
-    return repo, passed
+    assert _git(repo, "rev-parse", "HEAD~1") == passed
 
 
 def _launch(

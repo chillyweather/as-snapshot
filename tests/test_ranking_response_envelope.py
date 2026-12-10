@@ -20,6 +20,7 @@ from autoscout.ranking_response import ranking_response_field
 from autoscout.ranking_response import unwrap_ranking_response
 from autoscout.ranking_response import validate_ranking_response_declaration
 from autoscout.source_probe import run_source_candidate_probe
+from tests.door_fakes import DoorSeam
 
 SOURCE_URL = "https://example.test/admin-ajax.php"
 DECLARED: dict[str, Any] = {"ranking_response_html_field": "html"}
@@ -133,13 +134,13 @@ def test_no_other_field_is_searched_for_markup() -> None:
 # -- Probe behaviour --------------------------------------------------------
 
 
-def test_a_declared_envelope_is_unwrapped_before_the_probe_judges_the_rows(tmp_path: Path) -> None:
+def test_a_declared_envelope_is_unwrapped_before_the_probe_judges_the_rows(door_seam: DoorSeam, tmp_path: Path) -> None:
     body = json.dumps({"html": PAGE, "post_count": 2}).encode()
+    door_seam.opener(_Transport([_FakeResponse(200), _FakeResponse(200, body)]))
     report, code = run_source_candidate_probe(
         [SOURCE_URL],
         contract_metadata=[DECLARED],
         ledger_path=tmp_path / "ledger.json",
-        opener=_Transport([_FakeResponse(200), _FakeResponse(200, body)]),
     )
 
     result = report["candidates"][0]
@@ -148,12 +149,12 @@ def test_a_declared_envelope_is_unwrapped_before_the_probe_judges_the_rows(tmp_p
     assert result["bounded_entry_count"] == 2
 
 
-def test_a_probe_envelope_failure_is_its_own_reason_code(tmp_path: Path) -> None:
+def test_a_probe_envelope_failure_is_its_own_reason_code(door_seam: DoorSeam, tmp_path: Path) -> None:
+    door_seam.opener(_Transport([_FakeResponse(200), _FakeResponse(200, PAGE.encode())]))
     report, code = run_source_candidate_probe(
         [SOURCE_URL],
         contract_metadata=[DECLARED],
         ledger_path=tmp_path / "ledger.json",
-        opener=_Transport([_FakeResponse(200), _FakeResponse(200, PAGE.encode())]),
     )
 
     result = report["candidates"][0]
@@ -162,11 +163,11 @@ def test_a_probe_envelope_failure_is_its_own_reason_code(tmp_path: Path) -> None
     assert result["reason_code"] == "response_envelope"
 
 
-def test_a_source_without_the_declaration_is_judged_on_the_whole_body(tmp_path: Path) -> None:
+def test_a_source_without_the_declaration_is_judged_on_the_whole_body(door_seam: DoorSeam, tmp_path: Path) -> None:
+    door_seam.opener(_Transport([_FakeResponse(200), _FakeResponse(200, PAGE.encode())]))
     report, code = run_source_candidate_probe(
         [SOURCE_URL],
         ledger_path=tmp_path / "ledger.json",
-        opener=_Transport([_FakeResponse(200), _FakeResponse(200, PAGE.encode())]),
     )
 
     assert code == 0

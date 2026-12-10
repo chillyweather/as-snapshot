@@ -23,8 +23,12 @@ from test_issue_968_original_edition_completion import FakeClock
 from test_issue_968_original_edition_completion import FakeGetter
 from test_issue_968_original_edition_completion import _workspace
 
+from autoscout import elapsed_time
+from autoscout import web_door
 from autoscout.__main__ import main
 from autoscout.editorial_fit_shadow import fit_model_state
+from autoscout.host_policy import POLICY_PATH
+from autoscout.host_policy import parse_policy
 from autoscout.html_review import _candidate_html
 from autoscout.isbn_completion import OPEN_LIBRARY_SEARCH_URL
 from autoscout.original_edition import build_original_edition
@@ -49,6 +53,9 @@ from autoscout.work_age import open_library_getter
 from autoscout.work_age import run_work_age_completion
 from autoscout.work_age import validate_work_age
 from autoscout.work_age import work_age_of
+from tests.door_fakes import DoorTransport
+from tests.door_fakes import StepClock
+from tests.door_fakes import install
 
 FIXTURES = Path(__file__).parent / "fixtures" / "issue-1138-work-age"
 TODAY = "2026-11-18"
@@ -348,10 +355,23 @@ def test_an_answer_resets_the_count_of_unavailable_answers():
     assert report.skipped_catalogue_unavailable == 0
 
 
-def test_the_getter_keeps_to_open_library_rate_guidance():
+def test_the_getter_keeps_to_open_library_rate_guidance(monkeypatch: pytest.MonkeyPatch):
     # Open Library asks clients without contact details for at most one request per second.
     assert MIN_REQUEST_INTERVAL_SECONDS >= 1.0
-    assert open_library_getter()._limiter.min_interval_seconds == MIN_REQUEST_INTERVAL_SECONDS
+    # The getter declares the delay to the Web Door (#1392): two requests through the real
+    # getter, over the door's seam, are that far apart on the run's clock. The table's own
+    # floor for Open Library is lowered here, so the pause is the getter's declaration.
+    document = json.loads(POLICY_PATH.read_text(encoding="utf-8"))
+    for entry in document["entries"]:
+        if entry["id"] == "open-library":
+            entry["min_delay_seconds"] = 0.5
+    monkeypatch.setattr(web_door, "_DEFAULT", web_door.WebDoor(parse_policy(document)))
+    install(monkeypatch, DoorTransport(default='{"docs": []}', content_type="application/json"))
+    with elapsed_time.installed(StepClock()) as clock:
+        getter = open_library_getter()
+        getter.get(OPEN_LIBRARY_SEARCH_URL + "?q=first")
+        getter.get(OPEN_LIBRARY_SEARCH_URL + "?q=second")
+    assert clock.sleeps == [MIN_REQUEST_INTERVAL_SECONDS]
 
 
 # ── Persistence and the command ──────────────────────────────────────────

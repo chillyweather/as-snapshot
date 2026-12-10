@@ -7,14 +7,18 @@ so the complete behavior can be tested deterministically.
 
 from __future__ import annotations
 
+import hashlib
 import inspect
+import json
 import os
 import queue
+import sys
 import threading
-import time
 from collections.abc import Callable
 from collections.abc import Iterable
+from collections.abc import Iterator
 from collections.abc import Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass
 from dataclasses import field
 from datetime import UTC
@@ -25,6 +29,8 @@ from pathlib import Path
 from typing import Any
 from typing import Protocol
 
+from autoscout import elapsed_time
+from autoscout import saved_results
 from autoscout.annual_source_audit import ANNUAL_AUDIT_STAGE_NAME
 from autoscout.annual_source_audit import annual_audit_stage_result
 from autoscout.artifact_freshness import is_fresh
@@ -34,17 +40,18 @@ from autoscout.bounded_workers import DaemonThreadPool
 from autoscout.codex_workflow import applied_capture_runtime_budget
 from autoscout.codex_workflow import finalize_codex_run
 from autoscout.codex_workflow import prepare_codex_extraction
-from autoscout.content_description import description_provenance_counts as count_description_provenance
-from autoscout.content_description import has_adjudicated_descriptions
+from autoscout.description_diagnostics import record_final_description_facts
 from autoscout.description_stage_limits import ADJUDICATION_CANDIDATE_LIMIT as ADJUDICATION_CANDIDATE_LIMIT
 from autoscout.fit_scores import fit_ordering_enabled
 from autoscout.grounded_description import OUTCOME_ORDER
 from autoscout.grounded_description import STAGE_BUDGET_SECONDS
 from autoscout.json_io import read_json
 from autoscout.json_io import write_json
+from autoscout.kept_within import size_of
 from autoscout.late_failure_leftovers import LATE_FAILURE_LEFTOVERS_STAGE
 from autoscout.late_failure_leftovers import leftover_scope
 from autoscout.model_client import ModelUsageLedger
+from autoscout.model_client import recording_model_calls
 from autoscout.model_client import recording_model_usage
 from autoscout.mvp_run_evidence import MvpRunEvidence
 from autoscout.mvp_run_evidence import bind_worklist_to_operation
@@ -58,6 +65,20 @@ from autoscout.pipeline_path import PipelinePath
 from autoscout.progress_snapshot import ProgressSnapshotWriter
 from autoscout.review_rendering import render_review
 from autoscout.run_health import run_health
+from autoscout.run_tape import REASON_CONFIG_INVALID as RUN_TAPE_CONFIG_INVALID
+from autoscout.run_tape import REASON_RECORDER_FAILED as RUN_TAPE_RECORDER_FAILED
+from autoscout.run_tape import RUN_TAPE_STAGE
+from autoscout.run_tape import START_FIRST
+from autoscout.run_tape import START_RESTART_ON_UPDATED_CODE
+from autoscout.run_tape import START_SECOND_ATTEMPT
+from autoscout.run_tape import STATUS_PRUNE_FAILED as RUN_TAPE_PRUNE_FAILED
+from autoscout.run_tape import STATUS_PRUNED as RUN_TAPE_PRUNED
+from autoscout.run_tape import TAPE_DIRECTORY
+from autoscout.run_tape import RunTapeRecorder
+from autoscout.run_tape import in_stage as in_tape_stage
+from autoscout.run_tape import night_facts
+from autoscout.run_tape import retention_limits
+from autoscout.run_tape import tape_selection
 from autoscout.runtime_budget import FINALIZATION_RESERVE_SECONDS
 from autoscout.runtime_budget import KIRKUS_PASS_RUNTIME_BUDGET_SECONDS
 from autoscout.runtime_budget import PM_PASS_RUNTIME_BUDGET_SECONDS
@@ -72,6 +93,7 @@ from autoscout.secret_redaction import contains_secret
 from autoscout.secret_redaction import redact_structure
 from autoscout.source_page_identity import incomplete_coverage_from_run
 from autoscout.source_row_history import recorded_departures
+from autoscout.state_store import BackendSelection
 from autoscout.state_store import Collection
 from autoscout.state_store import StateStore
 from autoscout.state_store import StateStoreError
@@ -86,16 +108,19 @@ from autoscout.state_store.layout import shard_files
 from autoscout.state_store.marker import BACKEND_MARKER_FILE
 from autoscout.toolchain_preflight import STAGE_ZERO_NAME
 from autoscout.toolchain_preflight import build_stage_zero_result
+from autoscout.toolchain_preflight import check_host_policy
 from autoscout.toolchain_preflight import probe_codex_toolchain
 from autoscout.toolchain_preflight import probe_discovery_adapter
 from autoscout.unexpected_error import UNEXPECTED_ERROR_STAGE
 from autoscout.unexpected_error import exception_facts
 from autoscout.unexpected_error import keep_exception
+from autoscout.virtual_time import checkpoint_label
 from autoscout.weekly_progress import KIRKUS_WAIT_STAGE
 from autoscout.weekly_progress import WeeklyProgressPresentation
 from autoscout.weekly_report import WEEKLY_REPORT_ARTIFACTS
 from autoscout.weekly_report import WeeklyReportSnapshot
 from autoscout.weekly_report import WeeklyReportStore
+from autoscout.weekly_report import WeeklyReportTransactionInProgress
 from autoscout.weekly_report import read_run_history
 
 
@@ -132,6 +157,8 @@ LAST_PASSED_CODE_PLAN = "last_passed_code_plan"
 
 # The stage of the gate on new code (#1124); its failed entry names the commit.
 CODE_GATE_STAGE = "code-gate"
+# Where state a pulled commit changed is brought into the SQLite database (#1331).
+STATE_IMPORT_STAGE = "state-import"
 
 # The preflight reasons that mean another run holds the run lock. A scheduled
 # run skips on them only when the lock's owner is verifiably alive.
@@ -436,6 +463,10 @@ class WeeklyWorkflowAdapters:
     # Live mailbox reads and subscriber downloads. ``None`` means the weekly run
     # never starts the PW pass; the weekly command binds it, so no test reaches PW.
     pw_precollection: PwPrecollectionAdapter | None = None
+    # Ourhouse's rights requests pulled from Housedb inside a tunnel window (issue
+    # #1239). ``None`` means the weekly run never starts the tunnel or reaches
+    # Housedb; the weekly command binds it, so no test reaches ``systemctl`` or Housedb.
+    housedb_precollection: Any | None = None
     # Live page and catalogue reads (issue #979). ``None`` means the weekly
     # run never completes ISBNs; the weekly command binds it, so no test
     # reaches the network.
@@ -454,6 +485,18 @@ class WeeklyWorkflowAdapters:
     # ``russian_edition_completion: true`` in the weekly config, so no test
     # reaches the network or the model.
     russian_edition_completion: Any | None = None
+    # The offline marks of Ourhouse's rights requests (issue #1241), read from
+    # the machine-local Housedb cache. ``None`` means the weekly run never reads
+    # the cache; the weekly command binds it, so no test reads a real cache.
+    housedb_rights_requests: Any | None = None
+    # Candidates looked up in Ourhouse's catalogue in Housedb inside a tunnel window
+    # (issue #1240). ``None`` means the weekly run never starts the tunnel for
+    # it or reaches Housedb; the weekly command binds it, so no test reaches Housedb.
+    housedb_catalogue: Any | None = None
+    # The offline Amazon List Marks (issue #1322), read from the machine-local
+    # Amazon list history. ``None`` means the weekly run never reads the
+    # history; the weekly command binds it, so no test reads a real history.
+    amazon_lists: Any | None = None
     # A model call per PM-only book with a usable deal logline (issue #950).
     # ``None`` means the weekly run never writes logline descriptions; the
     # weekly command binds it, and it also needs ``pm_logline_descriptions:
@@ -470,6 +513,24 @@ class WeeklyWorkflowAdapters:
     # the weekly command binds it with ``bind_code_gate``, so no test runs the
     # real check.
     code_gate: Any | None = None
+    # The repository whose ``data/run-tapes/`` keeps this run's Run Tape and
+    # whose HEAD is the state the night starts from (issue #1362). ``None``
+    # means the run is never taped; ``weekly_adapters`` sets it, and a tape is
+    # also only written with ``"run_tape": {"record": true}`` in the weekly
+    # config, so no test writes a tape it did not ask for.
+    run_tape_root: Path | None = None
+
+
+def _codex_not_checked_for_host_policy() -> dict[str, Any]:
+    """The Codex slot of a Stage 0 that stopped on the Host Policy before the Codex check ran (#1388)."""
+    return {
+        "status": "unknown",
+        "reason_code": "codex_check_unknown",
+        "message": "The Codex toolchain was not checked: the Host Policy is unusable.",
+        "model": "",
+        "cli_version": "",
+        "detail": {"probe": "not run"},
+    }
 
 
 def _editorial_fit_shadow_enabled(config_path: Path) -> bool:
@@ -889,6 +950,7 @@ STAGE_ORDER = [
     "original-edition-completion",
     "work-age-completion",
     "russian-edition-completion",
+    "amazon-lists",
     "review",
     "health",
     "open-review",
@@ -923,6 +985,12 @@ class _WeeklyRunContext:
     # The token counts of the run's Claude API calls (Issue #1149); each log
     # entry carries the calls finished since the entry before it.
     model_usage: ModelUsageLedger | None = field(init=False, default=None)
+    # The run's Run Tape recorder (Issue #1362); ``None`` when the run is not taped.
+    tape: RunTapeRecorder | None = field(init=False, default=None)
+    # Whether the start reached the scan of its tape before the commit (#1366).
+    tape_scanned: bool = field(init=False, default=False)
+    # In a Night Replay, whether the night's machine had Housedb, from its saved result (#1368); ``None`` elsewhere.
+    taped_housedb_configured: bool | None = field(init=False, default=None)
     kirkus_failures: queue.SimpleQueue[tuple[str, str]] = field(init=False)
     progress: WeeklyProgressPresentation = field(init=False)
     # _start_operation: the run's canonical state, ``None`` without a state directory
@@ -936,6 +1004,11 @@ class _WeeklyRunContext:
     operational_source_problems: list[dict[str, str]] = field(init=False)
     # The sources a Kirkus, PM or PW pass named a problem for: those always ask for attention (#1125).
     pass_problem_names: set[str] = field(init=False)
+    # Attempts of a pass with no source run of its own (the Housedb pass, #1239), counted in the failure streaks.
+    pass_attempts: list[dict[str, Any]] = field(init=False)
+    # The passes that named a problem beside a successful attempt (the Amazon lists' earlier date, #1324): the
+    # attempt reset the streak, so the problem is below the threshold, listed and asking for nothing.
+    collected_pass_problem_names: set[str] = field(init=False)
     capture_timing: dict[str, Any] = field(init=False)
     kirkus_future: DaemonFuture | None = field(init=False)
     kirkus_source_name: str = field(init=False)
@@ -994,11 +1067,34 @@ class _WeeklyRunContext:
         self.operational_source_problems.append(problem)
         self.pass_problem_names.add(problem.get("source_name", ""))
 
+    def add_pass_attempt(self, attempt: dict[str, Any], problem: dict[str, str] | None = None) -> None:
+        """Count a pass's attempt like a source's (#1239), and name its problem as an ordinary source problem.
+
+        Unlike :meth:`add_pass_problem`, a failure asks for attention only at
+        the streak threshold: the pass loses nothing a later night does not bring back.
+        """
+        from autoscout.source_failure_streaks import SUCCESS
+        from autoscout.source_failure_streaks import attempt_kind
+
+        self.pass_attempts.append(attempt)
+        if problem is not None:
+            self.operational_source_problems.append(problem)
+            if attempt_kind(attempt) == SUCCESS:
+                self.collected_pass_problem_names.add(problem.get("source_name", ""))
+
     def announce(self, stage: str) -> None:
+        if self.tape is not None:
+            self.tape.enter_stage(stage)
+        # In a Night Replay the clock moves to when the night announced the stage (#1369).
+        elapsed_time.passed(checkpoint_label(stage))
         if self.adapters.presentation is not None:
             self.adapters.presentation.announce(stage)
 
     def log_stage(self, stage: str, status: str, **extra: Any) -> None:
+        # The time the night logged the stage, kept on its tape; in a replay the clock moves to it (#1369).
+        if self.tape is not None:
+            self.tape.note_checkpoint(checkpoint_label(stage, status))
+        elapsed_time.passed(checkpoint_label(stage, status))
         entry: dict[str, Any] = {"stage": stage, "status": status, "at": _now_iso()}
         entry.update(extra)
         model_calls = self.model_usage.drain() if self.model_usage is not None else []
@@ -1006,8 +1102,17 @@ class _WeeklyRunContext:
             entry["model_calls"] = model_calls
         entry = stamp_entry(entry, self.run_id)
         self.log.append(entry)
-        sanitized = _sanitize_log_entry(entry)
+        sanitized = _sanitized_log_entry(entry)
         _persist_log(self.log_path, sanitized)
+        self._log_tape_problems()
+
+    def _log_tape_problems(self) -> None:
+        """Log each problem the Run Tape recorder reported as its own entry (Issue #1362)."""
+        if self.tape is None:
+            return
+        for problem in self.tape.drain_problems():
+            extra = {"detail": dict(problem.detail)} if problem.detail else {}
+            self.log_stage(RUN_TAPE_STAGE, problem.status, reason_code=problem.reason_code, **extra)
 
     def record_progress_snapshot_failure(self, stage: str, reason: str) -> None:
         workflow_stage = {"capture": "capture", "extraction": "codex"}.get(stage, stage)
@@ -1026,12 +1131,29 @@ class _WeeklyRunContext:
         )
 
 
+def _journal_tape_problems(recorder: RunTapeRecorder) -> None:
+    """Write each problem the recorder reported as it closed to stderr, the run server's journal (#1366).
+
+    Closing comes after the run's commit, so these (a tape deleted by the
+    scan of a start that raised or of the final manifest, a tape that could
+    not be deleted, a final manifest not written) can no longer reach the
+    workflow log. One line each: the stage, the status, the reason code and
+    the detail, which never holds a value. Never raises.
+    """
+    try:
+        for problem in recorder.drain_problems():
+            detail = f" {json.dumps(dict(problem.detail), sort_keys=True)}" if problem.detail else ""
+            print(f"{RUN_TAPE_STAGE}: {problem.status} {problem.reason_code}{detail}", file=sys.stderr, flush=True)
+    except Exception:
+        pass
+
+
 class WeeklyWorkflow:
     def __init__(
         self,
         adapters: WeeklyWorkflowAdapters | None = None,
         *,
-        monotonic: Callable[[], float] = time.monotonic,
+        monotonic: Callable[[], float] = elapsed_time.monotonic,
         scheduled: bool = False,
         second_attempt: bool = False,
         on_prior_run: Callable[[PriorRun | None], None] | None = None,
@@ -1120,8 +1242,9 @@ class WeeklyWorkflow:
         self._kirkus_stop = threading.Event()
         self._kirkus_pool: DaemonThreadPool | None = None
         try:
-            with recording_model_usage() as model_usage:
+            with recording_model_usage() as model_usage, self._taping(config_path) as tape:
                 self._model_usage = model_usage
+                self._tape = tape
                 return self._run(config_path, output_dir, state_dir)
         except BaseException as exc:
             # Recorded while this run still owns the guard, so no other run's log is written to (#1158).
@@ -1136,6 +1259,78 @@ class WeeklyWorkflow:
                     self._adapters.repository.release_guard()
                 except Exception:
                     pass
+
+    @contextmanager
+    def _taping(self, config_path: Path) -> Iterator[RunTapeRecorder | None]:
+        """Record the run's model calls on a Run Tape while the run runs, when the weekly config asks (#1362).
+
+        The tape is complete when the run returns, whatever its outcome, and
+        incomplete when an exception leaves it. The recorder never raises.
+        """
+        recorder = self._run_tape_recorder(config_path)
+        if recorder is None:
+            yield None
+            return
+        from autoscout.web_tape import recording_web_requests
+
+        # The web tape (#1364) is finished by ``recorder.close`` and stops recording when the block ends.
+        with recording_model_calls(recorder), recording_web_requests(recorder):
+            try:
+                yield recorder
+            except BaseException:
+                recorder.close(complete=False)
+                _journal_tape_problems(recorder)
+                raise
+            recorder.close(complete=True)
+            _journal_tape_problems(recorder)
+
+    def _run_tape_recorder(self, config_path: Path) -> RunTapeRecorder | None:
+        """The recorder of this start, ``None`` when it is not taped; never raises."""
+        try:
+            root = getattr(self._adapters, "run_tape_root", None)
+            if root is None:
+                return None
+            try:
+                config = read_json(config_path, default={})
+            except (OSError, ValueError):
+                return None
+            selection = tape_selection(config)
+            if selection is None:
+                return RunTapeRecorder.refused(RUN_TAPE_CONFIG_INVALID)
+            if not selection.anything:
+                return None
+            repository = Path(root)
+            limits, limit_errors = retention_limits(config)
+            return RunTapeRecorder(
+                repository / TAPE_DIRECTORY,
+                start=self._start_of_night(),
+                facts=lambda: night_facts(repository, config_path),
+                initial_stage=STAGE_ZERO_NAME,
+                retention=limits,
+                retention_unusable=bool(limit_errors),
+                selection=selection,
+            )
+        except Exception:
+            return RunTapeRecorder.refused(RUN_TAPE_RECORDER_FAILED)
+
+    def _start_of_night(self) -> dict[str, Any]:
+        """Which start of the night this is, for the Run Tape's manifest."""
+        from autoscout.code_gate_fallback import FALLBACK_ENV
+        from autoscout.code_gate_fallback import started_from_last_passed
+
+        restarted = bool(os.environ.get(RESTARTED_ENV) or os.environ.get(ENVIRONMENT_UPDATED_ENV))
+        if restarted:
+            kind = START_RESTART_ON_UPDATED_CODE
+        elif self._second_attempt:
+            kind = START_SECOND_ATTEMPT
+        else:
+            kind = START_FIRST
+        return {
+            "kind": kind,
+            "second_attempt": self._second_attempt,
+            "restarted_on_updated_code": restarted,
+            "last_passed_code": started_from_last_passed(os.environ) or bool(os.environ.get(FALLBACK_ENV)),
+        }
 
     def _record_escaping_exception(self, exc: BaseException, config_path: Path, output_dir: Path) -> None:
         """Log the kind and location of an exception that is leaving the run, unless it is a normal exit."""
@@ -1192,6 +1387,9 @@ class WeeklyWorkflow:
             run_id=run_id,
         )
         run.model_usage = getattr(self, "_model_usage", None)
+        run.tape = getattr(self, "_tape", None)
+        if run.tape is not None:
+            run.tape.note_operation(run_id, effective_date)
 
         for adapter in (
             self._adapters.capture,
@@ -1525,6 +1723,12 @@ class WeeklyWorkflow:
                     reason="state_backend_conflict",
                     operation_id=run.run_id,
                 )
+        # State a pulled commit changed is brought into the database before the
+        # store opens, or the run stops here instead of at its export (#1331).
+        if run.state_dir is not None:
+            stopped = _import_pulled_state(run, run.state_dir, state_backend)
+            if stopped is not None:
+                return stopped
         # Every later stage that moved to the State Store uses this one store,
         # so the whole run reads and writes the backend recorded here.
         run.state_store = None if run.state_dir is None else open_state_store(run.state_dir, state_backend)
@@ -1574,9 +1778,17 @@ class WeeklyWorkflow:
         # GET /health so it spends no Brave quota. Every check is three-state
         # (pass/fail or pass/degraded/unknown) so inconclusive is never
         # confused with healthy.
-        stage_zero_codex = self._probe_stage_zero_codex()
+        # The Host Policy is read first (#1388): a table that does not validate
+        # stops the run, and then no model request is spent on the Codex check.
+        host_policy_failure = check_host_policy()
+        stage_zero_codex = (
+            self._probe_stage_zero_codex() if host_policy_failure is None else _codex_not_checked_for_host_policy()
+        )
         stage_zero_discovery = self._probe_stage_zero_discovery()
-        stage_zero_result = build_stage_zero_result(stage_zero_codex, stage_zero_discovery)
+        stage_zero_result = build_stage_zero_result(
+            stage_zero_codex, stage_zero_discovery, host_policy_result=host_policy_failure
+        )
+        stage_zero_failure = host_policy_failure if host_policy_failure is not None else stage_zero_codex
         overall = str(stage_zero_result.get("overall_status", "unknown"))
         if overall == "pass":
             stage_zero_log_status = "ok"
@@ -1587,7 +1799,7 @@ class WeeklyWorkflow:
         else:
             stage_zero_log_status = "unknown"
         run.log_stage(STAGE_ZERO_NAME, stage_zero_log_status, detail=stage_zero_result)
-        if str(stage_zero_codex.get("status", "")) == "fail":
+        if str(stage_zero_failure.get("status", "")) == "fail":
             # Fail closed before capture wastes work. Persist the durable
             # summary surfacing before returning, because workflow-log.json
             # is replaced at the start of each run.
@@ -1620,7 +1832,7 @@ class WeeklyWorkflow:
                 STAGE_ZERO_NAME,
                 run.log,
                 log_path=run.log_path,
-                reason=str(stage_zero_codex.get("message", "codex toolchain not ready")),
+                reason=str(stage_zero_failure.get("message", "codex toolchain not ready")),
                 operation_id=run.run_id,
                 run_summary={"toolchain_preflight": stage_zero_result},
             )
@@ -1633,6 +1845,8 @@ class WeeklyWorkflow:
         # replay pipeline source-runs may replace the capture source-runs.
         run.operational_source_problems = []
         run.pass_problem_names = set()
+        run.pass_attempts = []
+        run.collected_pass_problem_names = set()
         run.capture_timing = {"duration_seconds": 0.0, "source_runs": []}
 
         # Kirkus requests overlap the other sources' capture and extraction.
@@ -1647,8 +1861,12 @@ class WeeklyWorkflow:
             from autoscout.kirkus_precollection import configured_source
             from autoscout.kirkus_precollection import kirkus_is_due
 
+            # A replay takes the night's Kirkus result from the Run Tape, with its files put back (#1367).
+            saved = saved_results.replayed(saved_results.KIRKUS, run.config_path)
             try:
-                if kirkus_is_due(run.config_path, run.effective_date_obj):
+                if saved is not None and not saved.ran and saved.report is not None:
+                    run.log_stage(KIRKUS_STAGE_NAME, "ok", detail=saved.report)
+                if kirkus_is_due(run.config_path, run.effective_date_obj) if saved is None else saved.ran:
                     run.kirkus_source_name = str(configured_source(load_validated_config(run.config_path))["name"])
                     run.announce(KIRKUS_STAGE_NAME)
                     run.log_stage(KIRKUS_STAGE_NAME, "started")
@@ -1656,7 +1874,11 @@ class WeeklyWorkflow:
                     run.progress.start_kirkus(kirkus_budget)
                     self._kirkus_pool = DaemonThreadPool(1, thread_name_prefix="kirkus-pass-")
                     run.kirkus_future = self._kirkus_pool.submit(
-                        kirkus_precollection.collect,
+                        # Its web requests are its own stage's while capture runs beside it (#1364).
+                        in_tape_stage(
+                            KIRKUS_STAGE_NAME,
+                            kirkus_precollection.collect if saved is None else saved_results.as_pass(saved),
+                        ),
                         run.config_path,
                         run.output_dir,
                         run.effective_date_obj,
@@ -1666,16 +1888,18 @@ class WeeklyWorkflow:
                         write_snapshot=False,
                         stop_requested=self._kirkus_stop,
                     )
+                elif saved is None:
+                    # Not due: the result capture reads came from the pass's own timer.
+                    saved_results.save(run.tape, saved_results.KIRKUS, run.config_path, ran=False, report=None)
             except Exception as exc:
                 # No outcome of the pass may stop the run; capture then reads the
                 # previous result and names it, as before (#816).
                 run.kirkus_future = None
                 run.progress.finish_kirkus()
-                run.log_stage(
-                    KIRKUS_STAGE_NAME,
-                    "ok",
-                    detail={"status": "not_collected", **keep_exception(exc, KIRKUS_STAGE_NAME)},
-                )
+                detail = {"status": "not_collected", **keep_exception(exc, KIRKUS_STAGE_NAME)}
+                run.log_stage(KIRKUS_STAGE_NAME, "ok", detail=detail)
+                if saved is None:
+                    saved_results.save(run.tape, saved_results.KIRKUS, run.config_path, ran=False, report=detail)
         return None
 
     def _run_pm_pass(self, run: _WeeklyRunContext) -> WeeklyWorkflowResult | None:
@@ -1708,21 +1932,27 @@ class WeeklyWorkflow:
 
             if pm_config_path(run.config_path).is_file():
                 run.announce(PM_STAGE_NAME)
-                try:
-                    pm_result = pm_precollection.collect(
-                        run.config_path,
-                        run.output_dir,
-                        presentation=run.progress,
-                        failure_recorder=run.record_progress_snapshot_failure,
-                        budget_seconds=min(PM_PASS_RUNTIME_BUDGET_SECONDS, run.remaining_source_seconds()),
-                        run_date=run.effective_date_obj,
-                    )
-                except Exception as exc:
-                    pm_result = {
-                        "status": "not_collected",
-                        "reason_code": "unexpected_error",
-                        **keep_exception(exc, PM_STAGE_NAME),
-                    }
+
+                def run_pm_pass() -> dict[str, Any]:
+                    try:
+                        report: dict[str, Any] = pm_precollection.collect(
+                            run.config_path,
+                            run.output_dir,
+                            presentation=run.progress,
+                            failure_recorder=run.record_progress_snapshot_failure,
+                            budget_seconds=min(PM_PASS_RUNTIME_BUDGET_SECONDS, run.remaining_source_seconds()),
+                            run_date=run.effective_date_obj,
+                        )
+                        return report
+                    except Exception as exc:
+                        return {
+                            "status": "not_collected",
+                            "reason_code": "unexpected_error",
+                            **keep_exception(exc, PM_STAGE_NAME),
+                        }
+
+                # Saved on the Run Tape as the night received it, and answered from it in a replay (#1367).
+                pm_result = saved_results.received(run.tape, saved_results.PM, run.config_path, run_pm_pass)
                 # Never log a pass as failed: that status names what stopped a run.
                 run.log_stage(PM_STAGE_NAME, "ok", detail=pm_result)
                 pm_problem = pm_source_problem(pm_result, pm_source_name(run.config_path))
@@ -1760,26 +1990,108 @@ class WeeklyWorkflow:
 
             if pw_config_path(run.config_path).is_file():
                 run.announce(PW_STAGE_NAME)
-                try:
-                    pw_result = pw_precollection.collect(
-                        run.config_path,
-                        run.output_dir,
-                        presentation=run.progress,
-                        failure_recorder=run.record_progress_snapshot_failure,
-                        budget_seconds=min(PW_PASS_RUNTIME_BUDGET_SECONDS, run.remaining_source_seconds()),
-                        run_date=run.effective_date_obj,
-                    )
-                except Exception as exc:
-                    pw_result = {
-                        "status": "not_collected",
-                        "reason_code": "unexpected_error",
-                        **keep_exception(exc, PW_STAGE_NAME, omit_message=True),
-                    }
+
+                def run_pw_pass() -> dict[str, Any]:
+                    try:
+                        report: dict[str, Any] = pw_precollection.collect(
+                            run.config_path,
+                            run.output_dir,
+                            presentation=run.progress,
+                            failure_recorder=run.record_progress_snapshot_failure,
+                            budget_seconds=min(PW_PASS_RUNTIME_BUDGET_SECONDS, run.remaining_source_seconds()),
+                            run_date=run.effective_date_obj,
+                        )
+                        return report
+                    except Exception as exc:
+                        return {
+                            "status": "not_collected",
+                            "reason_code": "unexpected_error",
+                            **keep_exception(exc, PW_STAGE_NAME, omit_message=True),
+                        }
+
+                # Saved on the Run Tape as the night received it, and answered from it in a replay (#1367).
+                pw_result = saved_results.received(run.tape, saved_results.PW, run.config_path, run_pw_pass)
                 # Never log a pass as failed: that status names what stopped a run.
                 run.log_stage(PW_STAGE_NAME, "ok", detail=pw_result)
                 pw_problem = pw_source_problem(pw_result, pw_source_name(run.config_path))
                 if pw_problem is not None:
                     run.add_pass_problem(pw_problem)
+        return None
+
+    def _run_housedb_pass(self, run: _WeeklyRunContext) -> WeeklyWorkflowResult | None:
+        """Ourhouse's rights requests, pulled inside a tunnel window, or on a resumed operation the pass it made."""
+        # Issue #1239: before capture, only where Housedb is configured on this machine; the offline
+        # marks stage of #1241 reads the cache it refreshed. No outcome of it stops the run.
+        stage = getattr(self._adapters, "housedb_precollection", None)
+        if stage is None:
+            return None
+        from autoscout.housedb_precollection import WEEKLY_STAGE_NAME as HOUSEDB_STAGE_NAME
+        from autoscout.housedb_precollection import streak_attempt as housedb_streak_attempt
+        from autoscout.housedb_precollection import weekly_source_problem as housedb_source_problem
+
+        if run.is_same_op_retry:
+            # A resumed operation opens no second window, but keeps naming the pass it already made.
+            retained = next(
+                (
+                    entry.get("detail")
+                    for entry in reversed(run.log)
+                    if entry.get("stage") == HOUSEDB_STAGE_NAME and entry.get("status") == "ok"
+                ),
+                None,
+            )
+            if isinstance(retained, dict):
+                run.add_pass_attempt(housedb_streak_attempt(retained), housedb_source_problem(retained))
+                from autoscout.housedb_precollection import name_tunnel_still_up
+
+                name_tunnel_still_up(run, retained)
+            return None
+        from autoscout.housedb_check import CHECK_DEADLINE_SECONDS
+        from autoscout.housedb_precollection import PULL_DEADLINE_SECONDS
+        from autoscout.housedb_precollection import heartbeat_snapshot
+        from autoscout.housedb_precollection import name_tunnel_stop_failure
+
+        # A replay takes whether the night had Housedb, the pass's report and the cache it left from the tape (#1368).
+        saved = saved_results.replayed(saved_results.HOUSEDB, run.config_path)
+        if saved is not None:
+            run.taped_housedb_configured = saved.ran
+        if not (saved.ran if saved is not None else self._housedb_configured(run)):
+            if saved is None:
+                saved_results.save(run.tape, saved_results.HOUSEDB, run.config_path, ran=False, report=None)
+            return None
+        run.announce(HOUSEDB_STAGE_NAME)
+        started = run.monotonic()
+        try:
+            if saved is not None:
+                result = dict(saved.report or {})
+            else:
+                remaining = run.remaining_source_seconds()
+                result = stage.collect(
+                    deadline_seconds=min(PULL_DEADLINE_SECONDS, remaining),
+                    # The doctor reads the pass's live snapshot against this budget, as for the PM and PW passes.
+                    output_dir=run.output_dir,
+                    presentation=run.progress,
+                    failure_recorder=run.record_progress_snapshot_failure,
+                    budget_seconds=min(CHECK_DEADLINE_SECONDS + PULL_DEADLINE_SECONDS, remaining),
+                )
+        except Exception as exc:
+            result = {
+                "status": "not_collected",
+                "reason_code": "unexpected_error",
+                **keep_exception(exc, HOUSEDB_STAGE_NAME, omit_message=True),
+            }
+        if saved is None:
+            seconds = run.monotonic() - started
+            saved_results.save(run.tape, saved_results.HOUSEDB, run.config_path, ran=True, report=result, seconds=seconds)
+        # Never log a pass as failed: that status names what stopped a run.
+        run.log_stage(HOUSEDB_STAGE_NAME, "ok", detail=result)
+        problem = housedb_source_problem(result)
+        run.add_pass_attempt(housedb_streak_attempt(result), problem)
+        name_tunnel_stop_failure(run, result)
+        if problem is not None:
+            return None
+        announce_snapshot = getattr(run.adapters.presentation, "announce_progress_snapshot", None)
+        if callable(announce_snapshot):
+            announce_snapshot(heartbeat_snapshot(result))
         return None
 
     def _capture(self, run: _WeeklyRunContext) -> WeeklyWorkflowResult | None:
@@ -1913,6 +2225,15 @@ class WeeklyWorkflow:
                 run.progress.finish_kirkus()
                 # Never log a pass as failed: that status names what stopped a run.
                 run.log_stage("kirkus-precollection", "ok", detail=kirkus_result)
+                # The result as the night received it, with the files late capture reads (#1367).
+                saved_results.save(
+                    run.tape,
+                    saved_results.KIRKUS,
+                    run.config_path,
+                    ran=True,
+                    report=kirkus_result,
+                    seconds=kirkus_result.get("duration_seconds", 0.0),
+                )
             else:
                 # The attempt counts even if the process died before the pass
                 # returned. Capture reads its retained partial/older result.
@@ -2433,7 +2754,9 @@ class WeeklyWorkflow:
             return None
         # The stage is not in the run's worst case (autoscout.run_time_limit):
         # it takes only what is left of it after the stages that follow.
-        seconds_left = russian_edition_seconds_left(run.monotonic() - run.operation_started_monotonic)
+        seconds_left = russian_edition_seconds_left(
+            run.monotonic() - run.operation_started_monotonic, catalogue_eligible=self._catalogue_eligible(run)
+        )
         if seconds_left < RUSSIAN_EDITION_MIN_SECONDS:
             run.log_stage(
                 RUSSIAN_EDITION_STAGE_NAME,
@@ -2467,6 +2790,231 @@ class WeeklyWorkflow:
             "failed" if russian_result.get("status") not in {"ok", "skipped"} else str(russian_result["status"]),
             detail=russian_result,
         )
+        return None
+
+    def _catalogue_eligible(self, run: _WeeklyRunContext) -> bool:
+        """Whether the catalogue pass will run tonight, so earlier stages leave it its time (#1240)."""
+        if getattr(self._adapters, "housedb_catalogue", None) is None or run.is_same_op_retry:
+            return False
+        return self._housedb_configured(run)
+
+    @staticmethod
+    def _housedb_configured(run: _WeeklyRunContext) -> bool:
+        """Whether Housedb is configured on the machine the night runs on.
+
+        A Night Replay never asks its own machine (#1368): it takes the
+        answer the night saved with its Housedb pass, and without one, no Housedb.
+        """
+        if saved_results.replaying():
+            return bool(run.taped_housedb_configured)
+        from autoscout.housedb_client import is_configured as housedb_configured
+
+        try:
+            return bool(housedb_configured())
+        except Exception:
+            return False
+
+    def _check_ourhouse_catalogue(self, run: _WeeklyRunContext) -> WeeklyWorkflowResult | None:
+        """Tonight's undecided Candidates looked up in Ourhouse's catalogue in Housedb, inside a tunnel window; advisory."""
+        # Issue #1240: after the Russian editions and before the rights-request marks, so both
+        # Housedb facts are in the same render. Only where Housedb is configured; no outcome stops the run.
+        stage = getattr(self._adapters, "housedb_catalogue", None)
+        if stage is None:
+            return None
+        from autoscout.housedb_catalogue_stage import STAGE_NAME as CATALOGUE_STAGE_NAME
+        from autoscout.housedb_catalogue_stage import streak_attempt
+        from autoscout.housedb_catalogue_stage import weekly_problem
+
+        if run.is_same_op_retry:
+            # A resumed operation opens no second window, but keeps naming the pass it already made.
+            retained = next(
+                (
+                    entry.get("detail")
+                    for entry in reversed(run.log)
+                    if entry.get("stage") == CATALOGUE_STAGE_NAME and entry.get("status") == "ok"
+                ),
+                None,
+            )
+            if isinstance(retained, dict):
+                run.add_pass_attempt(streak_attempt(retained), weekly_problem(retained))
+                from autoscout.housedb_precollection import name_tunnel_still_up
+
+                name_tunnel_still_up(run, retained)
+            return None
+        from autoscout.housedb_catalogue_stage import CATALOGUE_DEADLINE_SECONDS
+        from autoscout.housedb_catalogue_stage import CATALOGUE_MIN_SECONDS
+        from autoscout.housedb_catalogue_stage import heartbeat_snapshot
+        from autoscout.run_time_limit import housedb_catalogue_seconds_left
+
+        # A replay takes the night's decision from the tape, and runs the stage on the night's lookups (#1368).
+        saved = saved_results.replayed(saved_results.HOUSEDB_CATALOGUE, run.config_path)
+        if saved is not None and not saved.ran:
+            if saved.report is not None:
+                run.log_stage(CATALOGUE_STAGE_NAME, "skipped", detail=saved.report)
+            return None
+        seconds_left = CATALOGUE_DEADLINE_SECONDS
+        if saved is None:
+            if not self._housedb_configured(run):
+                saved_results.save(run.tape, saved_results.HOUSEDB_CATALOGUE, run.config_path, ran=False, report=None)
+                return None
+            seconds_left = housedb_catalogue_seconds_left(run.monotonic() - run.operation_started_monotonic)
+            if seconds_left < CATALOGUE_MIN_SECONDS:
+                # Not in the run's worst case: with too little of it left, the books wait for another night.
+                detail = {"status": "skipped", "reason": "run_time_limit", "seconds_left": int(seconds_left)}
+                run.log_stage(CATALOGUE_STAGE_NAME, "skipped", detail=detail)
+                saved_results.save(run.tape, saved_results.HOUSEDB_CATALOGUE, run.config_path, ran=False, report=detail)
+                return None
+        run.announce(CATALOGUE_STAGE_NAME)
+        report_store = WeeklyReportStore(run.output_dir)
+        lookups = _saved_lookups(run, saved)
+        started = run.monotonic()
+        try:
+            result = stage.complete(
+                run.output_dir,
+                run.state_dir or run.output_dir,
+                effective_date=run.effective_date,
+                state_store=run.stage_store(),
+                # Taken only around the write, after the tunnel is closed, as the Russian-edition stage does.
+                publish_lock=lambda: report_store.transaction(CATALOGUE_STAGE_NAME),
+                deadline_seconds=min(CATALOGUE_DEADLINE_SECONDS, seconds_left),
+                presentation=run.progress,
+                failure_recorder=run.record_progress_snapshot_failure,
+                **({} if lookups is None else {"lookups": lookups}),
+            )
+        except Exception as exc:
+            result = {
+                "status": "not_checked",
+                "stopped": "failure",
+                "reason_code": "unexpected_error",
+                **keep_exception(exc, CATALOGUE_STAGE_NAME, omit_message=True),
+            }
+        if saved is None:
+            saved_results.save(
+                run.tape,
+                saved_results.HOUSEDB_CATALOGUE,
+                run.config_path,
+                ran=True,
+                report=result,
+                seconds=run.monotonic() - started,
+                answers={"lookups": getattr(lookups, "answer", None)},
+            )
+        # Never log a pass as failed: that status names what stopped a run.
+        run.log_stage(CATALOGUE_STAGE_NAME, "ok", detail=result)
+        problem = weekly_problem(result)
+        run.add_pass_attempt(streak_attempt(result), problem)
+        from autoscout.housedb_precollection import name_tunnel_stop_failure
+
+        name_tunnel_stop_failure(run, result)
+        announce_snapshot = getattr(run.adapters.presentation, "announce_progress_snapshot", None)
+        # The counts are relayed whenever books were checked, a partial pass's included; its caveat is named apart.
+        if result.get("checked") and callable(announce_snapshot):
+            announce_snapshot(heartbeat_snapshot(result))
+        return None
+
+    def _mark_ourhouse_rights_requests(self, run: _WeeklyRunContext) -> WeeklyWorkflowResult | None:
+        """Ourhouse's rights-request marks from the machine-local Housedb cache; advisory and offline."""
+        # Issue #1241: after the Russian editions, before the refresh and the
+        # render, so the review shows the marks of this run. No network: the
+        # cache is pulled by the Housedb pass before capture (#1239). Advisory: no
+        # outcome of it stops the run, and the mark is nothing the refresh derives.
+        stage = getattr(self._adapters, "housedb_rights_requests", None)
+        if stage is None:
+            return None
+        from autoscout.housedb_rights_stage import STAGE_NAME as HOUSEDB_RIGHTS_STAGE_NAME
+
+        run.announce(HOUSEDB_RIGHTS_STAGE_NAME)
+        report_store = WeeklyReportStore(run.output_dir)
+        result: dict[str, Any]
+        # Issue #1345: two handlers. The inner one catches the stage's own error inside the transaction, which
+        # leaves its marker behind when an exception passes through it. The outer one catches a report lock
+        # another writer holds as the stage starts: nothing is written, the stage is skipped, the run goes on.
+        try:
+            with report_store.transaction(HOUSEDB_RIGHTS_STAGE_NAME):
+                try:
+                    result = stage.complete(
+                        run.output_dir,
+                        run.state_dir or run.output_dir,
+                        effective_date=run.effective_date,
+                        state_store=run.stage_store(),
+                    )
+                except Exception as exc:
+                    result = {"status": "failed", "exception_type": type(exc).__name__}
+        except WeeklyReportTransactionInProgress:
+            result = {"status": "skipped", "reason": "weekly_report_transaction_in_progress"}
+        run.log_stage(
+            HOUSEDB_RIGHTS_STAGE_NAME,
+            "failed" if result.get("status") not in {"ok", "skipped"} else str(result["status"]),
+            detail=result,
+        )
+        # Marks this run did not refresh are named in the completion, for this stage alone (#1241).
+        from autoscout.housedb_rights_stage import track_record_problem
+        from autoscout.housedb_rights_stage import weekly_problem
+
+        problem = weekly_problem(result, self._housedb_configured(run), today=run.effective_date_obj)
+        if problem is not None:
+            _name_rights_request_problem(run, problem, stage_failed=result.get("status") not in {"ok", "skipped"})
+        # An unusable rights-holder rules file (#1257) is named apart: the marks were refreshed all the same.
+        rules_problem = track_record_problem(result)
+        if rules_problem is not None:
+            run.add_pass_problem(rules_problem)
+        return None
+
+    def _mark_amazon_lists(self, run: _WeeklyRunContext) -> WeeklyWorkflowResult | None:
+        """The Amazon List Marks from the machine-local Amazon list history; advisory and offline."""
+        # Issue #1322: after every completion stage, ISBN completion included, so ISBNs learned in this
+        # run are looked up, and before the refresh and the render. No network, and no list pass is
+        # started or waited for: the stage reads what the history holds. No outcome of it stops the run,
+        # and the mark is nothing the refresh derives, nor anything order, tabs or visibility read.
+        stage = getattr(self._adapters, "amazon_lists", None)
+        if stage is None:
+            return None
+        from autoscout.amazon_list_stage import STAGE_NAME as AMAZON_LISTS_STAGE_NAME
+
+        run.announce(AMAZON_LISTS_STAGE_NAME)
+        report_store = WeeklyReportStore(run.output_dir)
+        # A replay reads the history as the night read it, from the tape; a taped night keeps its reads (#1368).
+        saved = saved_results.replayed(saved_results.AMAZON_LISTS, run.config_path)
+        history = _saved_history_reads(run, saved)
+        started = run.monotonic()
+        result: dict[str, Any]
+        try:
+            # The report transaction is taken only around the write, as the Russian-edition and catalogue
+            # stages take it: a transaction another writer holds skips the stage, with its reason code,
+            # before anything is written, and the run goes on.
+            result = stage.complete(
+                run.output_dir,
+                run.state_dir or run.output_dir,
+                effective_date=run.effective_date,
+                state_store=run.stage_store(),
+                publish_lock=lambda: report_store.transaction(AMAZON_LISTS_STAGE_NAME),
+                **({} if history is None else {"open_history": history}),
+            )
+        except Exception as exc:
+            result = {"status": "failed", "exception_type": type(exc).__name__}
+        if saved is None:
+            saved_results.save(
+                run.tape,
+                saved_results.AMAZON_LISTS,
+                run.config_path,
+                ran=True,
+                report=result,
+                seconds=run.monotonic() - started,
+                answers=getattr(history, "answer", None),
+            )
+        run.log_stage(
+            AMAZON_LISTS_STAGE_NAME,
+            "failed" if result.get("status") not in {"ok", "skipped"} else str(result["status"]),
+            detail=result,
+        )
+        # Issue #1324: a configured list without a snapshot since its due date, or a history that cannot be
+        # read, names «Amazon Best Sellers» among source problems; counted like a source, it asks for
+        # attention only at the failure-streak threshold.
+        from autoscout.amazon_list_reporting import streak_attempt as amazon_streak_attempt
+        from autoscout.amazon_list_reporting import weekly_problem as amazon_weekly_problem
+
+        attempt = amazon_streak_attempt(result)
+        if attempt is not None:
+            run.add_pass_attempt(attempt, amazon_weekly_problem(result))
         return None
 
     def _refresh_after_descriptions(self, run: _WeeklyRunContext) -> WeeklyWorkflowResult | None:
@@ -2619,6 +3167,32 @@ class WeeklyWorkflow:
         )
         return None
 
+    def _record_web_door_counts(self, run: _WeeklyRunContext) -> WeeklyWorkflowResult | None:
+        """Log the Web Door's requests and smallest gaps per Host Policy entry, for run health (#1391).
+
+        The counts are this process's (``web_door.request_counts``), so the
+        passes that run as processes of their own are not in them. A Night
+        Replay sends nothing and logs no entry. The stage never stops the run.
+        """
+        from autoscout import web_door
+        from autoscout.web_door_health import STAGE_NAME
+        from autoscout.web_door_health import log_detail
+
+        if saved_results.replaying():
+            return None
+        try:
+            detail = log_detail(web_door.request_counts())
+        except Exception as exc:  # counting must never stop the run
+            # Never "failed": that status names what stopped a run.
+            run.log_stage(
+                STAGE_NAME,
+                "ok",
+                detail={"status": "not_recorded", "reason": "counts_unavailable", "error": type(exc).__name__},
+            )
+            return None
+        run.log_stage(STAGE_NAME, "ok", detail=detail)
+        return None
+
     def _check_health(self, run: _WeeklyRunContext) -> WeeklyWorkflowResult | None:
         """Stage 9: run health, then collect readiness, description-stage and source problems."""
         # Stage 9: Health (after review, for description-coverage.json consumption)
@@ -2763,9 +3337,13 @@ class WeeklyWorkflow:
     def _record_completion_facts(self, run: _WeeklyRunContext) -> WeeklyWorkflowResult | None:
         """Write the final description coverage, description-stage counts and Stage 0 result to run-summary.json."""
         # Refresh description_coverage from the captured post-enrichment snapshot.
-        desc_cov = run.report_snapshot.json("description-coverage.json", {})
-        if desc_cov and isinstance(desc_cov, dict):
-            run.run_summary["description_coverage"] = desc_cov
+        if run.state_store is not None:
+            history_records = run.state_store.read(Collection.CANDIDATE_HISTORY)
+        else:
+            history_records = read_run_history(run.output_dir)
+        record_final_description_facts(
+            run.run_summary, run.report_snapshot.json("description-coverage.json", {}), history_records
+        )
 
         # Persist updated run-summary so canonical completion facts include
         # final description coverage and the complete description-stage counts.
@@ -2791,18 +3369,6 @@ class WeeklyWorkflow:
                     grounded_reason_counts[reason] = 0
         run.run_summary["grounded_description_counts"] = grounded_counts
         run.run_summary["grounded_description_reason_counts"] = grounded_reason_counts
-        # Provenance counts read durable state, not the run's artifacts: an
-        # adjudicated description from weeks ago still counts as
-        # adjudicated. The key is stored only once one exists, so weeks
-        # without adjudicated descriptions keep their exact summary bytes
-        # (issue #644).
-        if run.state_store is not None:
-            history_records = run.state_store.read(Collection.CANDIDATE_HISTORY)
-        else:
-            history_records = read_run_history(run.output_dir)
-        provenance_counts = count_description_provenance(history_records) if isinstance(history_records, list) else {}
-        if has_adjudicated_descriptions(provenance_counts):
-            run.run_summary["description_provenance_counts"] = provenance_counts
         if run.description_stage_report:
             run.run_summary["description_stage_report"] = run.description_stage_report
         if run.adjudication_stage_report:
@@ -2846,7 +3412,12 @@ class WeeklyWorkflow:
             recurring_attention_required=recurring_attention_required,
             ready_for_editor=run.ready_for_editor,
             source_problem_count=len(
-                attention_source_problems(run.source_problems, run.source_failure_streaks, run.pass_problem_names)
+                attention_source_problems(
+                    run.source_problems,
+                    run.source_failure_streaks,
+                    run.pass_problem_names,
+                    collected_names=run.collected_pass_problem_names,
+                )
             ),
             description_stage_problem_count=len(run.description_stage_problems),
         )
@@ -2947,6 +3518,37 @@ class WeeklyWorkflow:
             run.log_stage("state-export", "ok", detail=detail)
         return None
 
+    def _prune_run_tapes(self, run: _WeeklyRunContext) -> WeeklyWorkflowResult | None:
+        """Remove the oldest nights' Run Tapes beyond the weekly config's limits (#1370).
+
+        Only a start that records a tape prunes. It runs before the run's
+        commit, so its entry is in the published workflow log and nothing is
+        written to the tracked tree after the commit. A failure is logged and
+        never stops or changes the night.
+        """
+        report = run.tape.prune() if run.tape is not None else None
+        if report is None:
+            return None
+        if report.failure is not None:
+            run.log_stage(RUN_TAPE_STAGE, RUN_TAPE_PRUNE_FAILED, reason_code=report.failure, detail=report.detail())
+        elif report.removed_nights:
+            run.log_stage(RUN_TAPE_STAGE, RUN_TAPE_PRUNED, detail=report.detail())
+        return None
+
+    def _scan_run_tape(self, run: _WeeklyRunContext) -> WeeklyWorkflowResult | None:
+        """Scan the start's Run Tape for anything that must not be stored, just before the run's commit (#1366).
+
+        A finding deletes the tape and is logged, so its entry is in the
+        published workflow log; it never stops or changes the night. What the
+        start writes on the tape after this (its final manifest) is scanned
+        when the tape is closed.
+        """
+        if run.tape is not None:
+            run.tape.scan()
+            run.tape_scanned = True
+            run._log_tape_problems()
+        return None
+
     def _finalize_repository(self, run: _WeeklyRunContext) -> WeeklyWorkflowResult | None:
         """Record the outcome candidate, then commit and push the run and publish the terminal log."""
         run.log.append(
@@ -2963,6 +3565,7 @@ class WeeklyWorkflow:
             run.log[-1].update(status=repo_finalize.get("status", "unknown"), detail=repo_finalize)
             _persist_final_log(run.log_path, run.log)
             if repo_finalize.get("status") not in ("ok", "noop"):
+                _note_tape_result(run, WorkflowOutcome.INTERVENTION_REQUIRED)
                 return _bad_outcome(
                     WorkflowOutcome.INTERVENTION_REQUIRED,
                     "repository-finalize",
@@ -2977,6 +3580,7 @@ class WeeklyWorkflow:
             _persist_final_log(run.log_path, run.log)
             publish_log = self._adapters.repository.finalize(run.output_dir)
             if publish_log.get("status") not in ("ok", "noop"):
+                _note_tape_result(run, WorkflowOutcome.INTERVENTION_REQUIRED)
                 return _bad_outcome(
                     WorkflowOutcome.INTERVENTION_REQUIRED,
                     "repository-finalize",
@@ -2984,12 +3588,14 @@ class WeeklyWorkflow:
                     reason=publish_log.get("reason", "workflow log publish failed"),
                     log_path=run.log_path,
                 )
+            _note_tape_result(run, run.outcome, published=(publish_log, repo_finalize))
         else:
             run.log[:] = [entry for entry in run.log if entry.get("stage") != "outcome-candidate"]
             run.log.append(
                 stamp_entry({"stage": "terminal", "status": run.outcome.value, "at": _now_iso()}, run.run_id)
             )
             _persist_final_log(run.log_path, run.log)
+            _note_tape_result(run, run.outcome)
         return None
 
     def _completed_result(self, run: _WeeklyRunContext) -> WeeklyWorkflowResult:
@@ -3063,6 +3669,7 @@ class WeeklyWorkflow:
             self._start_kirkus_pass,
             self._run_pm_pass,
             self._run_pw_pass,
+            self._run_housedb_pass,
             self._capture,
             self._extract_main_batch,
             self._join_kirkus_pass,
@@ -3076,16 +3683,22 @@ class WeeklyWorkflow:
             self._complete_original_editions,
             self._complete_work_age,
             self._complete_russian_editions,
+            self._check_ourhouse_catalogue,
+            self._mark_ourhouse_rights_requests,
+            self._mark_amazon_lists,
             self._refresh_after_descriptions,
             self._score_editorial_fit,
             self._render_review,
             self._record_source_failure_streaks,
+            self._record_web_door_counts,
             self._check_health,
             self._record_completion_facts,
             self._decide_outcome,
             self._export_state,
             self._scan_artifacts_for_secrets,
             self._open_review,
+            self._prune_run_tapes,
+            self._scan_run_tape,
             self._finalize_repository,
         )
         if self._scheduled:
@@ -3102,8 +3715,58 @@ class WeeklyWorkflow:
         for stage in self._stages():
             result = stage(run)
             if result is not None:
-                return result
+                return _scanned_on_stop(run, result)
         return self._completed_result(run)
+
+
+def _scanned_on_stop(run: _WeeklyRunContext, result: WeeklyWorkflowResult) -> WeeklyWorkflowResult:
+    """*result* of a start that stopped before its end, its Run Tape scanned first (#1366).
+
+    A start that stops early never reaches the scan before the commit, so its
+    tape is scanned here; a finding deletes it and its ``run-tape`` entry goes
+    into the log before the terminal entry. The result is otherwise the same.
+    A start that stopped after that scan, at its commit, is left to the scan
+    when its tape is closed.
+    """
+    if run.tape is None or run.tape_scanned:
+        return result
+    run.tape.scan()
+    problems = run.tape.drain_problems()
+    if not problems:
+        return result
+    entries = [
+        stamp_entry(
+            {
+                "stage": RUN_TAPE_STAGE,
+                "status": problem.status,
+                "at": _now_iso(),
+                "reason_code": problem.reason_code,
+                **({"detail": dict(problem.detail)} if problem.detail else {}),
+            },
+            run.run_id,
+        )
+        for problem in problems
+    ]
+    terminal = next((index for index, entry in enumerate(run.log) if entry.get("stage") == "terminal"), len(run.log))
+    run.log[terminal:terminal] = entries
+    _persist_final_log(run.log_path, run.log)
+    result.log = list(run.log)
+    return result
+
+
+def _note_tape_result(
+    run: _WeeklyRunContext, outcome: WorkflowOutcome, *, published: tuple[dict[str, Any], ...] = ()
+) -> None:
+    """Tell the Run Tape the run's outcome and, when canonical persistence completed, its commit (#1370).
+
+    *published* holds the finalizations that completed, the last first; the
+    published commit is the newest one that made a commit, empty when none
+    needed to.
+    """
+    if run.tape is None:
+        return
+    commit = next((str(result["commit_hash"]) for result in published if result.get("commit_hash")), "")
+    run.tape.note_result(outcome=outcome.value, published=bool(published), published_commit=commit)
 
 
 def run_weekly_workflow(
@@ -3112,7 +3775,7 @@ def run_weekly_workflow(
     state_dir: Path | None = None,
     adapters: WeeklyWorkflowAdapters | None = None,
     *,
-    monotonic: Callable[[], float] = time.monotonic,
+    monotonic: Callable[[], float] = elapsed_time.monotonic,
     scheduled: bool = False,
     second_attempt: bool = False,
     on_prior_run: Callable[[PriorRun | None], None] | None = None,
@@ -3265,6 +3928,7 @@ def weekly_adapters(
         clock=_SystemClockAdapter(),
         stage_zero_codex_probe=stage_zero_codex_probe or probe_codex_toolchain,
         stage_zero_discovery_probe=(stage_zero_discovery_probe or (lambda: probe_discovery_adapter(enrichment))),
+        run_tape_root=repo_path,
     )
 
 
@@ -3337,6 +4001,83 @@ def bind_russian_edition_completion(adapters: WeeklyWorkflowAdapters) -> None:
         pass
 
 
+def _saved_lookups(run: _WeeklyRunContext, saved: saved_results.SavedResult | None) -> Any:
+    """The Housedb catalogue's lookups seam (#1368): the night's in a replay, kept on a taped night, else ``None``."""
+    from autoscout import saved_lookups
+
+    if saved is not None:
+        return saved_lookups.TapedLookups((saved.answers or {}).get("lookups"))
+    return saved_lookups.RecordedLookups() if run.tape is not None else None
+
+
+def _saved_history_reads(run: _WeeklyRunContext, saved: saved_results.SavedResult | None) -> Any:
+    """The Amazon list history seam (#1368): the night's reads in a replay, kept on a taped night, else ``None``."""
+    from autoscout import saved_lookups
+
+    if saved is not None:
+        return saved_lookups.TapedHistory(saved.answers)
+    return saved_lookups.RecordedHistory() if run.tape is not None else None
+
+
+def bind_amazon_list_marks(adapters: WeeklyWorkflowAdapters) -> None:
+    """Bind the offline stage of the Amazon List Marks (issue #1322), like the other late bindings."""
+    from autoscout.amazon_list_stage import ProductionAmazonListStage
+
+    # An explicitly injected stage (an offline test double) is kept.
+    if getattr(adapters, "amazon_lists", None) is not None:
+        return
+    try:
+        adapters.amazon_lists = ProductionAmazonListStage()
+    except AttributeError:
+        pass
+
+
+def bind_housedb_rights_requests(adapters: WeeklyWorkflowAdapters) -> None:
+    """Bind the offline stage of Ourhouse's rights-request marks (issue #1241), like the other late bindings."""
+    from autoscout.housedb_rights_stage import ProductionHousedbRightsRequestStage
+
+    # An explicitly injected stage (an offline test double) is kept.
+    if getattr(adapters, "housedb_rights_requests", None) is not None:
+        return
+    try:
+        adapters.housedb_rights_requests = ProductionHousedbRightsRequestStage()
+    except AttributeError:
+        pass
+
+
+def bind_housedb_stages(adapters: WeeklyWorkflowAdapters) -> None:
+    """Bind the three Housedb stages: the rights-request marks (#1241), the pull (#1239) and the catalogue (#1240)."""
+    bind_housedb_rights_requests(adapters)
+    bind_housedb_precollection(adapters)
+    bind_housedb_catalogue(adapters)
+
+
+def bind_housedb_catalogue(adapters: WeeklyWorkflowAdapters) -> None:
+    """Bind the catalogue pass (issue #1240): a tunnel window and lookups in Ourhouse's catalogue, like the Housedb pass."""
+    from autoscout.housedb_catalogue_stage import ProductionHousedbCatalogueStage
+
+    # An explicitly injected stage (an offline test double) is kept.
+    if getattr(adapters, "housedb_catalogue", None) is not None:
+        return
+    try:
+        adapters.housedb_catalogue = ProductionHousedbCatalogueStage()
+    except AttributeError:
+        pass
+
+
+def bind_housedb_precollection(adapters: WeeklyWorkflowAdapters) -> None:
+    """Bind the Housedb pass (issue #1239): the tunnel window and the rights-request pull, like the PM pass."""
+    from autoscout.housedb_precollection import ProductionHousedbPrecollectionStage
+
+    # An explicitly injected stage (an offline test double) is kept.
+    if getattr(adapters, "housedb_precollection", None) is not None:
+        return
+    try:
+        adapters.housedb_precollection = ProductionHousedbPrecollectionStage()
+    except AttributeError:
+        pass
+
+
 def bind_pm_logline(adapters: WeeklyWorkflowAdapters) -> None:
     """Bind the PM logline descriptions (issue #950) to the production Codex agent."""
     from autoscout.pm_logline_description import CodexPmLoglineDescriber
@@ -3397,6 +4138,27 @@ def bind_kirkus_precollection(adapters: WeeklyWorkflowAdapters) -> None:
         adapters.kirkus_precollection = ProductionKirkusPrecollectionStage()
     except AttributeError:
         pass
+
+
+def bind_weekly_stages(adapters: WeeklyWorkflowAdapters) -> None:
+    """Bind the live stages of a weekly run, after the factory call, in one place.
+
+    The weekly command, doctor recovery and the Night Replay of a taped night
+    all call this, so a replay binds exactly the stages the run binds (#1363).
+    The heartbeat printer and the code gate are not stages of the night and
+    stay with their callers.
+    """
+    bind_editorial_fit_shadow(adapters)
+    bind_isbn_completion(adapters)
+    bind_original_edition_completion(adapters)
+    bind_work_age_completion(adapters)
+    bind_russian_edition_completion(adapters)
+    bind_housedb_stages(adapters)
+    bind_amazon_list_marks(adapters)
+    bind_kirkus_precollection(adapters)
+    bind_pm_precollection(adapters)
+    bind_pm_logline(adapters)
+    bind_pw_precollection(adapters)
 
 
 def wire_snapshot_progress_presentation(
@@ -3605,15 +4367,26 @@ def _attempted_source_runs(run: Any, source_runs: list[Any], operation_id: str) 
     ready while replay served an earlier artifact (``reused``), and a Kirkus,
     PM or PW pass that failed while the source was served from its previous
     result. Its reason token is the run's problem code.
+
+    Every ledger record of the merged sources comes first (the main
+    capture, the late Kirkus capture, replay) and the merged records last:
+    ``update_streaks`` keeps the last record per source and still sees each
+    record a ledger wrote, so a capture record that reports a failed Kirkus
+    refresh keeps the source from going quiet (#1261). A run that defers
+    Kirkus holds only its deferred row in the main capture; the record of
+    the Kirkus refresh is in the late capture's ledger, read from the log
+    entry of this operation (a resumed operation's late capture may have
+    run in an earlier invocation), or from the run's own log.
     """
     from autoscout.reporting import capture_ledger_from_workflow_log
+    from autoscout.reporting import stage_ledger
     from autoscout.source_problem_notes import complete_source_runs
 
     capture_ledger, _status = capture_ledger_from_workflow_log(run.output_dir, operation_id)
     if capture_ledger is None:
         timing_runs = run.capture_timing.get("source_runs") if isinstance(run.capture_timing, dict) else None
         capture_ledger = timing_runs if isinstance(timing_runs, list) else None
-    merged = complete_source_runs(capture_ledger, source_runs)
+    merged = [*complete_source_runs(capture_ledger, source_runs), *getattr(run, "pass_attempts", [])]
     failed_here = {
         str(problem.get("source_name", "")): problem
         for problem in run.operational_source_problems
@@ -3629,28 +4402,74 @@ def _attempted_source_runs(run: Any, source_runs: list[Any], operation_id: str) 
         if name not in kept:
             code = "source_pass_failed" if name in run.pass_problem_names else problem.get("reason", "")
             attempts.append({"source_name": name, "status": "failed", "debug_metadata": {"safe_failure_status": code}})
-    return attempts
+    late_ledger, _status = capture_ledger_from_workflow_log(run.output_dir, operation_id, stage="kirkus-capture")
+    if late_ledger is None:
+        late_ledger, _status = stage_ledger(run.log, "kirkus-capture", operation_id)
+    kept = {str(record.get("source_name", "")) for record in attempts}
+    ledgers = [
+        record
+        for ledger in (capture_ledger or [], late_ledger or [], source_runs)
+        for record in ledger
+        if isinstance(record, dict) and str(record.get("source_name", "")) in kept
+    ]
+    return [*ledgers, *attempts]
+
+
+def _name_rights_request_problem(run: Any, problem: dict[str, str], *, stage_failed: bool) -> None:
+    """Name «[внутренняя база]: заявки на права» once for the run, with the most useful detail (#1239).
+
+    Without a problem of the Housedb pass the marks stage names its own, as in
+    #1241. After a failed pass, whose detail already says the requests were
+    not refreshed and on what pull the marks rest, the stage's problem only
+    raises it: a stale cache makes it stale, asking for attention as a stale
+    collection does, and a stage that itself broke replaces it.
+    """
+    from autoscout.housedb_rights_stage import STATUS_STALE
+
+    name = problem.get("source_name", "")
+    existing = next((item for item in run.operational_source_problems if item.get("source_name") == name), None)
+    if existing is None:
+        run.add_pass_problem(problem)
+    elif stage_failed:
+        run.operational_source_problems.remove(existing)
+        run.add_pass_problem(problem)
+    elif problem.get("status") == STATUS_STALE:
+        existing["status"] = STATUS_STALE
+        run.pass_problem_names.add(name)
 
 
 def attention_source_problems(
     problems: list[dict[str, str]],
     streaks: Mapping[str, Any] | None,
     pass_problem_names: Iterable[str] = (),
+    *,
+    collected_names: Iterable[str] = (),
 ) -> list[dict[str, str]]:
-    """The source problems that make the run need attention (#1125).
+    """The source problems that make the run need attention (#1125, #1261).
 
     A failed or skipped source below the streak threshold is listed but asks
-    for nothing. Every other problem does, as before: a source at or over the
-    threshold, a problem a Kirkus, PM or PW pass reported, incomplete
-    coverage, an unusual count, and any problem of a run without a streak view.
+    for nothing, and so is a pass's problem named beside a collected attempt
+    (*collected_names*, the Amazon lists of #1324: the attempt reset the
+    streak), and the incomplete coverage of a source whose shortfall
+    is only books it already reported as left out on an earlier date. Every
+    other problem does, as before: a source at or over the threshold, a
+    problem a Kirkus, PM or PW pass reported, a book left out for the first
+    time, any other incomplete coverage, an unusual count, and any problem of a
+    run without a streak view.
     """
+    from autoscout.source_failure_streaks import quiet_left_out_source_names
     from autoscout.source_failure_streaks import tolerated_source_names
 
-    tolerated = tolerated_source_names(streaks) - set(pass_problem_names)
+    passes = set(pass_problem_names)
+    tolerated = tolerated_source_names(streaks) - passes
+    if streaks is not None and not streaks.get("widespread"):
+        tolerated |= set(collected_names) - passes
+    quiet = quiet_left_out_source_names(streaks) - passes
     return [
         problem
         for problem in problems
         if not (problem.get("status") in {"failed", "skipped"} and problem.get("source_name", "") in tolerated)
+        and not (problem.get("status") == "incomplete" and problem.get("source_name", "") in quiet)
     ]
 
 
@@ -3676,6 +4495,11 @@ DELETE_FROM_LOG = (
     "password",
     "secret",
 )
+# Values under these keys are identity keys (title and author), never free
+# text, so the generic-word filter would only drop books whose title happens
+# to contain such a word (e.g. "The Secret History"). The pattern-based
+# redactor below still runs over them.
+LOG_VALUE_WORD_FILTER_EXEMPT_KEYS = frozenset({"subject"})
 
 
 def _sanitize_log_value(value: Any) -> Any:
@@ -3691,7 +4515,11 @@ def _sanitize_log_entry(entry: dict[str, Any]) -> dict[str, Any]:
     for key, value in entry.items():
         if any(forbidden in str(key).lower() for forbidden in DELETE_FROM_LOG):
             continue
-        if isinstance(value, str) and any(forbidden in value.lower() for forbidden in DELETE_FROM_LOG):
+        if (
+            isinstance(value, str)
+            and key not in LOG_VALUE_WORD_FILTER_EXEMPT_KEYS
+            and any(forbidden in value.lower() for forbidden in DELETE_FROM_LOG)
+        ):
             continue
         clean[key] = _sanitize_log_value(value)
     # Defense in depth (issue #287): the key-name/generic-word sanitizer above
@@ -3701,6 +4529,93 @@ def _sanitize_log_entry(entry: dict[str, Any]) -> dict[str, Any]:
     redacted = redact_structure(clean)
     assert isinstance(redacted, dict)
     return redacted
+
+
+class _NotPlainLogValue(Exception):
+    """A log value that is not plain JSON data, whose content no key below names exactly."""
+
+
+def _log_content_key(value: Any) -> bytes:
+    """A digest equal for two values exactly when they hold the same plain JSON data in the same order.
+
+    The digest is taken over an encoding in which every part carries its
+    exact type and, for a string, a list or a dict, its length, so a string
+    and a number, a list and a dict, True and 1, or ``[[1], 2]`` and
+    ``[1, [2]]`` never share an encoding. Keeping the digest rather than the
+    content keeps no value of the entry, a secret its sanitized copy leaves
+    out included. Anything that is not plain JSON data raises.
+    """
+    digest = hashlib.sha256()
+    _feed_log_content(digest, value)
+    return digest.digest()
+
+
+def _feed_log_content(digest: Any, value: Any) -> None:
+    kind = type(value)
+    if kind is dict:
+        digest.update(b"d%d:" % len(value))
+        for key, item in value.items():
+            _feed_log_content(digest, key)
+            _feed_log_content(digest, item)
+    elif kind is list:
+        digest.update(b"l%d:" % len(value))
+        for item in value:
+            _feed_log_content(digest, item)
+    elif kind is str:
+        encoded = value.encode("utf-8", "surrogatepass")
+        digest.update(b"s%d:" % len(encoded))
+        digest.update(encoded)
+    elif kind is bool or kind is type(None):
+        digest.update(b"%r;" % value)
+    elif kind is int:
+        digest.update(b"i%d;" % value)
+    elif kind is float:
+        digest.update(b"f%r;" % value)
+    else:
+        raise _NotPlainLogValue
+
+
+# A run sanitizes an entry when it logs it and again, with every other entry,
+# each time it writes its whole log, so one fixture run redacted the same
+# entries some five times: a fifth of its time (#1341). The sanitized copy
+# depends only on the entry's content and is only ever written to the log,
+# never changed, so the copy made for equal plain content is the same copy. An
+# entry holding anything else is sanitized every time.
+#
+# The copies of the last 64 entries are kept, in the order they were last
+# used: a run reads its own few dozen entries again, and in the suite every
+# repeat is within 64 entries. The key is a digest of the entry's content,
+# so the cache keeps nothing but the sanitized copies, which hold nothing the
+# written log does not: a secret the copy leaves out does not outlive the run
+# that logged it. A copy takes about twice its JSON: the 30 entries of a real
+# run's log (1.3 MB of JSON) keep 2.3 MiB, its largest entry (806 KB of JSON)
+# 1.8 MiB. A stage may log a larger report, so the copies, each weighed when
+# made, are kept within 16 MiB, and a heavier copy is not kept.
+_SANITIZED_LOG_ENTRIES: dict[bytes, tuple[dict[str, Any], int]] = {}
+_SANITIZED_LOG_ENTRIES_LIMIT = 64
+_SANITIZED_LOG_BYTES = 16 * 2**20
+
+
+def _sanitized_log_entry(entry: dict[str, Any]) -> dict[str, Any]:
+    """``_sanitize_log_entry(entry)``, made once for equal plain content; the caller must not change it."""
+    try:
+        key = _log_content_key(entry)
+    except Exception:  # not plain data, or a value the key cannot walk, such as a cycle
+        return _sanitize_log_entry(entry)
+    kept = _SANITIZED_LOG_ENTRIES.pop(key, None)
+    if kept is None:
+        sanitized = _sanitize_log_entry(entry)
+        kept = (sanitized, size_of(key, sanitized))
+        if kept[1] > _SANITIZED_LOG_BYTES:
+            return sanitized
+        while _SANITIZED_LOG_ENTRIES and (
+            len(_SANITIZED_LOG_ENTRIES) >= _SANITIZED_LOG_ENTRIES_LIMIT
+            or sum(weight for _copy, weight in _SANITIZED_LOG_ENTRIES.values()) + kept[1] > _SANITIZED_LOG_BYTES
+        ):
+            del _SANITIZED_LOG_ENTRIES[next(iter(_SANITIZED_LOG_ENTRIES))]
+    # Insertion order is the order of last use: the first key is the oldest.
+    _SANITIZED_LOG_ENTRIES[key] = kept
+    return kept[0]
 
 
 # Canonical artifacts persisted by the weekly workflow. Scanned fail-closed
@@ -3720,11 +4635,16 @@ def canonical_artifact_names(output_dir: Path) -> list[str]:
 
     Candidate History kept one file per book is committed from the output
     directory too, so every one of its files is scanned (#1073), and so is
-    the state directory's backend marker (#1093).
+    the state directory's backend marker (#1093) and the editor's notes on
+    rights holders, verbatim text committed with the state (#1259). A file
+    that is absent is skipped by the scans.
     """
+    from autoscout.rights_holder_notes import NOTES_FILENAME
+
     return [
         *CANONICAL_ARTIFACT_NAMES,
         BACKEND_MARKER_FILE,
+        NOTES_FILENAME,
         *(path.relative_to(output_dir).as_posix() for path in shard_files(output_dir)),
     ]
 
@@ -3800,6 +4720,30 @@ def _latest_start_saved_state(log: Iterable[dict[str, Any]]) -> bool:
     if not starts:
         return False
     return any(entry.get("stage") == "pipeline" and entry.get("status") == "ok" for entry in entries[starts[-1] :])
+
+
+def _import_pulled_state(
+    run: _WeeklyRunContext, state_dir: Path, selection: BackendSelection
+) -> WeeklyWorkflowResult | None:
+    """Bring state a pulled commit changed into the database, or stop before anything is collected (#1331)."""
+    from autoscout.state_store.pulled_state import IMPORTED
+    from autoscout.state_store.pulled_state import REFUSED
+    from autoscout.state_store.pulled_state import import_pulled_state
+
+    result = import_pulled_state(state_dir, selection)
+    if result.status == IMPORTED:
+        run.log_stage(STATE_IMPORT_STAGE, "ok", detail=result.to_dict())
+    elif result.status == REFUSED:
+        return _bad_outcome(
+            WorkflowOutcome.INTERVENTION_REQUIRED,
+            STATE_IMPORT_STAGE,
+            run.log,
+            log_path=run.log_path,
+            reason=result.reason,
+            operation_id=run.run_id,
+            detail=result.to_dict(),
+        )
+    return None
 
 
 def _log_set_asides(run: _WeeklyRunContext, repo_result: dict[str, Any]) -> None:
@@ -3902,6 +4846,6 @@ def record_unexpected_error(
 
 def _persist_final_log(log_path: Path, log: list[dict[str, Any]]) -> None:
     try:
-        write_json(log_path, [_sanitize_log_entry(e) for e in log])
+        write_json(log_path, [_sanitized_log_entry(e) for e in log])
     except OSError:
         pass

@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import threading
-import time
 from typing import Any
+
+from autoscout import elapsed_time
 
 # Brave's free and credit tiers allow one query per second.
 MIN_VENDOR_INTERVAL_SECONDS = 1.0
@@ -22,8 +23,8 @@ class VendorRateLimiter:
         self,
         min_interval_seconds: float = MIN_VENDOR_INTERVAL_SECONDS,
         *,
-        monotonic: Any = time.monotonic,
-        sleeper: Any = time.sleep,
+        monotonic: Any = elapsed_time.monotonic,
+        sleeper: Any = elapsed_time.sleep,
     ) -> None:
         self.min_interval_seconds = max(0.0, float(min_interval_seconds))
         self._monotonic = monotonic

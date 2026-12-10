@@ -10,6 +10,9 @@ from urllib.error import HTTPError
 from urllib.error import URLError
 from urllib.request import Request
 
+from autoscout import web_door
+from autoscout.source_collectors.agent_fetch import capture_send
+from autoscout.source_collectors.agent_fetch import door_refusal_debug
 from autoscout.source_collectors.base import FORBIDDEN_COLLECTOR_RESPONSE_FIELDS
 from autoscout.source_collectors.base import CollectorResult
 from autoscout.source_collectors.base import _collector_error
@@ -18,7 +21,6 @@ from autoscout.source_collectors.base import capture_live_response
 from autoscout.source_collectors.base import capture_normalized_mentions
 from autoscout.source_collectors.base import clean_text
 from autoscout.source_collectors.base import collector_request_headers
-from autoscout.source_collectors.base import collectors_pkg
 from autoscout.source_collectors.base import likely_blocked_response
 from autoscout.source_collectors.base import resolve_config_path
 from autoscout.source_collectors.base import source_page_url
@@ -105,8 +107,22 @@ def live_npr_response(
         raise _collector_error("NPR live collection requires a configured source URL")
     request = Request(url, headers=collector_request_headers())
     try:
-        with collectors_pkg().urlopen(request, timeout=float(source.get("timeout_seconds", 10))) as response:
+        # Through the Web Door, following redirects with each hop checked; no delay is declared (#1393).
+        with capture_send(
+            request,
+            source,
+            owner=object(),
+            collector_kind="npr",
+            label="NPR live collection",
+            timeout=float(source.get("timeout_seconds", 10)),
+            redirects=web_door.FOLLOW_REDIRECTS,
+        ) as response:
             text = response.read(750_000).decode("utf-8", errors="replace")
+    except web_door.WebDoorRefusal as refusal:
+        raise _collector_error(
+            f"NPR live collection refused by the Web Door: {refusal.describe()}",
+            debug_metadata=door_refusal_debug(refusal, "npr"),
+        ) from None
     except TimeoutError:
         raise _collector_error("NPR live collection failed: request timed out")
     except HTTPError as exc:

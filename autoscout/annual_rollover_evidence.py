@@ -152,6 +152,21 @@ def declared_observation(
     )
 
 
+# Families whose declared files may hold prose and are read only by their own bounded capture (Issue #1337).
+_NO_PAGE_EVIDENCE_FAMILIES = frozenset({"json-book-list"})
+
+
+def page_evidence_refused(source: Mapping[str, Any]) -> bool:
+    """Whether the annual audit may never fetch or read pages for this source.
+
+    A JSON book list's files hold review prose: only the family's own capture
+    may read them, under its bound, without a redirect, keeping no body. The
+    audit's plain GET would follow a redirect and ``--keep-evidence`` would
+    keep the whole body, so it requests nothing for such a source.
+    """
+    return str(source.get("contract_family", "")).strip().casefold() in _NO_PAGE_EVIDENCE_FAMILIES
+
+
 def plan_evidence_requests(source: Mapping[str, Any], *, today: date) -> tuple[EvidenceRequest, ...]:
     """Return the pages a bounded live check may request for one source.
 
@@ -159,8 +174,10 @@ def plan_evidence_requests(source: Mapping[str, Any], *, today: date) -> tuple[E
     requested; the page that can show the next edition is requested only when
     that edition's release window has opened, so a window that has not opened
     suppresses the request entirely. A source whose metadata cannot be parsed
-    is not requested at all.
+    is not requested at all, nor is a source that refuses page evidence.
     """
+    if page_evidence_refused(source):
+        return ()
     try:
         declared = parse_annual_edition(source)
         role = next_edition_role(source, declared) if declared is not None else ""
@@ -208,10 +225,12 @@ def live_page_fetcher(source: Mapping[str, Any]) -> PageFetcher:
     """Return a fetcher that uses the collector's own bounded GET.
 
     Same User-Agent, size limit and timeout as live collection; one plain GET
-    per request with no retry. HTTP redirects are followed by the transport
-    and recorded through the resolved URL; links in the body are never
-    followed.
+    per request with no retry, through the Web Door (#1393). HTTP redirects
+    are followed by the door, each hop checked against the Host Policy, and
+    recorded through the resolved URL; links in the body are never followed.
+    A request the door refuses is a failed observation naming the refusal.
     """
+    from autoscout import web_door
     from autoscout.ranking_request import DEFAULT_RANKING_REQUEST
     from autoscout.source_collectors.agent_fetch import _fetch_bounded_page
     from autoscout.source_collectors.base import CollectorRunError
@@ -228,6 +247,8 @@ def live_page_fetcher(source: Mapping[str, Any]) -> PageFetcher:
         except CollectorRunError as exc:
             status_text = str(exc.debug_metadata.get("http_status", ""))
             return _failed(request, str(exc), int(status_text) if status_text.isdigit() else None)
+        except web_door.WebDoorRefusal as refusal:
+            return _failed(request, f"refused by the Web Door: {refusal.describe()}")
         except Exception as exc:
             return _failed(request, f"{type(exc).__name__}: {exc}")
         return PageObservation(request.role, request.url, 200, str(resolved or request.url), _now(), html)

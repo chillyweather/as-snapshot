@@ -1,0 +1,193 @@
+{
+  "capture_sha256": "dcc8c7cbfc30694e0d248a401860643546c3196aa8bb850bb50151bdbb142cca",
+  "entries": [
+    {
+      "candidate_category": "nonfiction",
+      "content_description": "Автор, работающий мусорщиком в Монреале, исследует повседневную и малоизвестную сторону индустрии отходов. Книга предлагает наблюдательный взгляд на труд, инфраструктуру и «дикий Запад» управления мусором.",
+      "evidence_note": "Книга представлена в разделе nonfiction как отдельный обзор.",
+      "evidence_url": "https://www.bookpage.com/reviews/trash-simon-pare-poupart-review/",
+      "primary_authors": [
+        "Simon Paré-Poupart"
+      ],
+      "publication_year": "",
+      "publisher": "",
+      "signal_strength": "minor mention",
+      "signal_type": "media/curated list",
+      "source_url": "https://www.bookpage.com/reviews/trash-simon-pare-poupart-review/",
+      "title": "Trash!"
+    },
+    {
+      "candidate_category": "nonfiction",
+      "content_description": "Иллюстрированный путеводитель разбирает культурные нормы и бытовые обычаи разных стран. Его редакционный крючок — практические советы для путешественников, которым важно ориентироваться в непривычной среде.",
+      "evidence_note": "Книга представлена в отдельной карточке nonfiction/travel.",
+      "evidence_url": "https://www.bookpage.com/reviews/dont-hike-naked-switzerland-patrick-kinsella-review/",
+      "primary_authors": [
+        "Lonely Planet"
+      ],
+      "publication_year": "",
+      "publisher": "",
+      "signal_strength": "minor mention",
+      "signal_type": "media/curated list",
+      "source_url": "https://www.bookpage.com/reviews/dont-hike-naked-switzerland-patrick-kinsella-review/",
+      "title": "Don't Hike Naked in Switzerland"
+    },
+    {
+      "candidate_category": "nonfiction",
+      "content_description": "Книга объясняет, как отцовство меняет мозг на разных этапах взросления ребенка. Научный материал подан через понятный семейный сюжет — от новорожденности до подросткового возраста.",
+      "evidence_note": "Книга представлена в отдельной карточке nonfiction/science.",
+      "evidence_url": "https://www.bookpage.com/reviews/dad-brain-darby-saxbe-review/",
+      "primary_authors": [
+        "Darby Saxbe"
+      ],
+      "publication_year": "",
+      "publisher": "",
+      "signal_strength": "minor mention",
+      "signal_type": "media/curated list",
+      "source_url": "https://www.bookpage.com/reviews/dad-brain-darby-saxbe-review/",
+      "title": "Dad Brain"
+    },
+    {
+      "candidate_category": "nonfiction",
+      "content_description": "Путеводитель исследует необычные места и малоизвестные культурные ниши Соединенных Штатов. Его угол зрения — поиск своеобразного американского характера через странные, локальные и неожиданные достопримечательности.",
+      "evidence_note": "Книга представлена в отдельной карточке nonfiction/travel.",
+      "evidence_url": "https://www.bookpage.com/reviews/america-obscura-atlas-obscura-review/",
+      "primary_authors": [
+        "Atlas Obscura"
+      ],
+      "publication_year": "",
+      "publisher": "",
+      "signal_strength": "minor mention",
+      "signal_type": "media/curated list",
+      "source_url": "https://www.bookpage.com/reviews/america-obscura-atlas-obscura-review/",
+      "title": "America Obscura"
+    },
+    {
+      "candidate_category": "nonfiction",
+      "content_description": "Эколог Питер С. Алагона показывает, как истории могут менять отношение общества к охране природы. Книга использует образ медведя как отправную точку для разговора о сохранении окружающей среды.",
+      "evidence_note": "Книга представлена в отдельной карточке nonfiction/science.",
+      "evidence_url": "https://www.bookpage.com/reviews/start-bear-peter-s-alagona-review/",
+      "primary_authors": [
+        "Peter S. Alagona"
+      ],
+      "publication_year": "",
+      "publisher": "",
+      "signal_strength": "minor mention",
+      "signal_type": "media/curated list",
+      "source_url": "https://www.bookpage.com/reviews/start-bear-peter-s-alagona-review/",
+      "title": "Start With a Bear"
+    },
+    {
+      "autobiographical_subject_context": {
+        "evidence_url": "https://www.bookpage.com/reviews/idle-provence-eric-idle-review/",
+        "opening_phrase": "соавтор Monty Python",
+        "source_phrase": "Monty Python co-creator"
+      },
+      "candidate_category": "nonfiction",
+      "content_description": "Соавтор Monty Python вспоминает французский дом и дружеские связи, которые вокруг него сложились. Мемуар соединяет личную историю, наблюдения о месте и теплый очерк повседневной жизни в Провансе.",
+      "evidence_note": "Книга явно обозначена на странице как memoir и представлена отдельным обзором.",
+      "evidence_url": "https://www.bookpage.com/reviews/idle-provence-eric-idle-review/",
+      "primary_authors": [
+        "Eric Idle"
+      ],
+      "publication_year": "",
+      "publisher": "",
+      "signal_strength": "minor mention",
+      "signal_type": "media/curated list",
+      "source_url": "https://www.bookpage.com/reviews/idle-provence-eric-idle-review/",
+      "title": "Idle in Provence"
+    },
+    {
+      "candidate_category": "nonfiction",
+      "content_description": "Мемуар возвращается к черному району, где выросла авторка, и сохраняет память о его живой общине. Книга строится вокруг личного опыта, места и уважительного осмысления исчезающих связей.",
+      "evidence_note": "Книга явно обозначена на странице как memoir и представлена отдельным обзором.",
+      "evidence_url": "https://www.bookpage.com/reviews/between-river-railroad-tracks-nicole-r-fleetwood-review/",
+      "primary_authors": [
+        "Nicole R. Fleetwood"
+      ],
+      "publication_year": "",
+      "publisher": "",
+      "signal_strength": "minor mention",
+      "signal_type": "media/curated list",
+      "source_url": "https://www.bookpage.com/reviews/between-river-railroad-tracks-nicole-r-fleetwood-review/",
+      "title": "Between the River and the Railroad Tracks"
+    },
+    {
+      "candidate_category": "nonfiction",
+      "content_description": "Историческое исследование рассказывает о восьми женщинах, связанных с Нюрнбергскими процессами. В центре — их роль в том, как преступления нацистов были расследованы и привлечены к ответственности.",
+      "evidence_note": "Книга представлена в отдельной карточке nonfiction/history.",
+      "evidence_url": "https://www.bookpage.com/reviews/nuremberg-women-natalie-livingstone-book-review/",
+      "primary_authors": [
+        "Natalie Livingstone"
+      ],
+      "publication_year": "",
+      "publisher": "",
+      "signal_strength": "minor mention",
+      "signal_type": "media/curated list",
+      "source_url": "https://www.bookpage.com/reviews/nuremberg-women-natalie-livingstone-book-review/",
+      "title": "The Nuremberg Women"
+    },
+    {
+      "candidate_category": "nonfiction",
+      "content_description": "Книга прослеживает историю письменных инструментов от пера до Apple Pencil. Она рассчитана и на коллекционеров, и на любопытных читателей, связывая технологическую эволюцию с культурой письма.",
+      "evidence_note": "Книга представлена в отдельной карточке nonfiction/history.",
+      "evidence_url": "https://www.bookpage.com/reviews/pen-simon-garfield-review/",
+      "primary_authors": [
+        "Simon Garfield"
+      ],
+      "publication_year": "",
+      "publisher": "",
+      "signal_strength": "minor mention",
+      "signal_type": "media/curated list",
+      "source_url": "https://www.bookpage.com/reviews/pen-simon-garfield-review/",
+      "title": "The Pen"
+    },
+    {
+      "candidate_category": "nonfiction",
+      "content_description": "Кулинарная книга исследует блюда и сообщества вдоль границы США и Мексики. Рецепты служат поводом показать взаимное влияние культур и повседневную жизнь приграничного региона.",
+      "evidence_note": "Книга представлена в отдельной карточке nonfiction/food.",
+      "evidence_url": "https://www.bookpage.com/reviews/foods-of-la-frontera-pati-jinich-review/",
+      "primary_authors": [
+        "Pati Jinich"
+      ],
+      "publication_year": "",
+      "publisher": "",
+      "signal_strength": "minor mention",
+      "signal_type": "media/curated list",
+      "source_url": "https://www.bookpage.com/reviews/foods-of-la-frontera-pati-jinich-review/",
+      "title": "Foods of La Frontera"
+    },
+    {
+      "candidate_category": "nonfiction",
+      "content_description": "Книга соединяет политическую историю Филиппин с личным рассказом и предупреждением о хрупкости демократий. Главный редакционный крючок — анализ авторитаризма как угрозы, выходящей далеко за пределы одной страны.",
+      "evidence_note": "Книга представлена в отдельной карточке nonfiction и обозначена как политическая история с элементами мемуара.",
+      "evidence_url": "https://www.bookpage.com/reviews/how-to-stand-up-to-dictator-maria-ressa-book-review/",
+      "primary_authors": [
+        "Maria Ressa"
+      ],
+      "publication_year": "",
+      "publisher": "",
+      "signal_strength": "minor mention",
+      "signal_type": "media/curated list",
+      "source_url": "https://www.bookpage.com/reviews/how-to-stand-up-to-dictator-maria-ressa-book-review/",
+      "title": "How to Stand Up to a Dictator"
+    },
+    {
+      "candidate_category": "nonfiction",
+      "content_description": "Мемуар рассматривает личную уязвимость, разочарования и мужество автора через насыщенный и эмоциональный рассказ. Книга делает индивидуальный опыт основой для разговора об идентичности и социальных ожиданиях.",
+      "evidence_note": "Книга классифицирована на странице как memoir и представлена отдельным обзором.",
+      "evidence_url": "https://www.bookpage.com/reviews/high-risk-homosexual/",
+      "primary_authors": [
+        "Edgar Gomez"
+      ],
+      "publication_year": "",
+      "publisher": "",
+      "signal_strength": "minor mention",
+      "signal_type": "media/curated list",
+      "source_url": "https://www.bookpage.com/reviews/high-risk-homosexual/",
+      "title": "High-Risk Homosexual"
+    }
+  ],
+  "operation_id": "82975fb95d36815be645323a866683f8ce7e5189a11b27ad84e6a88bc8248b6e",
+  "source_name": "BookPage Nonfiction",
+  "source_url": "https://www.bookpage.com/genres/nonfiction/"
+}

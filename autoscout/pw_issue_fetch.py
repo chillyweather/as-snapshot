@@ -1,4 +1,9 @@
-"""Bounded subscriber-session fetching and temporary PDF text adapter (#954)."""
+"""Bounded subscriber-session fetching and temporary PDF text adapter (#954).
+
+Every request goes through the Web Door (#1394), which applies the PW Host
+Policy entries: on a machine that is not the run server it refuses them
+before any connection (``pw_not_run_server``).
+"""
 
 from __future__ import annotations
 
@@ -18,6 +23,8 @@ from typing import Any
 from typing import Protocol
 from typing import cast
 
+from autoscout import elapsed_time
+from autoscout import web_door
 from autoscout.pw_issue_parser import UNREADABLE_PAGE
 from autoscout.source_collectors.base import COLLECTOR_USER_AGENT
 
@@ -31,6 +38,11 @@ class PwError(Exception):
 
 
 HOSTS = {"sailthru.emagazines.com", "archives.publishersweekly.com", "reader.publishersweekly.com"}
+# The Web Door refused a PW host because this machine is not the run server (#1391, #1394): nothing was
+# sent. Not PW refusing the link: never a reason to verify the account.
+NOT_RUN_SERVER = "pw_not_run_server"
+# The Web Door refused a request for another reason of its Host Policy; nothing was sent for it.
+WEB_DOOR_REFUSED = "pw_web_door_refused"
 READER = re.compile(r"/publishers_weekly/(\d{8})/index\.html$")
 ARCHIVE = re.compile(r"/archive/([\w-]+)/(?P<id>\d+)$")
 
@@ -114,29 +126,81 @@ class HttpClient(Protocol):
 
 
 class _Redirects(urllib.request.HTTPRedirectHandler):
+    """The fetch's own rule for a redirect hop: the hop's URL is checked (``checked_url``) before it is built."""
+
     def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> Any:
         checked_url(newurl)
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
 class SubscriberClient:
-    """Cookies exist for this pass only; every redirect is checked before sending."""
+    """Cookies exist for this pass only; every redirect is checked before sending.
+
+    Each request, every redirect hop included, is its own request through the
+    Web Door (#1394), with the pass's cookie jar. The door follows no hop
+    itself: the PW hosts are three Host Policy entries, and a hop from the
+    tracker to the archive or the reader goes into another entry, which the
+    door refuses inside one admission. So the client follows a hop itself,
+    built by the door's ``web_door.next_hop`` with the fetch's own rule
+    (:class:`_Redirects`, ``checked_url``: a URL outside the allowed hosts and paths is
+    refused as ``pw_subscriber_link_rejected`` before anything is sent for
+    it), then by the door, which admits the hop as a request to its entry
+    with that entry's rules. It stops a chain as urllib's own redirect
+    handling does: at a URL already reached ``max_repeats`` times, or after
+    ``max_redirections`` distinct hop URLs; the redirect then fails the
+    request as ``pw_download_failed``.
+    """
 
     def __init__(self, timeout: float) -> None:
         self.timeout = timeout
-        self.opener = urllib.request.build_opener(
-            _Redirects(), urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar())
+        self.cookies = http.cookiejar.CookieJar()
+        self._hops = _Redirects()
+
+    def _send(self, request: urllib.request.Request) -> Response:
+        """One request through the Web Door, with the pass's cookies; a redirect raises its ``HTTPError``."""
+        return cast(
+            Response,
+            web_door.send(
+                request,
+                owner=self,
+                wait=elapsed_time.sleep,
+                timeout=self.timeout,
+                redirects=web_door.NO_REDIRECTS,
+                handlers=(urllib.request.HTTPCookieProcessor(self.cookies),),
+            ),
         )
+
+    def _open(self, url: str) -> Response:
+        request = urllib.request.Request(url, headers={"User-Agent": COLLECTOR_USER_AGENT})
+        # The hop URLs followed so far and how often, as urllib's ``HTTPRedirectHandler`` keeps them.
+        visited: dict[str, int] = {}
+        while True:
+            try:
+                return self._send(request)
+            except urllib.error.HTTPError as exc:
+                if exc.code not in web_door.REDIRECT_STATUSES:
+                    raise
+                try:
+                    following = web_door.next_hop(request, exc, self._hops)
+                finally:
+                    exc.close()
+                if (
+                    following is None
+                    or visited.get(following.full_url, 0) >= urllib.request.HTTPRedirectHandler.max_repeats
+                    or len(visited) >= urllib.request.HTTPRedirectHandler.max_redirections
+                ):
+                    raise
+                visited[following.full_url] = visited.get(following.full_url, 0) + 1
+                request = following
 
     def open(self, url: str) -> Response:
         checked_url(url)
         try:
-            return cast(
-                Response,
-                self.opener.open(
-                    urllib.request.Request(url, headers={"User-Agent": COLLECTOR_USER_AGENT}), timeout=self.timeout
-                ),
-            )
+            return self._open(url)
+        except web_door.RunServerOnlyRefused:
+            raise PwError(NOT_RUN_SERVER) from None
+        except web_door.WebDoorRefusal:
+            raise PwError(WEB_DOOR_REFUSED) from None
         except urllib.error.HTTPError as exc:
             if exc.code in (401, 403, 410):
                 raise PwError("pw_subscriber_link_rejected") from None

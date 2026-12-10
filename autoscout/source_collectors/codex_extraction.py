@@ -8,9 +8,16 @@ from typing import Any
 
 from autoscout.bookmarks_contract import capture_contains_bookmarks_listing_rows
 from autoscout.bookmarks_contract import is_bookmarks_source_identity
+from autoscout.extraction_completeness import code_extraction_violation
 from autoscout.extraction_completeness import extractor_empty_reason
+from autoscout.extraction_completeness import is_replay_fixture_artifact
 from autoscout.helper_metadata import HelperMetadataError
 from autoscout.helper_metadata import load_helper_metadata
+from autoscout.page_category_allowlist import DROP_OTHER_CATEGORY
+from autoscout.page_category_allowlist import debug_metadata as page_category_debug
+from autoscout.page_category_allowlist import declared_row_count as page_category_row_count
+from autoscout.page_category_allowlist import deliberate_drop_count
+from autoscout.page_category_allowlist import other_category_check
 from autoscout.partial_list import collected_list_refused
 from autoscout.partial_list import gate_dropped_entries
 from autoscout.partial_list import gate_dropped_ranks
@@ -22,6 +29,7 @@ from autoscout.ranking_freshness import ranking_row_fingerprint
 from autoscout.ranking_freshness import ranking_undated_declared
 from autoscout.source_collectors.agent_mentions import agent_extraction_mentions_from_response
 from autoscout.source_collectors.agent_mentions import claimed_rank
+from autoscout.source_collectors.agent_mentions import list_page_run_coverage_marker
 from autoscout.source_collectors.base import FORBIDDEN_COLLECTOR_RESPONSE_FIELDS
 from autoscout.source_collectors.base import CollectorResult
 from autoscout.source_collectors.base import CollectorRunError
@@ -305,6 +313,54 @@ def _validate_codex_raw_required_fields(
     return valid, dropped
 
 
+def list_page_run_page_failure(
+    page_data: dict[str, Any], extraction_data: Any, source: dict[str, Any], run_date: str
+) -> str:
+    """Ground a merged extraction of a declared run as the collector does; name what refuses it (Issue #1306).
+
+    Returns the diagnostic of an invalid model output, or ``""``: the
+    collector's own failure status for rows it refuses outright (a row that
+    stores a forbidden copied-text field is ``forbidden_copied_text``, the
+    class the artifact validator gives it), and
+    ``list_page_without_grounded_book`` for a retained page none of whose
+    book links yields a grounded row. Either way the attempt is an invalid,
+    retryable output, never a worker exception. The rows are checked for
+    their required fields and normalized exactly as the collector checks
+    them, and grounded without the helper sidecar, whose rows the artifact
+    gate already demands on every row.
+    """
+    from autoscout.list_page_run import FAILURE_PAGE_WITHOUT_BOOK
+    from autoscout.list_page_run import ListPageRunError
+    from autoscout.list_page_run import run_coverage
+
+    # The artifact gate's precedence, ``entries`` before ``mentions``, so coverage reads the rows the gate reads.
+    if isinstance(extraction_data, dict) and "entries" in extraction_data:
+        entries = extraction_data["entries"]
+    else:
+        entries = extraction_entries(extraction_data)
+    if not isinstance(entries, list):
+        return ""
+    field_valid, _dropped = _validate_codex_raw_required_fields(entries, author_optional=mention_author_exempt(source))
+    normalized = [normalized_agent_mention(entry, source, run_date) for entry in field_valid]
+    mentions: list[dict[str, Any]] = []
+    if normalized:
+        try:
+            mentions, _provenance_dropped = agent_extraction_mentions_from_response(
+                page_data,
+                {"mentions": normalized, "_code_normalized": True},
+                source,
+                run_date,
+                collector_kind="codex-extraction",
+            )
+        except CollectorRunError as exc:
+            return str(exc.debug_metadata.get("safe_failure_status") or "invalid_output")
+    try:
+        coverage = run_coverage(page_data, source, [str(mention.get("evidence_url") or "") for mention in mentions])
+    except ListPageRunError as exc:
+        return exc.reason_code
+    return FAILURE_PAGE_WITHOUT_BOOK if coverage is not None and coverage.page_failure() else ""
+
+
 def _codex_drop_failure_status(field_dropped: list[dict[str, str]], provenance_dropped: list[dict[str, str]]) -> str:
     """Determine the primary safe_failure_status when all mentions were dropped."""
     if any(
@@ -432,6 +488,25 @@ class CodexExtractionCollector:
                 },
             )
 
+        # A family whose extraction code builds is held to its one acceptance
+        # rule on import too: this week's artifact must hold every book; a
+        # committed replay fixture, its distinct representative books (#1337).
+        acceptance = code_extraction_violation(
+            source, page_data, raw_entries, representative=is_replay_fixture_artifact(source, extraction_data)
+        )
+        if acceptance:
+            raise _collector_error(
+                f"Codex extraction failed: {acceptance}",
+                raw_mention_count=len(raw_entries),
+                valid_mention_count=0,
+                debug_metadata={
+                    **debug_metadata,
+                    "collector_kind": "codex-extraction",
+                    "safe_failure_status": "incomplete_extraction",
+                    "extracted_mention_count": len(raw_entries),
+                },
+            )
+
         # Validate required fields on raw entries BEFORE defaults are applied,
         # so missing signal_strength, evidence_note, etc. are caught as
         # Codex artifact quality issues, not silently filled with placeholders.
@@ -441,10 +516,17 @@ class CodexExtractionCollector:
         # Rows the artifact gate already refused travel in the published
         # artifact; they count toward every 80% rule below (Issue #839).
         gate_dropped = gate_dropped_entries(extraction_data)
+        # A book of an undeclared page category is not a lost row (Issue #1205):
+        # neither one the gate refused, nor one that misses a field here.
+        gate_lost = len(gate_dropped) - deliberate_drop_count(gate_dropped)
         valid_ids = {id(entry) for entry in field_valid}
-        upstream_dropped_ranks = gate_dropped_ranks(extraction_data) + [
-            claimed_rank(entry) for entry in raw_entries if id(entry) not in valid_ids
+        in_other_category = other_category_check(str(page_data.get("html", "")), source)
+        field_invalid = [entry for entry in raw_entries if id(entry) not in valid_ids]
+        field_dropped = [
+            {**drop, "reason": DROP_OTHER_CATEGORY} if in_other_category(entry) else drop
+            for entry, drop in zip(field_invalid, field_dropped, strict=True)
         ]
+        upstream_dropped_ranks = gate_dropped_ranks(extraction_data) + [claimed_rank(entry) for entry in field_invalid]
 
         def bookmarks_field_failure() -> CollectorRunError:
             aggregate = codex_missing_field_aggregate(raw_entries, author_optional=author_optional)
@@ -516,7 +598,10 @@ class CodexExtractionCollector:
         all_dropped = gate_dropped + field_dropped + provenance_dropped
         # The 80% rule counts every drop, including the collector's own.
         if collected_list_refused(
-            len(mentions), extracted_rows, gate_dropped=len(gate_dropped), bookmarks_field_dropped=bookmarks_rows
+            len(mentions),
+            extracted_rows - deliberate_drop_count(all_dropped),
+            gate_dropped=gate_lost,
+            bookmarks_field_dropped=bookmarks_rows,
         ):
             if bookmarks_rows:
                 raise bookmarks_field_failure()
@@ -562,7 +647,10 @@ class CodexExtractionCollector:
             empty_reason = extractor_empty_reason(extraction_data) if not raw_entries else ""
             if empty_reason:
                 debug_metadata = {**debug_metadata, "extractor_empty_reason": empty_reason}
-            if authoritative_empty_codex_artifact(config_path, source, page_data, extraction_data):
+            # A page that lists books under its declared categories is never healthily empty.
+            if not page_category_row_count(
+                str(page_data.get("html", "")), source
+            ) and authoritative_empty_codex_artifact(config_path, source, page_data, extraction_data):
                 return CollectorResult(
                     mentions=[],
                     raw_mention_count=0,
@@ -590,6 +678,15 @@ class CodexExtractionCollector:
                 },
             )
 
+        # Issue #1306: books of a declared run that no grounded mention names are reported by name (#873).
+        shortfall = list_page_run_coverage_marker(
+            page_data,
+            source,
+            mentions,
+            collector_kind="codex-extraction",
+            debug_metadata=debug_metadata,
+            fail_bare_page=False,
+        )
         debug_metadata.update(
             record_seen_index_items(config_path, source, page_data, mentions, len(all_dropped), run_date)
         )
@@ -607,8 +704,13 @@ class CodexExtractionCollector:
                 "safe_failure_status": "healthy",
                 **({"gate_dropped_count": len(gate_dropped)} if gate_dropped else {}),
                 **partial_list_marker(
-                    source, kept=len(mentions), dropped=len(all_dropped), gate_dropped=len(gate_dropped)
+                    source,
+                    kept=len(mentions),
+                    dropped=len(all_dropped) - deliberate_drop_count(all_dropped),
+                    gate_dropped=gate_lost,
                 ),
+                **page_category_debug(str(page_data.get("html", "")), source, kept=len(mentions), dropped=all_dropped),
+                **shortfall,
             }
         )
         return CollectorResult(

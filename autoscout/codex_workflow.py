@@ -39,6 +39,11 @@ from autoscout.source_rules import EXTRACTION_ARTIFACT_REJECTED
 from autoscout.source_rules import EXTRACTION_ARTIFACT_SAFETY_STOP
 from autoscout.source_rules import PRECOLLECTED_ARTIFACT_UNAVAILABLE
 
+# Extraction outcomes whose terminal class stops finalization: the round did
+# not end, so the replay config is not written. Night Replay reads the same
+# set to tell a night it cannot finalize from one it can (#1360).
+FINALIZATION_BLOCKING_TERMINAL_CLASSES = frozenset({"unfinished", "portfolio_capacity_stop", "execution_safety_stop"})
+
 
 def _extraction_outcomes(output_dir: Path) -> dict[str, dict[str, Any]]:
     """Index the extraction round's per-source outcomes by source name.
@@ -311,12 +316,7 @@ def finalize_codex_run(output_dir: Path, live_config: Path | None = None, effect
     blocked_outcomes = [
         outcome
         for outcome in outcomes.values()
-        if str(outcome.get("terminal_class", ""))
-        in {
-            "unfinished",
-            "portfolio_capacity_stop",
-            "execution_safety_stop",
-        }
+        if str(outcome.get("terminal_class", "")) in FINALIZATION_BLOCKING_TERMINAL_CLASSES
     ]
     if blocked_outcomes:
         print(f"error=unfinished_extraction_outcomes; count={len(blocked_outcomes)}; replay_config_not_written")

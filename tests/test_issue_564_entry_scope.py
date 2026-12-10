@@ -14,6 +14,7 @@ from autoscout.source_feasibility import evidence_from_mapping
 from autoscout.source_page_identity import ranking_mention_is_grounded
 from autoscout.source_page_identity import server_rendered_list_entries
 from autoscout.source_probe import run_source_candidate_probe
+from tests.door_fakes import DoorSeam
 
 SOURCE_URL = "https://example.test/ranking"
 ROOT = Path(__file__).resolve().parents[1]
@@ -277,18 +278,20 @@ def _default_probe_html() -> bytes:
     )
 
 
-def test_probe_propagates_scope_to_report_duplicate_and_capture_without_ledger_schema_change(tmp_path: Path) -> None:
+def test_probe_propagates_scope_to_report_duplicate_and_capture_without_ledger_schema_change(
+    door_seam: DoorSeam, tmp_path: Path
+) -> None:
     ledger = tmp_path / "ledger.json"
     captures = tmp_path / "captures"
     drafts = tmp_path / "drafts"
     selector = ".ranking > .ranking-row"
+    door_seam.opener(_Transport(_probe_html()))
     report, code = run_source_candidate_probe(
         [SOURCE_URL],
         entry_scope_selectors=[selector],
         ledger_path=ledger,
         keep_captures=captures,
         feasibility_dir=drafts,
-        opener=_Transport(_probe_html()),
     )
 
     assert code == 0
@@ -297,37 +300,37 @@ def test_probe_propagates_scope_to_report_duplicate_and_capture_without_ledger_s
     assert json.loads(capture.read_text(encoding="utf-8"))["entry_scope_selector"] == selector
     assert "entry_scope_selector" not in json.loads(ledger.read_text(encoding="utf-8"))["entries"][0]
 
+    door_seam.opener(_NoNetwork())
     duplicate, duplicate_code = run_source_candidate_probe(
         [SOURCE_URL],
         entry_scope_selectors=[selector],
         ledger_path=ledger,
         feasibility_dir=drafts,
-        opener=_NoNetwork(),
     )
     assert duplicate_code == 0
     assert duplicate["candidates"][0]["entry_scope_selector"] == selector
 
 
-def test_default_probe_report_omits_entry_scope_selector(tmp_path: Path) -> None:
+def test_default_probe_report_omits_entry_scope_selector(door_seam: DoorSeam, tmp_path: Path) -> None:
+    door_seam.opener(_Transport(_default_probe_html()))
     report, code = run_source_candidate_probe(
         [SOURCE_URL],
         ledger_path=tmp_path / "ledger.json",
         feasibility_dir=tmp_path / "drafts",
-        opener=_Transport(_default_probe_html()),
     )
 
     assert code == 0
     assert "entry_scope_selector" not in report["candidates"][0]
 
 
-def test_default_retained_capture_omits_entry_scope_selector(tmp_path: Path) -> None:
+def test_default_retained_capture_omits_entry_scope_selector(door_seam: DoorSeam, tmp_path: Path) -> None:
     captures = tmp_path / "captures"
+    door_seam.opener(_Transport(_default_probe_html()))
     report, code = run_source_candidate_probe(
         [SOURCE_URL],
         ledger_path=tmp_path / "ledger.json",
         feasibility_dir=tmp_path / "drafts",
         keep_captures=captures,
-        opener=_Transport(_default_probe_html()),
     )
 
     assert code == 0
@@ -336,20 +339,18 @@ def test_default_retained_capture_omits_entry_scope_selector(tmp_path: Path) -> 
     assert "entry_scope_selector" not in capture
 
 
-def test_default_duplicate_probe_report_omits_entry_scope_selector(tmp_path: Path) -> None:
+def test_default_duplicate_probe_report_omits_entry_scope_selector(door_seam: DoorSeam, tmp_path: Path) -> None:
     ledger = tmp_path / "ledger.json"
-    run_source_candidate_probe(
-        [SOURCE_URL], ledger_path=ledger, feasibility_dir=tmp_path / "drafts", opener=_Transport(_default_probe_html())
-    )
-    report, code = run_source_candidate_probe(
-        [SOURCE_URL], ledger_path=ledger, feasibility_dir=tmp_path / "drafts", opener=_NoNetwork()
-    )
+    door_seam.opener(_Transport(_default_probe_html()))
+    run_source_candidate_probe([SOURCE_URL], ledger_path=ledger, feasibility_dir=tmp_path / "drafts")
+    door_seam.opener(_NoNetwork())
+    report, code = run_source_candidate_probe([SOURCE_URL], ledger_path=ledger, feasibility_dir=tmp_path / "drafts")
 
     assert code == 0
     assert "entry_scope_selector" not in report["candidates"][0]
 
 
-def test_entry_scope_selectors_align_per_url_and_default_to_absent(tmp_path: Path) -> None:
+def test_entry_scope_selectors_align_per_url_and_default_to_absent(door_seam: DoorSeam, tmp_path: Path) -> None:
     second_url = "https://example.test/other-ranking"
     transport = _Transport(_probe_html())
     transport.responses = [
@@ -359,12 +360,12 @@ def test_entry_scope_selectors_align_per_url_and_default_to_absent(tmp_path: Pat
         _Response(200, _probe_html(), second_url),
     ]
 
+    door_seam.opener(transport)
     report, code = run_source_candidate_probe(
         [SOURCE_URL, second_url],
         entry_scope_selectors=[".ranking > .ranking-row"],
         ledger_path=tmp_path / "ledger.json",
         feasibility_dir=tmp_path / "drafts",
-        opener=transport,
     )
 
     by_url = {candidate["url"]: candidate for candidate in report["candidates"]}
@@ -374,22 +375,22 @@ def test_entry_scope_selectors_align_per_url_and_default_to_absent(tmp_path: Pat
     assert "entry_scope_selector" not in by_url[second_url]
 
 
-def test_probe_rejects_malformed_scope_before_network_or_storage(tmp_path: Path) -> None:
+def test_probe_rejects_malformed_scope_before_network_or_storage(door_seam: DoorSeam, tmp_path: Path) -> None:
     ledger = tmp_path / "ledger.json"
     with pytest.raises(ValueError, match="entry scope selector"):
+        door_seam.opener(_NoNetwork())
         run_source_candidate_probe(
             [SOURCE_URL],
             entry_scope_selectors=[".ranking"],
             ledger_path=ledger,
-            opener=_NoNetwork(),
         )
     assert not ledger.exists()
 
 
-def test_probe_cli_forwards_entry_scope_selector(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any) -> None:
-    import autoscout.source_probe as source_probe
-
-    monkeypatch.setattr(source_probe, "urlopen", _Transport(_probe_html()))
+def test_probe_cli_forwards_entry_scope_selector(
+    door_seam: DoorSeam, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any
+) -> None:
+    door_seam.opener(_Transport(_probe_html()))
     selector = ".ranking > .ranking-row"
     code = main(
         [

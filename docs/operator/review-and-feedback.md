@@ -243,11 +243,31 @@ The full output is in `docs/cli-reference.md`.
 
 ### Resolution and preview rules
 
-- Resolve the reference by row number, title, author, or Candidate ID from canonical Candidate History / latest-candidates state — never guess from a loose title.
+- Resolve the reference by book number, title, author, or Candidate ID from canonical Candidate History / latest-candidates state — never guess from a loose title.
+- A number the editor names is the book's permanent number in the `#` column (#1246): look it up with `./scripts/review-cards --number <n>` or `resolve-review-rows` (a row with `#`), never by counting rows of the review.
+- A review returned before the `number-books` migration carries row positions in `#`; such a number never overrides a title, an author or an ID, and a disagreement is shown to the editor as ambiguous.
 - Read back the matched title, author, full Candidate ID / identity key, intended status, and note.
 - If both a per-book decision AND a standing profile rule are inferred from the same editor statement, preview and confirm them as two separate effects in one question.
 - Apply only the effects the editor explicitly confirmed.
 - After confirmed mutations, rerender/finalize with `run-mvp` then `render-review`.
+
+### A description for one book (#749)
+
+When the editor gives the text of a description, or asks the agent to find one, the agent uses `./scripts/apply-description`; nobody edits a state file.
+The preview (exit 3) shows the old and the new text, what else changes (a Hard Rule hide, priority, Visible Risk, profile notes) and a digest; the confirmed call carries that digest, writes every copy of the book, refreshes the reports and renders the review.
+The editor's own text shows as «Описание исправлено редактором» and no stage or agent text replaces it.
+The full procedure is in `docs/agents/contracts/apply-description.md`.
+
+### Cards for the editor's remote agent (#1198)
+
+Every render of the review also writes the review cards snapshot: the cards of the review as data, holding only what the editor sees on each card.
+It lives in `data/review-cards/` on the machine that rendered the review, one file per state directory.
+Git ignores it and it is never committed; every render replaces it whole, and a failed render leaves the previous one.
+A problem with the snapshot never fails or changes the review; the previous snapshot then answers with `stale: true` until the next successful render.
+`./scripts/review-cards` reads it in pages of at most 20 cards, by Candidate ID, by search text or as the cards added on or after a marker, without opening the State Store.
+The marker's day comes back again so that a second run on the same date is never missed; asking for undecided cards only leaves out those already handled.
+It answers `review_cards_missing` until the review has been rendered on that machine; run `render-review` to create it.
+The command and its answers are in `docs/cli-reference.md`, "Review cards for a remote client".
 
 ### Key constraints
 
@@ -257,6 +277,12 @@ The full output is in `docs/cli-reference.md`.
 
 Supported statuses: `interested`, `maybe_watch`, `reject`, `already_known`,
 `needs_deeper_analysis`.
+
+A `maybe_watch` decision may carry a return date: `--return-date YYYY-MM-DD`,
+or `return_date` in a batch row (#1203). The agent resolves the editor's
+words to that day before the preview; the reading rules and the three
+borderline cases are in `docs/agents/contracts/editor-feedback.md`, "Reading
+a return date from the editor's words". A date on another status is refused.
 
 Pending feedback in `pending-returned-editor-rows.json` is staged, not yet
 consumed. The subsequent `run-mvp` consumes feedback into Candidate History,

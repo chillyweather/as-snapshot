@@ -106,17 +106,25 @@ def default_database_dir() -> Path:
     return configured_database_path(configured) if configured else DEFAULT_DATABASE_DIR
 
 
-def default_database_path(state_dir: Path) -> Path:
-    """The database file of *state_dir* when no other is configured."""
+def state_dir_file_stem(state_dir: Path) -> str:
+    """The name a per-machine file of *state_dir* is given, without its suffix.
+
+    Inside the repository it is the relative path joined with ``--``; outside
+    it, the directory's own name and a digest of its absolute path. The
+    review cards snapshot (#1198) starts its file name with it.
+    """
     resolved = state_dir.resolve()
     try:
         relative = resolved.relative_to(REPOSITORY_ROOT)
     except ValueError:
         digest = hashlib.sha256(resolved.as_posix().encode("utf-8")).hexdigest()[:12]
-        name = f"{resolved.name or 'state'}-{digest}"
-    else:
-        name = "--".join(relative.parts) or "repository"
-    return default_database_dir() / f"{name}{DATABASE_SUFFIX}"
+        return f"{resolved.name or 'state'}-{digest}"
+    return "--".join(relative.parts) or "repository"
+
+
+def default_database_path(state_dir: Path) -> Path:
+    """The database file of *state_dir* when no other is configured."""
+    return default_database_dir() / f"{state_dir_file_stem(state_dir)}{DATABASE_SUFFIX}"
 
 
 def configured_database_path(value: str | os.PathLike[str]) -> Path:

@@ -15,6 +15,8 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+import pytest
+
 from autoscout.codex_recovery import CodexCliExtractionAgent
 from autoscout.codex_recovery import ExtractionStatus
 from autoscout.secret_redaction import contains_secret
@@ -23,6 +25,9 @@ from autoscout.secret_redaction import redact_structure
 from autoscout.weekly_workflow import WorkflowOutcome
 from autoscout.weekly_workflow import deterministic_adapters
 from autoscout.weekly_workflow import run_weekly_workflow
+
+# These tests run the Codex CLI path from the default pin (#1065).
+pytestmark = pytest.mark.usefixtures("pin_on_codex_cli")
 
 # Synthetic, obviously-fake token fixtures. None of these are real credentials.
 FAKE_FIGMA_PAT = "figd_" + ("FAKE0000" * 5) + "UNIQSUFFIXTAIL99"

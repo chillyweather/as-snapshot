@@ -44,6 +44,7 @@ from autoscout.bookmarks_contract import is_bookmarks_source_identity
 from autoscout.bounded_workers import DaemonThreadPool
 from autoscout.codex_model_pin import DEFAULT_BACKEND
 from autoscout.codex_model_pin import DEFAULT_PIN_PATH
+from autoscout.codex_model_pin import OPENCODE_GO_BACKEND
 from autoscout.codex_model_pin import CodexModelPin
 from autoscout.codex_model_pin import ModelPinError
 from autoscout.codex_model_pin import load_extraction_model_pin
@@ -54,8 +55,13 @@ from autoscout.helper_metadata import load_helper_metadata
 from autoscout.identity import normalize_identity_text
 from autoscout.json_io import read_json
 from autoscout.json_io import write_json
+from autoscout.model_client import CatalogLookup
+from autoscout.model_client import CatalogVerdict
 from autoscout.model_client import ModelFailure
+from autoscout.model_client import check_against_catalog
+from autoscout.model_client import read_opencode_catalog
 from autoscout.model_client import recording_model_usage
+from autoscout.page_category_allowlist import deliberate_drop_count
 from autoscout.partial_list import collected_list_refused
 from autoscout.partial_list import gate_dropped_entries
 from autoscout.partial_list import gate_dropped_ranks
@@ -119,7 +125,8 @@ EXIT_FAIL = 1
 EXIT_INPUT_ERROR = 2
 
 # A source whose capture mentions publishersweekly.com is refused by the
-# Claude API backend before anything is sent (Issue #1149).  Its runs are
+# Claude API backend before anything is sent (Issue #1149); OpenCode Go
+# receives it (Issue #1065).  Its runs are
 # excluded from scoring, and the report names it.
 EXCLUDED_DIAGNOSTICS = frozenset({ModelFailure.PW_TEXT_NOT_PERMITTED.value})
 
@@ -170,8 +177,11 @@ def qualification_work_item(source: Mapping[str, Any], capture_file: str, captur
     The contract is built from the current source configuration, so the
     candidate is judged on the prompt it would actually receive.
     """
+    from autoscout.source_collection import extractor_input_filename
+    from autoscout.source_collectors.agent_model_input import cleans_ranking_rows
     from autoscout.source_collectors.contract import extraction_contract
 
+    contract_file = extractor_input_filename(dict(source)) if cleans_ranking_rows(dict(source)) else capture_file
     name = str(source.get("name", ""))
     return {
         "source_name": name,
@@ -180,7 +190,7 @@ def qualification_work_item(source: Mapping[str, Any], capture_file: str, captur
         "capture_file": capture_file,
         "expected_extraction_file": "extraction.json",
         "extraction_method": "codex",
-        "extraction_contract": extraction_contract(dict(source), capture_file=capture_file),
+        "extraction_contract": extraction_contract(dict(source), capture_file=contract_file),
         "source_metadata": {
             "access_status": source.get("access_status", ""),
             "notes": source.get("notes", ""),
@@ -277,8 +287,8 @@ def collected_mentions(
     )
     if collected_list_refused(
         len(mentions),
-        len(raw_entries) + len(gate_dropped),
-        gate_dropped=len(gate_dropped),
+        len(raw_entries) + len(gate_dropped) - deliberate_drop_count([*gate_dropped, *dropped]),
+        gate_dropped=len(gate_dropped) - deliberate_drop_count(gate_dropped),
         bookmarks_field_dropped=is_bookmarks_source_identity(source) and bool(field_dropped),
     ):
         return [], len(raw_entries) + len(gate_dropped)
@@ -746,6 +756,48 @@ def evaluate(
 # -- Qualification -----------------------------------------------------------
 
 
+CatalogReader = Callable[[CodexModelPin], CatalogLookup]
+
+
+def _read_catalog(pin: CodexModelPin) -> CatalogLookup:
+    return read_opencode_catalog(pin.model)
+
+
+def opencode_catalog_refusal(pin: CodexModelPin, label: str, read_catalog: CatalogReader | None = None) -> str:
+    """Return why *pin* may not be qualified on OpenCode Go, or ``""`` (Issue #1065).
+
+    Qualification bypasses Stage 0, and its report is pin evidence, so a
+    candidate on OpenCode Go is checked by the same catalog rule before any
+    benchmark call, and an unverified one is refused too.  A pin on another
+    backend needs no check.
+    """
+    if pin.backend != OPENCODE_GO_BACKEND:
+        return ""
+    try:
+        lookup = (read_catalog or _read_catalog)(pin)
+    except Exception as exc:
+        lookup = CatalogLookup(readable=False, detail=type(exc).__name__)
+    check = check_against_catalog(lookup, pin.model, pin.reasoning_effort)
+    if check.verdict is CatalogVerdict.VERIFIED:
+        return ""
+    if check.verdict is CatalogVerdict.UNVERIFIED:
+        return f"could not verify {label} against the OpenCode Go catalog: {check.reason}; retry"
+    return f"{label} cannot be qualified on OpenCode Go: {check.reason}"
+
+
+def _check_catalog(
+    candidate: CodexModelPin, baseline: CodexModelPin | None, read_catalog: CatalogReader | None
+) -> None:
+    """Refuse a candidate, or a baseline that will run, that the OpenCode Go catalog does not verify."""
+    to_check = [(candidate, f"the candidate {candidate.backend}/{candidate.model}:{candidate.reasoning_effort}")]
+    if baseline is not None:
+        to_check.append((baseline, f"the pinned baseline {baseline.model}:{baseline.reasoning_effort}"))
+    for pin, label in to_check:
+        refusal = opencode_catalog_refusal(pin, label, read_catalog)
+        if refusal:
+            raise QualificationInputError(refusal)
+
+
 def _stored_baseline(
     pin: CodexModelPin,
     pin_document: Mapping[str, Any],
@@ -812,8 +864,12 @@ def qualify_model(
     agent_factory: AgentFactory = _default_agent,
     clock: Callable[[], float] = time.monotonic,
     now: Callable[[], datetime] = lambda: datetime.now(UTC),
+    catalog_reader: CatalogReader | None = None,
 ) -> dict[str, Any]:
-    """Qualify *model* against the pinned model and write the report."""
+    """Qualify *model* against the pinned model and write the report.
+
+    ``catalog_reader`` replaces the OpenCode Go catalog read in tests.
+    """
     if repetitions < 1 or workers < 1 or per_attempt_timeout <= 0:
         raise QualificationInputError("repetitions, workers, and the per-attempt timeout must be positive")
     try:
@@ -855,21 +911,26 @@ def qualify_model(
             clock=clock,
         )
 
+    is_pinned = candidate_pin.as_profile() == pinned.as_profile() and candidate_pin.backend == pinned.backend
+    # Whether the baseline is a stored report is settled before any benchmark
+    # call, so a baseline run on OpenCode Go is checked against the catalog first.
+    stored: dict[str, dict[str, Any]] | None = None
+    reason = "a fresh baseline was requested"
+    if not is_pinned and not rerun_baseline:
+        stored, reason = _stored_baseline(pinned, pin_document, pin_path, digest, names, repetitions)
+    _check_catalog(candidate_pin, pinned if not is_pinned and stored is None else None, catalog_reader)
+
     with recording_model_usage() as usage:
         candidate_records = _run(candidate_pin)
     excluded = excluded_sources(candidate_records)
     candidate_summary = summarize([record for record in candidate_records if not record.get("excluded")])
 
-    is_pinned = candidate_pin.as_profile() == pinned.as_profile() and candidate_pin.backend == pinned.backend
     baseline_summary: dict[str, dict[str, Any]] | None = None
     baseline_records: list[dict[str, Any]] = []
     baseline_excluded: list[dict[str, str]] = []
     if is_pinned:
         baseline_source = "not compared: the candidate is the pinned model"
     else:
-        stored, reason = (None, "a fresh baseline was requested")
-        if not rerun_baseline:
-            stored, reason = _stored_baseline(pinned, pin_document, pin_path, digest, names, repetitions)
         if stored is not None:
             baseline_summary = stored
             baseline_source = f"stored report {reason}"
@@ -1015,6 +1076,7 @@ __all__ = [
     "configured_sources",
     "evaluate",
     "load_benchmark",
+    "opencode_catalog_refusal",
     "qualification_work_item",
     "qualify_model",
     "refresh_benchmark",

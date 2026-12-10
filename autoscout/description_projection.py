@@ -65,12 +65,49 @@ DESCRIPTION_PROJECTION_FIELDS = (
 _METADATA_PROJECTION_FIELDS = tuple(field for field in DESCRIPTION_PROJECTION_FIELDS if field != "content_description")
 
 
-def _history_records_by_identity(history: Sequence[Mapping[str, Any]]) -> dict[str, Mapping[str, Any]]:
+def history_records_by_identity(history: Sequence[Mapping[str, Any]]) -> dict[str, Mapping[str, Any]]:
     return {
         str(record.get("identity_key", "")).strip(): record
         for record in history
         if isinstance(record, Mapping) and str(record.get("identity_key", "")).strip()
     }
+
+
+def matching_history_record(
+    candidate: Mapping[str, Any],
+    history: Sequence[Mapping[str, Any]],
+    by_identity: Mapping[str, Mapping[str, Any]],
+    alias_table: dict[str, Any],
+) -> Mapping[str, Any] | None:
+    """The record of *history* a candidate row belongs to: its exact key's, else the one the resolver finds."""
+    identity_key = str(candidate.get("identity_key", "")).strip()
+    matched = by_identity.get(identity_key) if identity_key else None
+    if matched is not None:
+        return matched
+    try:
+        resolved, _durable_id = resolve_history_match(dict(candidate), list(history), alias_table)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return None
+    return resolved
+
+
+def rows_of_record(
+    record: Mapping[str, Any],
+    rows: Sequence[Any],
+    history: Sequence[Mapping[str, Any]],
+    aliases: Mapping[str, Any],
+) -> list[int]:
+    """The positions in *rows* of the candidate rows that belong to *record*, one of *history*.
+
+    The same rows :func:`project_history_descriptions` would project *record* onto.
+    """
+    by_identity = history_records_by_identity(history)
+    alias_table = dict(aliases)
+    return [
+        position
+        for position, row in enumerate(rows)
+        if isinstance(row, Mapping) and matching_history_record(row, history, by_identity, alias_table) is record
+    ]
 
 
 def project_history_descriptions(
@@ -103,7 +140,7 @@ def project_history_descriptions(
       half-projected set.
     """
     history_list = [dict(record) for record in history if isinstance(record, Mapping)]
-    by_identity = _history_records_by_identity(history_list)
+    by_identity = history_records_by_identity(history_list)
     alias_table = dict(aliases) if isinstance(aliases, Mapping) else {}
     projected_rows: list[dict[str, Any]] = []
     projected_count = 0
@@ -118,13 +155,7 @@ def project_history_descriptions(
             projected_rows.append(candidate)  # type: ignore[arg-type]
             continue
         row = deepcopy(dict(candidate))
-        identity_key = str(candidate.get("identity_key", "")).strip()
-        matched = by_identity.get(identity_key) if identity_key else None
-        if matched is None:
-            try:
-                matched, _durable_id = resolve_history_match(dict(candidate), history_list, alias_table)
-            except (TypeError, ValueError):
-                matched = None
+        matched = matching_history_record(candidate, history_list, by_identity, alias_table)
         if matched is None:
             unmatched_count += 1
             projected_rows.append(row)

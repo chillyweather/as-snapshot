@@ -308,7 +308,7 @@ def test_a_pass_the_stage_stopped_waiting_for_writes_no_result_later(tmp_path: P
 def test_a_slow_mailbox_keeps_the_emails_read_before_the_cut_off(tmp_path: Path) -> None:
     class Slow(FakeMailbox):
         def fetch(self, uid: int) -> bytes:
-            time.sleep(0.3)
+            time.sleep(0.1)
             return super().fetch(uid)
 
     mailbox = Slow()
@@ -316,7 +316,9 @@ def test_a_slow_mailbox_keeps_the_emails_read_before_the_cut_off(tmp_path: Path)
         mailbox.add(uid, message(message_id=f"<{uid}@x>"), subject=DAILY_DEALS_SUBJECT)
 
     # Real time: the pass stops fetching with a quarter of its budget left to write what it read.
-    report = _stage(tmp_path, mailbox, budget_seconds=2.0)
+    # Ten fetches (1.0 s) outlast the fetching time (0.9 s); a fetch begun just before the cut-off
+    # still leaves 0.2 s to write, as 0.3 s fetches left in a 2 s budget.
+    report = _stage(tmp_path, mailbox, budget_seconds=1.2)
 
     assert (report["status"], report["stop_reason"]) == ("partial", STOP_TIME_BUDGET)
     assert 1 <= report["messages_read"] < 10

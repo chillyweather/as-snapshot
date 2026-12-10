@@ -58,6 +58,8 @@ RESULT_SCHEMA_VERSION = 2
 READABLE_RESULT_SCHEMA_VERSIONS = (1, 2)
 # The last email an unfinished upgrade of version 1 rows has read again (#948).
 UPGRADE_CURSOR_FIELD = "upgrade_cursor_uid"
+# The watermark's list of emails that could not be read and are read again on later passes (#1227).
+AWAITING_RETRY_FIELD = "awaiting_retry"
 RIGHTS_LEAD_FIELDS = (
     "deal_size",
     "deal_types",
@@ -69,6 +71,8 @@ RIGHTS_LEAD_FIELDS = (
 )
 STOP_MAX_MESSAGES = "pm_max_messages"
 STOP_TIME_BUDGET = "pm_time_budget"
+# Fetching an email awaiting a retry failed: the pass keeps the new emails it read (#1227).
+STOP_RETRY_FETCH = "pm_retry_fetch_failed"
 # A weekly run for an earlier date reads no mail: a pass always collects today's emails (#946).
 REASON_HISTORICAL_RUN = "pm_historical_run_date"
 # Yields whether the pass may still write its result and watermark.
@@ -154,12 +158,32 @@ def _watermark_file(source: PmSource) -> Path:
     return source.watermark_file
 
 
-def _watermark(source: PmSource) -> tuple[int, int]:
+def _retry_entries(value: Any) -> dict[int, dict[str, Any]]:
+    """The well-formed entries of a watermark's retry list by UID; anything else reads as none."""
+    if not isinstance(value, list):
+        return {}
+    entries: dict[int, dict[str, Any]] = {}
+    for entry in value:
+        if (
+            isinstance(entry, dict)
+            and type(entry.get("uid")) is int
+            and isinstance(entry.get("message_date"), str)
+            and isinstance(entry.get("newsletter_kind"), str)
+            and isinstance(entry.get("reason_code"), str)
+        ):
+            entries[entry["uid"]] = {
+                name: entry[name] for name in ("uid", "message_date", "newsletter_kind", "reason_code")
+            }
+    return entries
+
+
+def _watermark(source: PmSource) -> tuple[int, int, dict[int, dict[str, Any]]]:
+    """The folder's UIDVALIDITY, the last UID read and the unreadable emails awaiting a retry (#1227)."""
     value = _read_object(_watermark_file(source)) or {}
     uidvalidity, last_uid = value.get("uidvalidity"), value.get("last_uid")
     if isinstance(uidvalidity, int) and isinstance(last_uid, int):
-        return uidvalidity, last_uid
-    return 0, 0
+        return uidvalidity, last_uid, _retry_entries(value.get(AWAITING_RETRY_FIELD))
+    return 0, 0, {}
 
 
 def _newsletter_kind(source: PmSource, header: MessageHeader) -> str:
@@ -279,7 +303,7 @@ def _collect(
     commit_guard: CommitGuard | None = None,
 ) -> dict[str, Any]:
     previous = _previous_result(source, versions=READABLE_RESULT_SCHEMA_VERSIONS)
-    known_uidvalidity, last_uid = _watermark(source)
+    known_uidvalidity, last_uid, retries = _watermark(source)
     if previous is not None and _has_rows_to_upgrade(previous):
         # Rows of an earlier version: keep them, and read their emails again so they gain the new
         # fields. The upgrade's progress is kept in the result itself, written in one step with the
@@ -296,17 +320,41 @@ def _collect(
             # The server renumbered the folder: read again within the maximum age.
             # The deal keys of the result keep the deals from being counted twice.
             last_uid = 0
-        headers = [header for header in mailbox.headers_since(since, source.senders) if header.uid > last_uid]
+            # Its UIDs name other emails now; the pass reads again within the maximum age anyway.
+            retries = {}
+        headers = sorted(
+            (
+                header
+                for header in mailbox.headers_since(since, source.senders)
+                if header.uid > last_uid or header.uid in retries
+            ),
+            key=lambda header: header.uid,
+        )
         headers = [header for header in headers if header.date is None or header.date.date() >= since]
+        # An entry the search no longer returns leaves the list given up, whatever the reason: the
+        # mailbox is dedicated and read-only, so aged-out and deleted emails are not told apart.
+        returned = {header.uid for header in headers}
+        given_up: Counter[str] = Counter(entry["reason_code"] for uid, entry in retries.items() if uid not in returned)
+        retries = {uid: entry for uid, entry in retries.items() if uid in returned}
+        # New emails come first, so emails that keep failing never take the capacity of new mail;
+        # the retries share what is left of the message limit and the time allowance.
+        ordered = [header for header in headers if header.uid not in retries] + [
+            header for header in headers if header.uid in retries
+        ]
         skipped = 0
         read: list[tuple[MessageHeader, str, bytes]] = []
         newest_uid = last_uid
         stop_reason = ""
-        for header in headers:
+        for header in ordered:
+            is_retry = header.uid in retries
             kind = _newsletter_kind(source, header)
             if not kind:
                 skipped += 1
-                newest_uid = header.uid
+                if is_retry:
+                    # A retry that no longer names a declared newsletter is not one to read again.
+                    given_up[retries.pop(header.uid)["reason_code"]] += 1
+                else:
+                    newest_uid = max(newest_uid, header.uid)
                 continue
             if len(read) == source.max_messages_per_pass:
                 stop_reason = STOP_MAX_MESSAGES
@@ -314,8 +362,19 @@ def _collect(
             if allowance is not None and allowance() <= 0:
                 stop_reason = STOP_TIME_BUDGET
                 break
+            if is_retry:
+                try:
+                    raw = mailbox.fetch(header.uid)
+                except (PmMailboxError, TimeoutError, imaplib.IMAP4.error, OSError):
+                    # An old email must not cost the new ones read before it: keep them, and keep
+                    # this retry and those after it in the list for the next pass.
+                    stop_reason = STOP_RETRY_FETCH
+                    break
+                read.append((header, kind, raw))
+                continue
             read.append((header, kind, mailbox.fetch(header.uid)))
-            newest_uid = header.uid
+            # Only new emails move the watermark, so reading a retry never moves it at all.
+            newest_uid = max(newest_uid, header.uid)
         uidvalidity = mailbox.uidvalidity
     finally:
         mailbox.close()
@@ -334,15 +393,35 @@ def _collect(
         and isinstance(entry.get("message_id"), str)
         and _within_age(str(entry.get("message_date", "")), since)
     }
-    parsed_count = new_count = 0
+    parsed_count = new_count = retried = recovered = new_read = new_parsed = 0
     rejected: Counter[str] = Counter()
     unreadable: Counter[str] = Counter()
+    # Entries not reached by a pass cut short stay in the list unchanged.
+    awaiting = dict(retries)
     for header, kind, raw in read:
+        is_retry = header.uid in retries
+        retried += is_retry
+        new_read += not is_retry
         try:
             parsed = parse_message(raw, newsletter_kind=kind)
         except PmDealEmailError as exc:
             unreadable[exc.reason_code] += 1
+            earlier = retries.get(header.uid)
+            awaiting[header.uid] = {
+                "uid": header.uid,
+                "message_date": earlier["message_date"]
+                if earlier is not None
+                else (header.date.isoformat() if header.date else moment.isoformat()),
+                "newsletter_kind": kind,
+                "reason_code": exc.reason_code,
+            }
             continue
+        if is_retry:
+            # Read at last, even with no deal in it: it leaves the list.
+            recovered += 1
+            del awaiting[header.uid]
+        else:
+            new_parsed += len(parsed.rows)
         message_date = parsed.message_date or (header.date.isoformat() if header.date else moment.isoformat())
         message_id = parsed.message_id or f"uid:{uidvalidity}:{header.uid}"
         parsed_count += len(parsed.rows)
@@ -374,9 +453,10 @@ def _collect(
                 "first_collected_at": moment.isoformat(),
             }
 
-    if read and parsed_count == 0:
+    if new_read and new_parsed == 0:
         # Written neither the result nor the watermark: once the parser reads the new format,
-        # the next pass reads these emails again.
+        # the next pass reads these emails again. Only new emails decide this failure: a retry
+        # neither raises it nor, by yielding deals, hides it (#1227).
         raise PmNoDealsParsedError(
             {
                 "messages_read": len(read),
@@ -408,11 +488,15 @@ def _collect(
             path.parent.mkdir(parents=True, exist_ok=True)
         write_json(source.collection_file, result)
         # The watermark moves only once the result that holds the messages is written.
-        write_json(_watermark_file(source), {"uidvalidity": uidvalidity, "last_uid": newest_uid})
+        watermark: dict[str, Any] = {"uidvalidity": uidvalidity, "last_uid": newest_uid}
+        if awaiting:
+            watermark[AWAITING_RETRY_FIELD] = [awaiting[uid] for uid in sorted(awaiting)]
+        write_json(_watermark_file(source), watermark)
     return {
         "status": status,
         "collected_at": moment.isoformat(),
         "messages_read": len(read),
+        "messages_new": new_read,
         "messages_skipped_by_rule": skipped,
         "messages_unreadable": dict(sorted(unreadable.items())),
         "deals_parsed": parsed_count,
@@ -420,6 +504,10 @@ def _collect(
         "deals_rejected": dict(sorted(rejected.items())),
         "deals_in_result": len(kept_rows),
         "stop_reason": stop_reason,
+        "messages_awaiting_retry": len(awaiting),
+        "messages_retried": retried,
+        "messages_recovered": recovered,
+        "messages_given_up": dict(sorted(given_up.items())),
     }
 
 
@@ -466,11 +554,12 @@ class _CountedMailbox:
 
 def weekly_outcome(report: Mapping[str, Any]) -> str:
     """Name what a pass that wrote its result found: a quiet week is not a failure."""
-    if not report.get("messages_read"):
+    # A deal recovered from an email awaiting a retry is new too; the emails read again are not (#1227).
+    if report.get("deals_new"):
+        return "new_deals"
+    if not report.get("messages_new", report.get("messages_read")):
         return "no_new_messages"
-    if not report.get("deals_new"):
-        return "no_new_deals"
-    return "new_deals"
+    return "no_new_deals"
 
 
 def weekly_stage(
@@ -623,14 +712,26 @@ def weekly_source_problem(report: Mapping[str, Any], source_name: str) -> dict[s
             "reason": f"PM deals pass failed ({report.get('reason_code') or 'unknown'}); "
             "capture uses the previous result when available",
         }
+    # One problem per source reaches the completion, so a cut-short pass and unreadable emails
+    # share one reason. The reason carries counts only: no title, sender or subject (#1227).
+    reasons: list[str] = []
     if status == "partial":
-        return {
-            "source_name": source_name,
-            "status": "incomplete",
-            "reason": f"PM deals pass stopped early ({report.get('stop_reason') or 'unknown'}); "
-            "the next pass reads the remaining emails",
-        }
-    return None
+        reasons.append(
+            f"PM deals pass stopped early ({report.get('stop_reason') or 'unknown'}); "
+            "the next pass reads the remaining emails"
+        )
+    awaiting = report.get("messages_awaiting_retry")
+    if type(awaiting) is int and awaiting > 0:
+        reasons.append(f"{awaiting} PM deals email(s) could not be read; they are retried on the next passes")
+    given_up = report.get("messages_given_up")
+    given_up_count = (
+        sum(count for count in given_up.values() if type(count) is int) if isinstance(given_up, Mapping) else 0
+    )
+    if given_up_count > 0:
+        reasons.append(f"{given_up_count} PM deals email(s) could not be read and are no longer retried")
+    if not reasons:
+        return None
+    return {"source_name": source_name, "status": "incomplete", "reason": "; ".join(reasons)}
 
 
 def configured_source_name(weekly_config: Path) -> str:
@@ -644,7 +745,7 @@ def configured_source_name(weekly_config: Path) -> str:
 def last_pass_status(weekly_config: Path) -> dict[str, Any] | None:
     """Read-only: the last PM attempt and result, or None when PM is not configured.
 
-    Reads the attempt record and the result file only; it takes no lock and
+    Reads the attempt record, the result file and the watermark only; it takes no lock and
     opens no mailbox, so it can never refuse or disturb a running pass.
     """
     config = pm_config_path(weekly_config)
@@ -657,6 +758,9 @@ def last_pass_status(weekly_config: Path) -> dict[str, Any] | None:
     attempt = _read_object(source.attempt_file)
     result = _previous_result(source, versions=READABLE_RESULT_SCHEMA_VERSIONS)
     status: dict[str, Any] = {"configured": True, "source_name": source.name}
+    if source.watermark_file is not None:
+        # The emails awaiting a retry, as the last written watermark lists them (#1227).
+        status["messages_awaiting_retry"] = len(_watermark(source)[2])
     if attempt is not None:
         counts = attempt.get("counts")
         status["attempt"] = {

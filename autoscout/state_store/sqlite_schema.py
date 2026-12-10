@@ -35,6 +35,12 @@ Version 2 (#1125):
 - ``source_failure_streaks``: per source, the attempts in a row that failed,
   keyed by the source name; a list table like those of version 1.
 
+Version 3 (#1203):
+
+- ``editor_decisions.return_date``: the return date of a dated
+  ``maybe_watch`` decision, ``NULL`` for an entry without one; the view
+  ``decision_log`` shows it.
+
 A database at an older version is migrated by the first store that opens it
 for a read or a write. Until then the read-only inspection of the doctor and
 run-health reads it as it is: a collection whose table a later migration adds
@@ -150,7 +156,17 @@ _VERSION_2_LIST_TABLES: dict[str, str | None] = {
 }
 _VERSION_2 = "".join(_list_table(name, key) for name, key in _VERSION_2_LIST_TABLES.items())
 
-MIGRATIONS: tuple[str, ...] = (_VERSION_1, _VERSION_2)
+_VERSION_3 = """
+ALTER TABLE editor_decisions ADD COLUMN return_date TEXT;
+DROP VIEW decision_log;
+CREATE VIEW decision_log AS
+SELECT history.candidate_id, decisions.position, decisions.status, decisions.note,
+       decisions.decision_date, decisions.description_digest, decisions.return_date
+FROM editor_decisions AS decisions
+JOIN candidate_history AS history ON history.record_id = decisions.record_id;
+"""
+
+MIGRATIONS: tuple[str, ...] = (_VERSION_1, _VERSION_2, _VERSION_3)
 SCHEMA_VERSION = len(MIGRATIONS)
 
 # Every list table with its indexed key column, whichever migration added it.

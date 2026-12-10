@@ -10,8 +10,11 @@ refused as ``unexpected_empty_extraction``, the class BookMarks already used
 (Issue #401), so the attempt counts as failed and is eligible for a retry.
 
 Rows are counted only from declarations, never inferred: the BookMarks
-listing marker, and the ``ranking_row_selector`` of a declarative ranking
-table after its declared title exclusions.  Where eligibility comes from a
+listing marker, the book links of a declared exact-book-list page run
+(Issue #1306), and the ``ranking_row_selector`` of a declarative ranking
+table after its declared title exclusions and excluded contributor roles
+(Issue #1277), and the rows under the headings of a ``page_category_allowlist``
+(Issue #1205).  Where eligibility comes from a
 detail-page category, a row counts only when its captured detail page passes
 the exact category allowlist, so a page whose rows are all excluded is a
 correct empty result and is never refused.  Every other source returns
@@ -25,9 +28,10 @@ from typing import Any
 
 from autoscout.bookmarks_contract import capture_contains_bookmarks_listing_rows
 from autoscout.bookmarks_contract import is_bookmarks_source_identity
+from autoscout.source_metadata import PAGE_CATEGORY_ALLOWLIST_FIELD
 
 
-def _source_declaration(identity: Mapping[str, Any]) -> dict[str, Any]:
+def source_declaration(identity: Mapping[str, Any]) -> dict[str, Any]:
     """Return the flat source declaration from a work item or a source."""
     metadata = identity.get("source_metadata")
     if isinstance(metadata, Mapping):
@@ -44,9 +48,18 @@ def capture_listing_row_count(identity: Mapping[str, Any], capture: Mapping[str,
     html = capture.get("html")
     if is_bookmarks_source_identity(identity):
         return 1 if capture_contains_bookmarks_listing_rows(identity, capture) else 0
-    source = _source_declaration(identity)
+    source = source_declaration(identity)
+    if PAGE_CATEGORY_ALLOWLIST_FIELD in source:
+        from autoscout.page_category_allowlist import declared_row_count
+
+        return declared_row_count(str(html or ""), source)
+    from autoscout.list_page_run import run_book_link_count
     from autoscout.source_collectors.base import contract_family
 
+    # A declared exact-book-list page run counts its distinct book links over every page (Issue #1306).
+    run_links = run_book_link_count(capture, {**source, "url": source.get("url") or identity.get("source_url")})
+    if run_links is not None:
+        return run_links
     if contract_family(source) == "bookinfo-weekly-json":
         from autoscout.bookinfo_ranking import BookInfoError
         from autoscout.bookinfo_ranking import qualifying_rows as bookinfo_qualifying_rows
@@ -137,17 +150,27 @@ def capture_listing_row_count(identity: Mapping[str, Any], capture: Mapping[str,
             )
         except KirkusError:
             return None
+    if contract_family(source) == "json-book-list":
+        from autoscout.json_book_list import EVIDENCE_FIELD as JSON_BOOK_LIST_EVIDENCE_FIELD
+        from autoscout.json_book_list import JsonBookListError
+        from autoscout.json_book_list import validate_bundle as validate_json_book_list_bundle
+
+        declared = {**source, "url": source.get("url") or identity.get("source_url")}
+        try:
+            return len(validate_json_book_list_bundle(capture.get(JSON_BOOK_LIST_EVIDENCE_FIELD, {}), declared))
+        except JsonBookListError:
+            return None
     if contract_family(source) != "ranking-table" or not source.get("ranking_row_selector"):
         return None
     if not isinstance(html, str) or not html:
         return 0
     from autoscout.ranking_detail_route import RankingDetailRoute
+    from autoscout.source_page_identity import eligible_ranking_rows
     from autoscout.source_page_identity import ranking_rows
-    from autoscout.source_page_identity import ranking_rows_after_title_exclusions
 
     try:
         route = RankingDetailRoute.from_source(source)
-        rows = ranking_rows_after_title_exclusions(ranking_rows(html, source), source)
+        rows = eligible_ranking_rows(ranking_rows(html, source), source)
     except (RuntimeError, ValueError):
         return None
     if route is not None and route.has_category:
@@ -165,9 +188,9 @@ def _rows_in_allowed_detail_category(rows: list[Any], route: Any, capture: Mappi
     overstated count refuses a correct empty result.
     """
     from autoscout.ranking_detail_route import ranking_detail_fields_from_html
-    from autoscout.source_proposals import normalize_source_identity
+    from autoscout.source_proposals import page_identity
 
-    pages: dict[str, str] = {}
+    pages: dict[tuple[str, str], str] = {}
     detail_pages = capture.get("detail_pages")
     for page in detail_pages if isinstance(detail_pages, list) else []:
         if not isinstance(page, Mapping):
@@ -178,17 +201,63 @@ def _rows_in_allowed_detail_category(rows: list[Any], route: Any, capture: Mappi
         for key in ("detail_url", "resolved_url", "source_page"):
             url = str(page.get(key, "")).strip()
             if url:
-                pages.setdefault(normalize_source_identity(url), html)
+                pages.setdefault(page_identity(url), html)
     count = 0
     for row in rows:
         url = str(getattr(row, "detail_url", "") or "").strip()
-        html = pages.get(normalize_source_identity(url)) if url else None
+        html = pages.get(page_identity(url)) if url else None
         if html is None:
             continue
         _values, error = ranking_detail_fields_from_html(html, route, enforce_category_allowlist=True)
         if not error:
             count += 1
     return count
+
+
+# The operation id a committed replay fixture's artifact carries (``autoscout.replay_fixtures``).
+REPLAY_FIXTURE_OPERATION_PREFIX = "replay-fixture:"
+
+
+def is_replay_fixture_artifact(source: Mapping[str, Any], extraction: Any) -> bool:
+    """Whether a replay collector reads a committed replay fixture, not this week's artifact.
+
+    A fixture's artifact names a replay-fixture operation, and the source that
+    reads it was not generated by ``finalize-codex-run``, which binds every
+    imported artifact to its run (``artifact_freshness``).
+    """
+    return (
+        isinstance(extraction, Mapping)
+        and str(extraction.get("operation_id", "")).startswith(REPLAY_FIXTURE_OPERATION_PREFIX)
+        and "artifact_freshness" not in source
+    )
+
+
+def code_extraction_violation(
+    identity: Mapping[str, Any], capture: Mapping[str, Any], entries: Any, *, representative: bool = False
+) -> str | None:
+    """Why *entries* may not be accepted as the extraction of *capture*; "" when they may.
+
+    ``None`` when the source declares no acceptance rule, or its capture does
+    not validate (it is then judged as before). Only a family whose
+    extraction code builds from its validated rows declares one: a JSON book
+    list (Issue #1337) yields exactly one entry per qualifying book, so any
+    other set is incomplete or invented, not a partial list to keep. Every
+    path that accepts an extraction asks here: the live extraction, a new
+    weekly artifact, a reused one, an imported one (the replay collector)
+    and a replay fixture, which keeps a few representative books
+    (*representative*).
+    """
+    from autoscout.source_collectors.row_families import row_family
+
+    source = source_declaration(identity)
+    declared = {**source, "url": source.get("url") or identity.get("source_url")}
+    family = row_family(declared)
+    if family is None or family.artifact_violation is None:
+        return None
+    try:
+        return family.artifact_violation(entries, capture, declared, representative=representative)
+    except family.error:
+        return None
 
 
 def capture_has_listing_rows(identity: Mapping[str, Any], capture: Mapping[str, Any]) -> bool:
@@ -214,5 +283,6 @@ __all__ = [
     "MAX_EMPTY_REASON_CHARS",
     "capture_has_listing_rows",
     "capture_listing_row_count",
+    "code_extraction_violation",
     "extractor_empty_reason",
 ]

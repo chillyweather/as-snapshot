@@ -55,9 +55,11 @@ def test_the_repository_pin_is_readable_and_names_a_model() -> None:
     pin = load_extraction_model_pin()
 
     assert DEFAULT_PIN_PATH.name == "codex-model-pin.json"
-    assert pin.model == "gpt-5.6-luna"
-    assert pin.reasoning_effort == "medium"
-    assert pin.backend == "codex-cli"
+    # Literal tripwire: since #1065 (2026-11-26) extraction runs on DeepSeek
+    # V4.1 Flash on OpenCode Go; a pin change updates these on purpose.
+    assert pin.model == "deepseek-v4.1-flash"
+    assert pin.reasoning_effort == "high"
+    assert pin.backend == "opencode-go"
 
 
 @pytest.mark.parametrize(
@@ -138,6 +140,7 @@ def test_the_stage_zero_exec_probe_passes_the_pin(monkeypatch) -> None:
     assert seen[0][seen[0].index("-m") + 1] == "pinned-model"
 
 
+@pytest.mark.usefixtures("pin_on_codex_cli")
 def test_stage_zero_reports_the_pin_beside_a_different_global_default() -> None:
     result = _probe(exec_fn=lambda: (0, "OK", "model: pinned-model\nreasoning effort: medium\n"))
 
@@ -152,6 +155,7 @@ def test_stage_zero_reports_the_pin_beside_a_different_global_default() -> None:
     assert detail["pin_applied"] == "verified"
 
 
+@pytest.mark.usefixtures("pin_on_codex_cli")
 def test_stage_zero_fails_closed_when_the_pinned_model_is_retired() -> None:
     stderr = (
         "model: pinned-model\n"
@@ -167,6 +171,7 @@ def test_stage_zero_fails_closed_when_the_pinned_model_is_retired() -> None:
     assert build_stage_zero_result(result, {"status": "pass"})["overall_status"] == "fail"
 
 
+@pytest.mark.usefixtures("pin_on_codex_cli")
 def test_stage_zero_fails_closed_when_the_cli_ignores_the_pin() -> None:
     result = _probe(exec_fn=lambda: (0, "OK", "model: operator-default\nreasoning effort: medium\n"))
 

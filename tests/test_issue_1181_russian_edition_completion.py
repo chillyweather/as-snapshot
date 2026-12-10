@@ -909,6 +909,17 @@ def test_the_editorial_russian_edition_status_and_verification_are_untouched(tmp
 # ── The command ──────────────────────────────────────────────────────────
 
 
+def _without_pacing_waits(monkeypatch):
+    """The command's pass spaces its requests with a sleeper bound when the module was imported,
+    so patching ``time.sleep`` does not reach it; hand the pass a sleeper that returns at once."""
+    import functools
+
+    from autoscout import russian_edition_completion as module
+
+    run = functools.partial(module.run_russian_edition_completion, sleeper=lambda seconds: None)
+    monkeypatch.setattr(module, "run_russian_edition_completion", run)
+
+
 def test_command_previews_without_writing_and_applies_with_apply(tmp_path, capsys, monkeypatch):
     state_dir, output_dir = workspace(tmp_path, [_clear()])
     fetcher = FakeFetcher(recorded("atomic-habits"))
@@ -917,7 +928,9 @@ def test_command_previews_without_writing_and_applies_with_apply(tmp_path, capsy
     monkeypatch.setattr(
         "autoscout.russian_edition_completion.CodexSameWorkMatcher", lambda: FakeMatcher({CLEAR: "Атомные привычки"})
     )
-    monkeypatch.setattr("autoscout.russian_edition_completion.time.sleep", lambda seconds: None)
+    monkeypatch.setattr("autoscout.russian_edition_completion.CodexAuthorSpellingProposer", lambda: None)
+    monkeypatch.setattr("time.sleep", lambda seconds: None)
+    _without_pacing_waits(monkeypatch)
     before = state_snapshot(state_dir)
     arguments = ["complete-russian-editions", "--state-dir", str(state_dir), "--output-dir", str(output_dir)]
     arguments += ["--run-date", TODAY, "--skip-source", "wikidata"]
@@ -947,7 +960,9 @@ def test_command_takes_a_livelib_search_ceiling(tmp_path, capsys, monkeypatch):
     monkeypatch.setattr(
         "autoscout.russian_edition_completion.CodexSameWorkMatcher", lambda: FakeMatcher({CLEAR: "Атомные привычки"})
     )
-    monkeypatch.setattr("autoscout.russian_edition_completion.time.sleep", lambda seconds: None)
+    monkeypatch.setattr("autoscout.russian_edition_completion.CodexAuthorSpellingProposer", lambda: None)
+    monkeypatch.setattr("time.sleep", lambda seconds: None)
+    _without_pacing_waits(monkeypatch)
     arguments = ["complete-russian-editions", "--state-dir", str(state_dir), "--output-dir", str(output_dir)]
     arguments += ["--run-date", TODAY, "--apply"]
 
@@ -1012,6 +1027,7 @@ ITEM = {
 }
 
 
+@pytest.mark.usefixtures("pin_on_codex_cli")
 def test_the_codex_matcher_parses_a_schema_valid_answer():
     runner = _Runner({"matches": [{"candidate_id": CLEAR, "number": 1}]})
     matcher = CodexSameWorkMatcher(runner=runner, model="", reasoning_effort="")

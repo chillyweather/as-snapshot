@@ -582,7 +582,8 @@ def test_proposal_schema_forbids_additional_properties_at_every_level() -> None:
     assert PROPOSAL_RESPONSE_SCHEMA["additionalProperties"] is False
     items = PROPOSAL_RESPONSE_SCHEMA["properties"]["proposals"]["items"]
     assert items["additionalProperties"] is False
-    assert items["required"] == ["candidate_id", "original_title", "original_language"]
+    # Deliberate tripwire, updated for #1252: the model also answers an English rendering.
+    assert items["required"] == ["candidate_id", "original_title", "original_language", "english_title"]
     assert PROPOSAL_RESPONSE_SCHEMA["required"] == ["proposals"]
 
 

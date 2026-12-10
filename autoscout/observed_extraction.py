@@ -23,6 +23,10 @@ from autoscout.codex_recovery import ExtractionAttempt
 from autoscout.codex_recovery import ExtractionStatus
 from autoscout.codex_recovery import build_codex_extraction_prompt
 from autoscout.extraction_completeness import capture_has_listing_rows
+from autoscout.extraction_completeness import code_extraction_violation
+from autoscout.extraction_completeness import source_declaration
+from autoscout.page_category_allowlist import DROP_OTHER_CATEGORY
+from autoscout.page_category_allowlist import other_category_check
 from autoscout.partial_list import GATE_DROPPED_ENTRIES_FIELD
 from autoscout.partial_list import GATE_EXTRACTED_COUNT_FIELD
 from autoscout.partial_list import GATE_RESERVED_FIELDS
@@ -284,6 +288,11 @@ def _validation_diagnostic(
         return ValidationObservation(False, "capture_digest_mismatch", raw_count, len(valid_entries), output_bytes)
     if not entries and capture_has_listing_rows(item, capture_data):
         return ValidationObservation(False, "unexpected_empty_extraction", 0, 0, output_bytes)
+    # A capture whose extraction is exactly its validated rows is complete
+    # only with every one of them kept (Issue #1337): neither a new nor a
+    # resumed artifact may hold a subset, however well each entry is formed.
+    if code_extraction_violation(item, capture_data, entries):
+        return ValidationObservation(False, "incomplete_extraction", raw_count, len(valid_entries), output_bytes)
 
     # Each row is checked on its own (Issue #839). A row that fails is
     # dropped with its reason; the artifact is refused only when fewer than
@@ -293,16 +302,22 @@ def _validation_diagnostic(
     )
     if not row_failures:
         return ValidationObservation(True, None, raw_count, len(valid_entries), output_bytes)
+    # A book the page lists only under undeclared categories counts neither
+    # way (Issue #1205): kept or refused, it says nothing about the list.
+    in_other_category = other_category_check(str(capture_data.get("html") or ""), source_declaration(item))
+    outside = {index for index, entry in enumerate(entries) if in_other_category(entry)}
+    lost = [failure for failure in row_failures if failure[0] not in outside]
     # A row the collector would drop for a missing field also counts once.
-    field_failures = [] if bookmarks else _field_failures(entries, author_optional=author_optional)
+    field_failures = [] if bookmarks or not lost else _field_failures(entries, author_optional=author_optional)
     failed_indexes = {index for index, _class, _row in row_failures}
     all_failures = sorted(
         [*row_failures, *(failure for failure in field_failures if failure[0] not in failed_indexes)],
         key=lambda failure: failure[0],
     )
-    kept = raw_count - len(all_failures)
-    if not keeps_partial_list(kept, raw_count):
-        diagnostic = _refusal_class(row_failures)
+    eligible = raw_count - len(outside)
+    lost_count = sum(index not in outside for index, _class, _row in all_failures)
+    if not keeps_partial_list(eligible - lost_count, eligible):
+        diagnostic = _refusal_class(lost or row_failures)
         return ValidationObservation(
             False,
             diagnostic,
@@ -319,10 +334,12 @@ def _validation_diagnostic(
         True,
         None,
         raw_count,
-        kept,
+        raw_count - len(all_failures),
         output_bytes,
         dropped_indexes=tuple(index for index, _class, _row in all_failures),
-        dropped_rows=tuple(row for _index, _class, row in all_failures),
+        dropped_rows=tuple(
+            {**row, "reason": DROP_OTHER_CATEGORY} if index in outside else row for index, _class, row in all_failures
+        ),
     )
 
 
@@ -404,6 +421,14 @@ def _artifact_row_failures(
     return failures
 
 
+def _audible_chart_item(item: Mapping[str, Any]) -> bool:
+    """Whether a work item extracts an Audible chart, whose product links may lose tracking (Issue #1065)."""
+    from autoscout.source_collectors import contract_family
+
+    metadata = item.get("source_metadata")
+    return isinstance(metadata, Mapping) and contract_family(dict(metadata)) == "audible-chart"
+
+
 def _provenance_failure(
     entry: dict[str, Any],
     item: Mapping[str, Any],
@@ -426,8 +451,13 @@ def _provenance_failure(
         and resolved_source_url.startswith(("http://", "https://"))
     ):
         return "invalid_evidence_url"
-    evidence_ok, _ = evidence_url_verified(capture_data, resolved_evidence_url, links=verified_links)
-    source_ok, _ = evidence_url_verified(capture_data, resolved_source_url, links=verified_links)
+    audible_chart = _audible_chart_item(item)
+    evidence_ok, _ = evidence_url_verified(
+        capture_data, resolved_evidence_url, links=verified_links, audible_chart=audible_chart
+    )
+    source_ok, _ = evidence_url_verified(
+        capture_data, resolved_source_url, links=verified_links, audible_chart=audible_chart
+    )
     if not evidence_ok or not source_ok:
         return "unverifiable_provenance"
     return ""

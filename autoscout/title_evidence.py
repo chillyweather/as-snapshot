@@ -255,15 +255,42 @@ def record_has_only_non_english_sources(record: dict[str, Any]) -> bool:
     original (issue #969). Missing, empty, or malformed evidence keeps the
     previous behaviour and reports ``False``.
     """
+    languages = declared_source_languages(record)
+    return bool(languages) and not any(is_english_language(language) for language in languages)
+
+
+def declared_source_languages(record: dict[str, Any]) -> list[str]:
+    """The non-blank string languages of the record's ``source_evidence``, or none when it is missing or malformed.
+
+    A null or other non-string language is no declared language.
+    """
     evidence = record.get("source_evidence")
     if not isinstance(evidence, list):
-        return False
-    languages = [
-        str(entry.get("language", "")).strip()
+        return []
+    return [
+        entry["language"].strip()
         for entry in evidence
-        if isinstance(entry, dict) and str(entry.get("language", "")).strip()
+        if isinstance(entry, dict) and isinstance(entry.get("language"), str) and entry["language"].strip()
     ]
-    return bool(languages) and not any(is_english_language(language) for language in languages)
+
+
+# The labels the editor-facing English title and author end with, in brackets.
+ENGLISH_TITLE_LABELS = {
+    TITLE_TYPE_SOURCED_PUBLISHED: "published title",
+    TITLE_TYPE_GENERATED_RENDERING: "machine translation",
+    TITLE_TYPE_ORIGINAL: "original",
+}
+ENGLISH_TITLE_UNVERIFIED_LABEL = "unverified"
+ENGLISH_AUTHOR_ORIGINAL_LABEL = "original"
+ENGLISH_AUTHOR_TRANSLITERATION_LABEL = "transliteration"
+ENGLISH_DISPLAY_LABELS = frozenset(
+    {
+        *ENGLISH_TITLE_LABELS.values(),
+        ENGLISH_TITLE_UNVERIFIED_LABEL,
+        ENGLISH_AUTHOR_ORIGINAL_LABEL,
+        ENGLISH_AUTHOR_TRANSLITERATION_LABEL,
+    }
+)
 
 
 def format_editor_english_title(record: dict[str, Any]) -> str:
@@ -275,12 +302,7 @@ def format_editor_english_title(record: dict[str, Any]) -> str:
     if kind == TITLE_TYPE_ORIGINAL and record_has_only_non_english_sources(record):
         # The helper repeats the source title the review already shows.
         return ""
-    labels = {
-        TITLE_TYPE_SOURCED_PUBLISHED: "published title",
-        TITLE_TYPE_GENERATED_RENDERING: "machine translation",
-        TITLE_TYPE_ORIGINAL: "original",
-    }
-    return f"{value} ({labels[kind]})" if kind in labels else f"{value} (unverified)"
+    return f"{value} ({ENGLISH_TITLE_LABELS.get(kind, ENGLISH_TITLE_UNVERIFIED_LABEL)})"
 
 
 def format_editor_english_author_display(record: dict[str, Any]) -> str:
@@ -290,8 +312,21 @@ def format_editor_english_author_display(record: dict[str, Any]) -> str:
         return ""
     original_keys = _author_keys(record.get("primary_authors", []))
     helper_keys = _author_keys([value])
-    kind = "original" if original_keys and helper_keys == original_keys else "transliteration"
+    kind = (
+        ENGLISH_AUTHOR_ORIGINAL_LABEL
+        if original_keys and helper_keys == original_keys
+        else ENGLISH_AUTHOR_TRANSLITERATION_LABEL
+    )
     return f"{value} ({kind})"
+
+
+def without_english_display_label(text: str) -> str:
+    """*text* without the bracketed label ``format_editor_english_title`` or the author display added."""
+    for label in ENGLISH_DISPLAY_LABELS:
+        suffix = f" ({label})"
+        if text.endswith(suffix):
+            return text.removesuffix(suffix)
+    return text
 
 
 def title_evidence_source_urls(record: dict[str, Any]) -> list[str]:

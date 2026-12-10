@@ -20,6 +20,7 @@ from autoscout.ipc_top40_ranking import page_data
 from autoscout.ipc_top40_ranking import qualifying_rows
 from autoscout.ipc_top40_ranking import validate_bundle
 from autoscout.ipc_top40_ranking import validate_declaration
+from tests.door_fakes import DoorSeam
 
 FIXTURES = Path(__file__).parent / "fixtures/ipc_top40"
 PAGE = (FIXTURES / "top40-page.html").read_text()
@@ -434,7 +435,7 @@ def test_model_input_contains_validated_rows_only():
     assert model["html"] == ""
 
 
-def test_probe_retains_replayable_bundle(tmp_path, monkeypatch):
+def test_probe_retains_replayable_bundle(door_seam: DoorSeam, tmp_path, monkeypatch):
     import autoscout.source_probe as probe
 
     class Clock(date):
@@ -469,13 +470,13 @@ def test_probe_retains_replayable_bundle(tmp_path, monkeypatch):
         return Response(HOSTED_URL, CSV)
 
     monkeypatch.setattr(probe, "date", Clock)
+    door_seam.opener(opener)
     report, code = probe.run_source_candidate_probe(
         [SOURCE_URL],
         ["Independent Press Top 40 Nonfiction"],
         ["bestseller/ranking"],
         contract_families=[FAMILY],
         contract_metadata=[SOURCE],
-        opener=opener,
         keep_captures=tmp_path / "captures",
         ledger_path=tmp_path / "ledger.json",
         feasibility_dir=tmp_path / "drafts",
@@ -541,7 +542,7 @@ def test_probe_retains_replayable_bundle(tmp_path, monkeypatch):
     assert observation.valid, observation.diagnostic_class
 
 
-def test_probe_reports_a_named_refusal(tmp_path, monkeypatch):
+def test_probe_reports_a_named_refusal(door_seam: DoorSeam, tmp_path, monkeypatch):
     import autoscout.source_probe as probe
 
     class Clock(date):
@@ -565,13 +566,13 @@ def test_probe_reports_a_named_refusal(tmp_path, monkeypatch):
             pass
 
     monkeypatch.setattr(probe, "date", Clock)
+    door_seam.opener(lambda request, **kwargs: Response())
     report, code = probe.run_source_candidate_probe(
         [SOURCE_URL],
         ["Independent Press Top 40 Nonfiction"],
         ["bestseller/ranking"],
         contract_families=[FAMILY],
         contract_metadata=[SOURCE],
-        opener=lambda request, **kwargs: Response(),
         ledger_path=tmp_path / "ledger.json",
         feasibility_dir=tmp_path / "drafts",
     )
@@ -726,8 +727,6 @@ class _UrlopenResponse:
 
 
 def _live_fetch(monkeypatch, page, slice_bytes=None):
-    import autoscout.source_collectors as collectors
-
     responses = []
 
     def opener(request, timeout=None):
@@ -736,7 +735,7 @@ def _live_fetch(monkeypatch, page, slice_bytes=None):
         responses.append(response)
         return response
 
-    monkeypatch.setattr(collectors, "urlopen", opener)
+    DoorSeam(monkeypatch).opener(opener)
     return responses
 
 
@@ -762,9 +761,14 @@ def test_scan_memory_follows_the_largest_token_not_the_page():
     from autoscout.ipc_top40_ranking import PageScan
 
     # Like the live page: megabytes of site-builder markup in many tags of a few kilobytes.
+    # The page is more than five times the memory bound, so a scan that kept
+    # the page, or a fifth of it, fails; the scan's own peak is about 170 KB
+    # whatever the page's size. Page and bound were 5 MB and 1 MB; both are
+    # smaller now (#1341), as tracing every allocation of the parse is slow.
     block = '<div class="sqs-block" data-block-json="' + "&quot;x&quot;," * 400 + '"></div>'
-    page = PAGE.replace("</body>", block * 1_000 + "</body>")
-    assert len(page.encode()) > 5_000_000
+    page = PAGE.replace("</body>", block * 400 + "</body>")
+    bound = 400_000
+    assert len(page.encode()) > 5 * bound
     data = page.encode()
     tracemalloc.start()
     try:
@@ -777,7 +781,7 @@ def test_scan_memory_follows_the_largest_token_not_the_page():
         tracemalloc.stop()
     assert link == "/s/independentpresstop40nonfiction-fhn8.csv"
     assert scan.sha256() == hashlib.sha256(data).hexdigest()
-    assert peak < 1_000_000
+    assert peak < bound
 
 
 def test_link_split_across_slices_is_found(tmp_path, monkeypatch):
@@ -842,7 +846,7 @@ def test_whole_page_fetch_bound_is_the_ceiling_and_csv_bound_is_unchanged(monkey
     assert exc.value.reason_code == "ipc_top40_response_bounds"
 
 
-def test_probe_reads_an_oversized_page_in_slices(tmp_path, monkeypatch):
+def test_probe_reads_an_oversized_page_in_slices(door_seam: DoorSeam, tmp_path, monkeypatch):
     import autoscout.source_probe as probe
 
     class Clock(date):
@@ -857,13 +861,13 @@ def test_probe_reads_an_oversized_page_in_slices(tmp_path, monkeypatch):
             return _UrlopenResponse(SOURCE_URL, OVERSIZED_PAGE)
         return _UrlopenResponse(HOSTED_URL, CSV)
 
+    door_seam.opener(opener)
     report, code = probe.run_source_candidate_probe(
         [SOURCE_URL],
         ["Independent Press Top 40 Nonfiction"],
         ["bestseller/ranking"],
         contract_families=[FAMILY],
         contract_metadata=[SOURCE],
-        opener=opener,
         ledger_path=tmp_path / "ledger.json",
         feasibility_dir=tmp_path / "drafts",
     )
@@ -879,7 +883,7 @@ def test_portfolio_entry_declares_no_page_bound_and_validates():
     assert _validate_source(entry, 0, "source[0]") == []
 
 
-def test_probe_page_read_is_held_to_its_allowance(tmp_path, monkeypatch):
+def test_probe_page_read_is_held_to_its_allowance(door_seam: DoorSeam, tmp_path, monkeypatch):
     import autoscout.source_probe as probe
 
     class Clock(date):
@@ -895,13 +899,13 @@ def test_probe_page_read_is_held_to_its_allowance(tmp_path, monkeypatch):
             return _UrlopenResponse(SOURCE_URL, PAGE)
         return _UrlopenResponse(HOSTED_URL, CSV)
 
+    door_seam.opener(opener)
     report, code = probe.run_source_candidate_probe(
         [SOURCE_URL],
         ["Independent Press Top 40 Nonfiction"],
         ["bestseller/ranking"],
         contract_families=[FAMILY],
         contract_metadata=[SOURCE],
-        opener=opener,
         ledger_path=tmp_path / "ledger.json",
         feasibility_dir=tmp_path / "drafts",
     )

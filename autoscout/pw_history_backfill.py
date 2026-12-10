@@ -11,6 +11,7 @@ import argparse
 import json
 import re
 from copy import deepcopy
+from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
 from typing import Any
@@ -18,6 +19,7 @@ from typing import Any
 from autoscout.archive_backfill import ARCHIVE_BACKFILL_FIELD
 from autoscout.archive_backfill import archive_backfill_marker
 from autoscout.archive_backfill import pw_archive_batch
+from autoscout.book_numbers import number_books
 from autoscout.candidate_identity import assign_alias
 from autoscout.candidate_identity import ensure_alias_table
 from autoscout.config import resolve_weekly_portfolio
@@ -27,6 +29,8 @@ from autoscout.content_description import not_yet_published_date
 from autoscout.content_description import record_has_usable_description
 from autoscout.content_description import validate_english_description
 from autoscout.description_depth import meets_description_depth
+from autoscout.evidence_links import source_list_urls
+from autoscout.git_envelope import weekly_run_in_progress
 from autoscout.json_io import read_json
 from autoscout.pipeline import build_scouting_candidates
 from autoscout.pipeline import update_candidate_history_snapshots
@@ -40,10 +44,15 @@ from autoscout.scouting_candidates import ScoutingCandidate
 from autoscout.source_mentions import SourceMention
 from autoscout.state import read_run_state
 from autoscout.state_store import Collection
+from autoscout.state_store import StateStore
 from autoscout.state_store import open_configured_state_store
 
+# The status of an apply whose write is done and whose review is not yet rendered.
+WRITTEN = "written"
 
-def _pw_source(config_path: Path) -> dict[str, Any]:
+
+def _pw_source(config_path: Path) -> tuple[dict[str, Any], frozenset[str]]:
+    """The configured PW source, and every configured source's list URLs (#1207)."""
     raw = read_json(config_path)
     if not isinstance(raw, dict):
         raise ValueError("pw_history_config_invalid")
@@ -55,7 +64,7 @@ def _pw_source(config_path: Path) -> dict[str, Any]:
     ]
     if len(matches) != 1:
         raise ValueError("pw_history_source_missing")
-    return matches[0]
+    return matches[0], source_list_urls(config.get("sources", []))
 
 
 def _local_descriptions(path: Path, staged: dict[str, Any]) -> tuple[str, dict[str, dict[str, str]]]:
@@ -123,9 +132,49 @@ def backfill_pw_history(
         raise ValueError("pw_history_missing")
     staged = _load_collection(staged_file, staged=True)
     rows = validate_collection(staged)
-    source = _pw_source(config_path)
+    source, list_urls = _pw_source(config_path)
     exclusions = set(source.get("pw_excluded_subsections", []))
     language, descriptions = _local_descriptions(descriptions_file, staged)
+    planned = _PlannedBackfill(store, staged, rows, source, list_urls, exclusions, language, descriptions)
+    if not apply:
+        return _read_plan_and_write(planned, apply=False)
+    # A weekly run may number or change books meanwhile, so the apply is
+    # refused during one, and its write is built on a read inside the same
+    # transaction (#1246).
+    if weekly_run_in_progress(state_dir):
+        return {"status": "blocked", "reason_code": "weekly_run_in_progress"}
+    with store.transaction():
+        result = _read_plan_and_write(planned, apply=True)
+    if result["status"] != WRITTEN:
+        return result
+    # Positional: the review applies this configuration's retired sources (#1025).
+    rendered = render_review(output_dir, state_dir, None, config_path, state_store=store)
+    return {**result, "status": "applied" if rendered == 0 else "review_failed"}
+
+
+@dataclass(frozen=True)
+class _PlannedBackfill:
+    """The staged PW rows and descriptions a backfill plans from, read before any state."""
+
+    store: StateStore
+    staged: dict[str, Any]
+    rows: list[dict[str, Any]]
+    source: dict[str, Any]
+    list_urls: frozenset[str]
+    exclusions: set[str]
+    language: str
+    descriptions: dict[str, dict[str, str]]
+
+
+def _read_plan_and_write(planned: _PlannedBackfill, *, apply: bool) -> dict[str, Any]:
+    """Read the state, plan the backfill and, with *apply*, write it, in the caller's transaction."""
+    store, staged, rows, source = planned.store, planned.staged, planned.rows, planned.source
+    list_urls, exclusions, language, descriptions = (
+        planned.list_urls,
+        planned.exclusions,
+        planned.language,
+        planned.descriptions,
+    )
     state = read_run_state(store)
     history = state["candidate_history"]
     excluded_history = state["excluded_candidate_history"]
@@ -155,6 +204,7 @@ def backfill_pw_history(
         excluded_candidate_history=excluded_history,
         candidate_history=history,
         candidate_identity_aliases=aliases,
+        source_list_urls=list_urls,
     )
     history_by_key = {str(record.get("identity_key", "")): record for record in history}
     history_by_isbn = {str(record["isbn"]): record for record in history if record.get("isbn")}
@@ -292,19 +342,16 @@ def backfill_pw_history(
             str(record.get("candidate_id", "")),
             language,
         )
-    state_dir.mkdir(parents=True, exist_ok=True)
-    with store.transaction():
-        store.replace(
-            Collection.CANDIDATE_HISTORY,
-            sorted([*updated_history, *snapshots], key=lambda x: x["identity_key"]),
-        )
-        if snapshots:
-            store.replace(Collection.CANDIDATE_IDENTITY_ALIASES, persisted_aliases)
-    # Positional: the review applies this configuration's retired sources (#1025).
-    rendered = render_review(output_dir, state_dir, None, config_path, state_store=store)
+    new_history = sorted([*updated_history, *snapshots], key=lambda x: x["identity_key"])
+    # Each book the backfill adds gets its permanent number (#1246); the PW
+    # issue dates are older than every number, which none of them changes.
+    numbered = number_books(persisted_aliases, new_history)
+    store.replace(Collection.CANDIDATE_HISTORY, new_history)
+    if snapshots or numbered:
+        store.replace(Collection.CANDIDATE_IDENTITY_ALIASES, persisted_aliases)
     return {
         **report,
-        "status": "applied" if rendered == 0 else "review_failed",
+        "status": WRITTEN,
         "added": len(snapshots),
         "existing_descriptions_updated": len(existing_description_updates),
         "existing_evidence_updated": len(existing_evidence_updates),
@@ -328,6 +375,8 @@ def main() -> int:
         print(json.dumps({"status": "failed", "reason_code": str(exc).split(":", 1)[0]}))
         return 2
     print(json.dumps(report, indent=2))
+    if report.get("reason_code") == "weekly_run_in_progress":
+        return 6
     return 0 if report["status"] in {"preview", "applied"} else 3
 
 

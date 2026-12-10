@@ -22,6 +22,11 @@ from autoscout.source_page_identity import amazon_charts_ranks
 from autoscout.source_page_identity import amazon_charts_week_url
 from autoscout.source_page_identity import page_title_text
 from autoscout.source_page_identity import validate_page_shape
+from tests.door_fakes import DoorSeam
+
+# Since #1393 an Amazon Charts source's two requests wait the Host Policy's Amazon delay apart, on a virtual clock here.
+pytestmark = pytest.mark.usefixtures("amazon_waits_on_a_virtual_clock")
+
 
 LANDING_URL = "https://www.amazon.com/charts"
 DATED_URL = "https://www.amazon.com/charts/2026-07-26/mostread/nonfiction"
@@ -698,7 +703,7 @@ def test_replay_collects_all_twenty_mentions(tmp_path: Path) -> None:
 
 
 def test_live_fetch_rejects_prefixed_week_link_as_page_shape_before_dated_fetch(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    door_seam: DoorSeam, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     seen: list[str] = []
 
@@ -709,7 +714,7 @@ def test_live_fetch_rejects_prefixed_week_link_as_page_shape_before_dated_fetch(
             LANDING_URL,
         )
 
-    monkeypatch.setattr("autoscout.source_collectors.urlopen", fake_urlopen)
+    door_seam.opener(fake_urlopen)
     with pytest.raises(CollectorRunError) as exc_info:
         fetch_agent_source_page(tmp_path / "config.json", tmp_path, source(), reference_date=WEEK_REFERENCE)
     assert seen == [LANDING_URL]
@@ -717,7 +722,7 @@ def test_live_fetch_rejects_prefixed_week_link_as_page_shape_before_dated_fetch(
 
 
 def test_live_fetch_skips_malformed_week_date_before_a_later_valid_link(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    door_seam: DoorSeam, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     seen: list[str] = []
     landing_html = (
@@ -732,7 +737,7 @@ def test_live_fetch_skips_malformed_week_date_before_a_later_valid_link(
         assert request.full_url == DATED_URL
         return _FakeResponse(CHART_HTML, DATED_URL)
 
-    monkeypatch.setattr("autoscout.source_collectors.urlopen", fake_urlopen)
+    door_seam.opener(fake_urlopen)
     fetched, _debug = fetch_agent_source_page(
         tmp_path / "config.json", tmp_path, source(), reference_date=WEEK_REFERENCE
     )
@@ -741,7 +746,7 @@ def test_live_fetch_skips_malformed_week_date_before_a_later_valid_link(
 
 
 def test_live_fetch_reports_only_a_source_condition_for_malformed_week_dates(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    door_seam: DoorSeam, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     def fake_urlopen(request: Any, **_kwargs: Any) -> _FakeResponse:
         assert request.full_url == LANDING_URL
@@ -750,7 +755,7 @@ def test_live_fetch_reports_only_a_source_condition_for_malformed_week_dates(
             LANDING_URL,
         )
 
-    monkeypatch.setattr("autoscout.source_collectors.urlopen", fake_urlopen)
+    door_seam.opener(fake_urlopen)
     with pytest.raises(CollectorRunError) as exc_info:
         fetch_agent_source_page(tmp_path / "config.json", tmp_path, source(), reference_date=WEEK_REFERENCE)
     assert "month must be in" not in str(exc_info.value)
@@ -758,7 +763,9 @@ def test_live_fetch_reports_only_a_source_condition_for_malformed_week_dates(
     assert exc_info.value.debug_metadata["safe_failure_status"] == "page_shape"
 
 
-def test_live_fetch_resolves_landing_page_to_dated_chart(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+def test_live_fetch_resolves_landing_page_to_dated_chart(
+    door_seam: DoorSeam, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
     seen: list[str] = []
 
     def fake_urlopen(request: Any, **_kwargs: Any) -> _FakeResponse:
@@ -768,7 +775,7 @@ def test_live_fetch_resolves_landing_page_to_dated_chart(monkeypatch: pytest.Mon
         assert request.full_url == DATED_URL
         return _FakeResponse(CHART_HTML, DATED_URL)
 
-    monkeypatch.setattr("autoscout.source_collectors.urlopen", fake_urlopen)
+    door_seam.opener(fake_urlopen)
     fetched, debug = fetch_agent_source_page(
         tmp_path / "config.json", tmp_path, source(), reference_date=WEEK_REFERENCE
     )
@@ -783,7 +790,9 @@ def test_live_fetch_resolves_landing_page_to_dated_chart(monkeypatch: pytest.Mon
     assert debug["resolved_url"] == DATED_URL
 
 
-def test_live_fetch_rejects_dated_redirect(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+def test_live_fetch_rejects_dated_redirect(
+    door_seam: DoorSeam, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
     seen: list[str] = []
 
     def fake_urlopen(request: Any, **_kwargs: Any) -> _FakeResponse:
@@ -793,14 +802,16 @@ def test_live_fetch_rejects_dated_redirect(monkeypatch: pytest.MonkeyPatch, tmp_
         assert request.full_url == DATED_URL
         return _FakeResponse(CHART_HTML, DATED_URL + "?ref=redirected")
 
-    monkeypatch.setattr("autoscout.source_collectors.urlopen", fake_urlopen)
+    door_seam.opener(fake_urlopen)
     with pytest.raises(CollectorRunError) as exc_info:
         fetch_agent_source_page(tmp_path / "config.json", tmp_path, source(), reference_date=WEEK_REFERENCE)
     assert seen == [LANDING_URL, DATED_URL]
     assert exc_info.value.debug_metadata["safe_failure_status"] == "wrong_target"
 
 
-def test_live_fetch_rejects_different_week_redirect(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+def test_live_fetch_rejects_different_week_redirect(
+    door_seam: DoorSeam, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
     seen: list[str] = []
 
     other_week_url = DATED_URL.replace("2026-07-26", "2026-07-19")
@@ -812,7 +823,7 @@ def test_live_fetch_rejects_different_week_redirect(monkeypatch: pytest.MonkeyPa
         assert request.full_url == DATED_URL
         return _FakeResponse(CHART_HTML, other_week_url)
 
-    monkeypatch.setattr("autoscout.source_collectors.urlopen", fake_urlopen)
+    door_seam.opener(fake_urlopen)
     with pytest.raises(CollectorRunError) as exc_info:
         fetch_agent_source_page(tmp_path / "config.json", tmp_path, source(), reference_date=WEEK_REFERENCE)
     assert seen == [LANDING_URL, DATED_URL]
@@ -820,28 +831,32 @@ def test_live_fetch_rejects_different_week_redirect(monkeypatch: pytest.MonkeyPa
     assert exc_info.value.debug_metadata["resolved_url"] == other_week_url
 
 
-def test_live_fetch_rejects_landing_redirect(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+def test_live_fetch_rejects_landing_redirect(
+    door_seam: DoorSeam, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
     seen: list[str] = []
 
     def fake_urlopen(request: Any, **_kwargs: Any) -> _FakeResponse:
         seen.append(request.full_url)
         return _FakeResponse(LANDING_HTML, "https://evil.example/redirected")
 
-    monkeypatch.setattr("autoscout.source_collectors.urlopen", fake_urlopen)
+    door_seam.opener(fake_urlopen)
     with pytest.raises(CollectorRunError) as exc_info:
         fetch_agent_source_page(tmp_path / "config.json", tmp_path, source(), reference_date=WEEK_REFERENCE)
     assert seen == [LANDING_URL]
     assert exc_info.value.debug_metadata["safe_failure_status"] == "wrong_target"
 
 
-def test_live_fetch_missing_week_link_fails_closed(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+def test_live_fetch_missing_week_link_fails_closed(
+    door_seam: DoorSeam, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
     seen: list[str] = []
 
     def fake_urlopen(request: Any, **_kwargs: Any) -> _FakeResponse:
         seen.append(request.full_url)
         return _FakeResponse('<a href="/charts/2026-07-26/mostread/fiction">only fiction</a>', LANDING_URL)
 
-    monkeypatch.setattr("autoscout.source_collectors.urlopen", fake_urlopen)
+    door_seam.opener(fake_urlopen)
     with pytest.raises(CollectorRunError) as exc_info:
         fetch_agent_source_page(tmp_path / "config.json", tmp_path, source(), reference_date=WEEK_REFERENCE)
     assert seen == [LANDING_URL]

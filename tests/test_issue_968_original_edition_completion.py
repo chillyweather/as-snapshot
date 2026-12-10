@@ -10,6 +10,7 @@ from datetime import timedelta
 from pathlib import Path
 from typing import Any
 
+import pytest
 from state_store_support import read_state
 from state_store_support import seed_state
 from state_store_support import state_snapshot
@@ -220,6 +221,8 @@ def test_athill_end_to_end_records_a_confirmed_english_original(tmp_path):
         "source_languages": ["es"],
         "stated_original_title": "",
         "translator_credited": True,
+        # The record has no English title, so the model also renders one (#1252).
+        "needs_english_title": True,
     }
     assert any(url.startswith(OL_PREFIX) for url in getter.requests)
 
@@ -802,6 +805,7 @@ ITEM = {
 }
 
 
+@pytest.mark.usefixtures("pin_on_codex_cli")
 def test_the_codex_proposer_parses_a_schema_valid_response():
     runner = _Runner(
         {
@@ -1054,6 +1058,7 @@ def test_with_ten_seconds_left_no_proposal_call_is_made(tmp_path):
     assert "original_edition" not in _history(state_dir)[0]
 
 
+@pytest.mark.usefixtures("pin_on_codex_cli")
 def test_the_codex_proposer_uses_the_given_timeout_under_its_ceiling():
     runner = _Runner({"proposals": []})
     proposer = CodexOriginalTitleProposer(runner=runner, model="", reasoning_effort="")

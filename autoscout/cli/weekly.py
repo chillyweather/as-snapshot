@@ -216,6 +216,23 @@ def _report_date(run_date: str | None) -> str:
     return run_date or _date.today().isoformat()
 
 
+def _amazon_night(run_date: str | None) -> dict[str, Any] | None:
+    """The night's Amazon list pass for the morning report (#1324); never raises."""
+    from datetime import date as _date
+
+    from autoscout.amazon_list_history import history_path
+    from autoscout.amazon_list_reporting import NIGHT_UNKNOWN
+    from autoscout.amazon_list_reporting import night_pass
+    from autoscout.amazon_list_stage import default_config_file
+
+    try:
+        return night_pass(
+            _date.fromisoformat(_report_date(run_date)), history_file=history_path(), config_file=default_config_file()
+        )
+    except Exception:
+        return {"status": NIGHT_UNKNOWN}
+
+
 def _report_scheduled_result(
     result: Any, config_path: Path, run_date: str | None, transport: Transport | None, second_attempt: str = ""
 ) -> None:
@@ -232,6 +249,7 @@ def _report_scheduled_result(
         run_date=_report_date(run_date),
         kirkus_attempt=last_attempt(config_path),
         second_attempt=second_attempt,
+        amazon_night=_amazon_night(run_date),
     )
     deliver(report, transport=transport)
 
@@ -312,15 +330,12 @@ def _run_weekly_command(
 ) -> int:
     """Run weekly while keeping unexpected failures behind the editor boundary.
 
-    *scheduled* is a start by the server's timer (#1057): whatever its
-    outcome, it sends one morning report. *second_attempt* is the night's
-    later scheduled start (#1160): it does nothing, and sends nothing, when
-    the date already has a completed run or a run is in progress; a report it
-    sends says that it is the second attempt. *report_transport* replaces the
-    email transport of that report, for tests. *restart* replaces the
-    re-execution of a scheduled run whose update pulled new code, for tests;
-    *run_last_passed* the re-execution on the last passing code after a failed
-    gate (#1159).
+    *scheduled* is a start by the server's timer (#1057): whatever its outcome, it sends one morning report.
+    *second_attempt* is the night's later scheduled start (#1160): it does nothing, and sends nothing, when the
+    date already has a completed run or a run is in progress; a report it sends says that it is the second attempt.
+    *report_transport* replaces the email transport of that report, for tests. *restart* replaces the re-execution
+    of a scheduled run whose update pulled new code, for tests; *run_last_passed* the re-execution on the last
+    passing code after a failed gate (#1159).
     """
     import os
 
@@ -335,16 +350,8 @@ def _run_weekly_command(
         from datetime import date as _date
 
         from autoscout.weekly_workflow import bind_code_gate
-        from autoscout.weekly_workflow import bind_editorial_fit_shadow
-        from autoscout.weekly_workflow import bind_isbn_completion
-        from autoscout.weekly_workflow import bind_kirkus_precollection
-        from autoscout.weekly_workflow import bind_original_edition_completion
-        from autoscout.weekly_workflow import bind_pm_logline
-        from autoscout.weekly_workflow import bind_pm_precollection
-        from autoscout.weekly_workflow import bind_pw_precollection
-        from autoscout.weekly_workflow import bind_russian_edition_completion
         from autoscout.weekly_workflow import bind_snapshot_progress_printer
-        from autoscout.weekly_workflow import bind_work_age_completion
+        from autoscout.weekly_workflow import bind_weekly_stages
         from autoscout.weekly_workflow import weekly_adapters
 
         repo_root = _find_repo_root(config_path)
@@ -358,21 +365,11 @@ def _run_weekly_command(
             progress=start_line.printer(stage_message),
             extraction_progress=start_line.printer(extraction_progress_message),
         )
-        # Issue #452: bind the new heartbeat printer to the real stdout before
-        # the runner installs its redirect, exactly like the other progress
-        # seams. Binding happens after the factory call, so existing custom
-        # factories with the pre-#452 signature keep working unchanged.
+        # Issue #452: bind the heartbeat printer to the real stdout before the runner installs its redirect,
+        # like the other progress seams; binding after the factory call keeps pre-#452 custom factories working.
         bind_snapshot_progress_printer(adapters, start_line.printer(str))
         bind_code_gate(adapters, repo_root, start_line.printer(str))
-        bind_editorial_fit_shadow(adapters)
-        bind_isbn_completion(adapters)
-        bind_original_edition_completion(adapters)
-        bind_work_age_completion(adapters)
-        bind_russian_edition_completion(adapters)
-        bind_kirkus_precollection(adapters)
-        bind_pm_precollection(adapters)
-        bind_pm_logline(adapters)
-        bind_pw_precollection(adapters)
+        bind_weekly_stages(adapters)
         if run_date is not None:
             frozen = _date.fromisoformat(run_date)
 
@@ -506,7 +503,11 @@ def _report_scheduled_exception(
 
     print(failure_line(UNKNOWN_STAGE, reason))
     report = stopped_run_report(
-        reason, run_date=_report_date(run_date), kirkus_attempt=last_attempt(config_path), second_attempt=second_attempt
+        reason,
+        run_date=_report_date(run_date),
+        kirkus_attempt=last_attempt(config_path),
+        second_attempt=second_attempt,
+        amazon_night=_amazon_night(run_date),
     )
     deliver(report, transport=transport)
 
@@ -533,9 +534,56 @@ def _handle_code_gate(args: argparse.Namespace) -> int:
     return code_gate_command(resolve_repo_root(Path.cwd()) or Path.cwd(), run=args.run)
 
 
+def _register_review_cards(subparsers: SubParsers) -> None:
+    parser = subparsers.add_parser(
+        "review-cards",
+        help=(
+            "Read cards of the latest rendered review from its snapshot, one small page at a time (#1198). "
+            "Read-only; prints JSON."
+        ),
+    )
+    parser.add_argument("--state-dir", type=Path, default=Path("runs/current-weekly-pilot-russian"))
+    parser.add_argument("--id", dest="candidate_id", help="A full or short Candidate ID.")
+    # Kept as text: a value that is not a whole number gets the JSON refusal, not argparse usage.
+    parser.add_argument("--number", help="A book's permanent number, the # of the review (#1246).")
+    parser.add_argument(
+        "--search", help="Words that must all match the title, English title or original, authors or Russian edition."
+    )
+    parser.add_argument(
+        "--since",
+        help=(
+            "A marker (YYYY-MM-DD) from an earlier answer: cards added on or after it. The marker's day "
+            "comes back again, so a second run that day is not missed; combine with --undecided."
+        ),
+    )
+    parser.add_argument("--undecided", action="store_true", help="Only cards without an editor decision.")
+    # Kept as text: a value that is not a whole number gets the JSON refusal, not argparse usage.
+    parser.add_argument("--page-size", help="Cards per page: 10 by default, at most 20.")
+    parser.add_argument("--cursor", help="The next_cursor of the previous page.")
+
+
+def _handle_review_cards(args: argparse.Namespace) -> int:
+    from autoscout.review_cards import CardQuery
+    from autoscout.review_cards import review_cards_command
+
+    return review_cards_command(
+        args.state_dir,
+        CardQuery(
+            candidate_id=args.candidate_id,
+            number=args.number,
+            search=args.search,
+            since=args.since,
+            undecided=args.undecided,
+            page_size=args.page_size,
+            cursor=args.cursor,
+        ),
+    )
+
+
 COMMANDS: dict[str, CliCommand] = {
     "run-mvp": CliCommand(_register_run_mvp, _handle_run_mvp),
     "render-review": CliCommand(_register_render_review, _handle_render_review),
+    "review-cards": CliCommand(_register_review_cards, _handle_review_cards),
     "run-health": CliCommand(_register_run_health, _handle_run_health),
     "prepare-codex-extraction": CliCommand(_register_prepare_codex_extraction, _handle_prepare_codex_extraction),
     "finalize-codex-run": CliCommand(_register_finalize_codex_run, _handle_finalize_codex_run),

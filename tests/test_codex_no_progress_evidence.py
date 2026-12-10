@@ -18,6 +18,9 @@ from autoscout.codex_recovery import _apply_local_result
 from autoscout.codex_recovery import attempt_diagnosis_evidence
 from autoscout.runtime_budget import CODEX_NO_PROGRESS_TIMEOUT_SECONDS
 
+# These tests run the Codex CLI path from the default pin (#1065).
+pytestmark = pytest.mark.usefixtures("pin_on_codex_cli")
+
 RECOGNIZED_LINE = b'{"type":"response_item","payload":{"type":"reasoning"},"timestamp":"2026-09-03T08:11:02.243Z"}\n'
 IGNORED_LINE = b'{"type":"event_msg","payload":{"type":"item_completed"},"timestamp":"2026-09-03T08:11:02.239Z"}\n'
 

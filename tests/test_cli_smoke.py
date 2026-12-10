@@ -1,11 +1,10 @@
 import csv
 import json
-import subprocess
-import sys
 import tempfile
 import unittest
 from pathlib import Path
 
+from cli_support import run_cli
 from state_store_support import read_run_output
 from state_store_support import read_state
 from state_store_support import seed_state
@@ -18,12 +17,7 @@ from autoscout.state import save_state
 
 
 def run_autoscout(*args):
-    return subprocess.run(
-        [sys.executable, "-m", "autoscout", *args],
-        check=False,
-        capture_output=True,
-        text=True,
-    )
+    return run_cli(*args)
 
 
 def write_fixture_config(path, fixture_candidates, **extra):
@@ -54,21 +48,7 @@ class CliSmokeTests(unittest.TestCase):
     def test_run_mvp_writes_expected_artifact_set(self):
         with tempfile.TemporaryDirectory() as tmp:
             output_dir = Path(tmp) / "weekly-run"
-            result = subprocess.run(
-                [
-                    sys.executable,
-                    "-m",
-                    "autoscout",
-                    "run-mvp",
-                    "--config",
-                    "configs/weekly-mvp-fixture.json",
-                    "--output-dir",
-                    str(output_dir),
-                ],
-                check=False,
-                capture_output=True,
-                text=True,
-            )
+            result = run_cli("run-mvp", "--config", "configs/weekly-mvp-fixture.json", "--output-dir", str(output_dir))
 
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(
@@ -1291,22 +1271,14 @@ class CliSmokeTests(unittest.TestCase):
                 encoding="utf-8",
             )
 
-            first_run = subprocess.run(
-                [
-                    sys.executable,
-                    "-m",
-                    "autoscout",
-                    "run-mvp",
-                    "--config",
-                    str(config_path),
-                    "--output-dir",
-                    str(tmp_path / "run-one"),
-                    "--state-dir",
-                    str(state_dir),
-                ],
-                check=False,
-                capture_output=True,
-                text=True,
+            first_run = run_cli(
+                "run-mvp",
+                "--config",
+                str(config_path),
+                "--output-dir",
+                str(tmp_path / "run-one"),
+                "--state-dir",
+                str(state_dir),
             )
             self.assertEqual(first_run.returncode, 0, first_run.stderr)
 
@@ -1355,41 +1327,19 @@ class CliSmokeTests(unittest.TestCase):
                 )
                 writer.writerow({"Title": "", "Author": "", "Editor status": "", "Editor note": "", "Candidate ID": ""})
 
-            ingest = subprocess.run(
-                [
-                    sys.executable,
-                    "-m",
-                    "autoscout",
-                    "ingest-feedback",
-                    "--csv",
-                    str(feedback_csv),
-                    "--state-dir",
-                    str(state_dir),
-                ],
-                check=False,
-                capture_output=True,
-                text=True,
-            )
+            ingest = run_cli("ingest-feedback", "--csv", str(feedback_csv), "--state-dir", str(state_dir))
             self.assertEqual(ingest.returncode, 1)
             self.assertIn("invalid_status_rows=1", ingest.stdout)
             self.assertIn("unmatched_rows=1", ingest.stdout)
 
-            second_run = subprocess.run(
-                [
-                    sys.executable,
-                    "-m",
-                    "autoscout",
-                    "run-mvp",
-                    "--config",
-                    str(config_path),
-                    "--output-dir",
-                    str(tmp_path / "run-two"),
-                    "--state-dir",
-                    str(state_dir),
-                ],
-                check=False,
-                capture_output=True,
-                text=True,
+            second_run = run_cli(
+                "run-mvp",
+                "--config",
+                str(config_path),
+                "--output-dir",
+                str(tmp_path / "run-two"),
+                "--state-dir",
+                str(state_dir),
             )
             self.assertEqual(second_run.returncode, 0, second_run.stderr)
             with (tmp_path / "run-two" / "editor-facing.csv").open(encoding="utf-8", newline="") as handle:
@@ -1410,22 +1360,14 @@ class CliSmokeTests(unittest.TestCase):
                 "Edited Book Revised",
             )
 
-            third_run = subprocess.run(
-                [
-                    sys.executable,
-                    "-m",
-                    "autoscout",
-                    "run-mvp",
-                    "--config",
-                    str(config_path),
-                    "--output-dir",
-                    str(tmp_path / "run-three"),
-                    "--state-dir",
-                    str(state_dir),
-                ],
-                check=False,
-                capture_output=True,
-                text=True,
+            third_run = run_cli(
+                "run-mvp",
+                "--config",
+                str(config_path),
+                "--output-dir",
+                str(tmp_path / "run-three"),
+                "--state-dir",
+                str(state_dir),
             )
             self.assertEqual(third_run.returncode, 0, third_run.stderr)
             self.assertEqual(
@@ -1677,22 +1619,14 @@ class CliSmokeTests(unittest.TestCase):
             )
 
             # First run to create candidate history
-            result = subprocess.run(
-                [
-                    sys.executable,
-                    "-m",
-                    "autoscout",
-                    "run-mvp",
-                    "--config",
-                    str(config_path),
-                    "--output-dir",
-                    str(tmp_path / "runs"),
-                    "--state-dir",
-                    str(state_dir),
-                ],
-                check=False,
-                capture_output=True,
-                text=True,
+            result = run_cli(
+                "run-mvp",
+                "--config",
+                str(config_path),
+                "--output-dir",
+                str(tmp_path / "runs"),
+                "--state-dir",
+                str(state_dir),
             )
             self.assertEqual(result.returncode, 0, result.stderr)
 
@@ -1700,25 +1634,17 @@ class CliSmokeTests(unittest.TestCase):
             status = "interested"
             note = "Looks promising for adult nonfiction."
             identity_key = "candidate book|alex example"
-            result = subprocess.run(
-                [
-                    sys.executable,
-                    "-m",
-                    "autoscout",
-                    "record-feedback",
-                    "--identity-key",
-                    identity_key,
-                    "--status",
-                    status,
-                    "--note",
-                    note,
-                    "--state-dir",
-                    str(state_dir),
-                    "--confirmed-by-editor",
-                ],
-                check=False,
-                capture_output=True,
-                text=True,
+            result = run_cli(
+                "record-feedback",
+                "--identity-key",
+                identity_key,
+                "--status",
+                status,
+                "--note",
+                note,
+                "--state-dir",
+                str(state_dir),
+                "--confirmed-by-editor",
             )
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn("recorded_feedback", result.stdout)
@@ -1733,22 +1659,14 @@ class CliSmokeTests(unittest.TestCase):
             self.assertEqual(pending[0]["Editor Note"], note)
 
             # Second run consumes the feedback
-            result = subprocess.run(
-                [
-                    sys.executable,
-                    "-m",
-                    "autoscout",
-                    "run-mvp",
-                    "--config",
-                    str(config_path),
-                    "--output-dir",
-                    str(tmp_path / "runs-2"),
-                    "--state-dir",
-                    str(state_dir),
-                ],
-                check=False,
-                capture_output=True,
-                text=True,
+            result = run_cli(
+                "run-mvp",
+                "--config",
+                str(config_path),
+                "--output-dir",
+                str(tmp_path / "runs-2"),
+                "--state-dir",
+                str(state_dir),
             )
             self.assertEqual(result.returncode, 0, result.stderr)
 
@@ -1774,22 +1692,14 @@ class CliSmokeTests(unittest.TestCase):
                 pending_editor_rows=[],
             )
 
-            result = subprocess.run(
-                [
-                    sys.executable,
-                    "-m",
-                    "autoscout",
-                    "record-feedback",
-                    "--identity-key",
-                    "test|author",
-                    "--status",
-                    "not_a_real_status",
-                    "--state-dir",
-                    str(state_dir),
-                ],
-                check=False,
-                capture_output=True,
-                text=True,
+            result = run_cli(
+                "record-feedback",
+                "--identity-key",
+                "test|author",
+                "--status",
+                "not_a_real_status",
+                "--state-dir",
+                str(state_dir),
             )
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("Unsupported editor status", result.stdout)
@@ -1799,22 +1709,14 @@ class CliSmokeTests(unittest.TestCase):
             state_dir = Path(tmp) / "state"
             state_dir.mkdir(parents=True)
 
-            result = subprocess.run(
-                [
-                    sys.executable,
-                    "-m",
-                    "autoscout",
-                    "record-feedback",
-                    "--identity-key",
-                    "nonexistent|unknown",
-                    "--status",
-                    "interested",
-                    "--state-dir",
-                    str(state_dir),
-                ],
-                check=False,
-                capture_output=True,
-                text=True,
+            result = run_cli(
+                "record-feedback",
+                "--identity-key",
+                "nonexistent|unknown",
+                "--status",
+                "interested",
+                "--state-dir",
+                str(state_dir),
             )
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("Unknown candidate identity", result.stdout)
@@ -1855,29 +1757,10 @@ class CliSmokeTests(unittest.TestCase):
             )
 
             output_dir = tmp_path / "runs"
-            result = subprocess.run(
-                [
-                    sys.executable,
-                    "-m",
-                    "autoscout",
-                    "run-mvp",
-                    "--config",
-                    str(config_path),
-                    "--output-dir",
-                    str(output_dir),
-                ],
-                check=False,
-                capture_output=True,
-                text=True,
-            )
+            result = run_cli("run-mvp", "--config", str(config_path), "--output-dir", str(output_dir))
             self.assertEqual(result.returncode, 0, result.stderr)
 
-            result = subprocess.run(
-                [sys.executable, "-m", "autoscout", "render-review", "--output-dir", str(output_dir)],
-                check=False,
-                capture_output=True,
-                text=True,
-            )
+            result = run_cli("render-review", "--output-dir", str(output_dir))
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn("Review rendered to", result.stdout)
 
@@ -2074,25 +1957,17 @@ class CliSmokeTests(unittest.TestCase):
             )
 
             verbatim_note = 'This has *asterisks*, commas, and "quotes".\nLine breaks too.'
-            result = subprocess.run(
-                [
-                    sys.executable,
-                    "-m",
-                    "autoscout",
-                    "record-feedback",
-                    "--identity-key",
-                    "note test|author",
-                    "--status",
-                    "maybe_watch",
-                    "--note",
-                    verbatim_note,
-                    "--state-dir",
-                    str(state_dir),
-                    "--confirmed-by-editor",
-                ],
-                check=False,
-                capture_output=True,
-                text=True,
+            result = run_cli(
+                "record-feedback",
+                "--identity-key",
+                "note test|author",
+                "--status",
+                "maybe_watch",
+                "--note",
+                verbatim_note,
+                "--state-dir",
+                str(state_dir),
+                "--confirmed-by-editor",
             )
             self.assertEqual(result.returncode, 0, result.stderr)
 

@@ -35,16 +35,29 @@ import json
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass
+from dataclasses import replace
 from datetime import date
 from pathlib import Path
 from typing import Any
 
 from autoscout.capture_sanitization import sanitize_captured_html
+from autoscout.extraction_completeness import code_extraction_violation
 from autoscout.helper_metadata import HELPER_METADATA_FIELDS
 from autoscout.helper_metadata import validate_helper_metadata
 from autoscout.http_decoding import MAX_RESPONSE_BYTES
 from autoscout.json_io import read_json
+from autoscout.list_page_run import LIST_PAGE_BOOK_LINK_PATTERN_FIELD
+from autoscout.list_page_run import LIST_PAGE_EXPECTED_BOOKS_FIELD
+from autoscout.list_page_run import LIST_PAGE_RUN_END_FIELD
+from autoscout.list_page_run import LIST_PAGES_CAPTURE_FIELD
+from autoscout.list_page_run import MINIMISED_FIRST_PAGE_LINKS_FIELD
+from autoscout.list_page_run import ListPageRunError
+from autoscout.list_page_run import captured_pages
+from autoscout.list_page_run import declared_book_link_pattern
+from autoscout.list_page_run import first_page_book_links
+from autoscout.list_page_run import list_page_run_declared
 from autoscout.ranking_author_policy import ranking_author_optional_declared
+from autoscout.ranking_contributors import ranking_contributors_declared
 from autoscout.ranking_detail_route import RankingDetailRoute
 from autoscout.ranking_detail_route import ranking_detail_fields_from_html
 from autoscout.ranking_evidence import RankingCaptureError
@@ -68,6 +81,7 @@ from autoscout.source_feasibility import FeasibilityVerdict
 from autoscout.source_feasibility import evaluate_source_feasibility
 from autoscout.source_feasibility import validate_retained_summary
 from autoscout.source_language import is_english_language
+from autoscout.source_page_identity import RankingRow
 from autoscout.source_page_identity import exact_book_list_mention_is_grounded
 from autoscout.source_page_identity import parse_visible_page_identity
 from autoscout.source_page_identity import ranking_freshness_declared
@@ -75,6 +89,7 @@ from autoscout.source_page_identity import ranking_mention_is_grounded
 from autoscout.source_page_identity import ranking_page_identity
 from autoscout.source_page_identity import ranking_raw_row_count_error
 from autoscout.source_page_identity import ranking_rows
+from autoscout.source_page_identity import validate_entry_scope_selector
 from autoscout.source_page_identity import validate_page_shape
 from autoscout.source_page_identity import visible_title_selector_classes
 from autoscout.source_probe import normalized_url
@@ -215,6 +230,16 @@ def _visible_title_selector_classes(selector: str) -> tuple[str, ...]:
         raise ReplayFixtureError(f"declared visible title selector is invalid: {exc}") from exc
 
 
+def _entry_scope_classes(selector: str) -> tuple[str, ...]:
+    """Validate and split an optional declared entry scope selector."""
+    if not selector.strip():
+        return ()
+    try:
+        return tuple(part.strip()[1:] for part in validate_entry_scope_selector(selector).split(">"))
+    except ValueError as exc:
+        raise ReplayFixtureError(f"declared entry scope selector is invalid: {exc}") from exc
+
+
 def _render_identity_capture(heading: str, visible_title_selector: str = "") -> str:
     """Render metadata-only identity evidence for retention.
 
@@ -244,7 +269,9 @@ def _render_capture_html(
 
     Ranking-table fixtures deliberately use unlinked div rows and the shared
     source page URL for every row.  Other families retain the established
-    linked-list fixture shape.
+    linked-list fixture shape, laid out as the declared entry scope when the
+    source declares one, so a list page run reads the same entries in the
+    replayed pages as in the live ones (Issue #1311).
     """
     escaped_heading = _html.escape(heading)
     sort_label = _html.escape(expected_sort_label)
@@ -425,21 +452,41 @@ def _render_capture_html(
             + (f"\n<p>{_html.escape(statement)}</p>" if statement else "")
             + "\n</main>\n</body>\n</html>\n"
         )
+    entry_scope = _entry_scope_classes(str(metadata.get("entry_scope_selector", "")))
     for sample in samples:
         href = _html.escape(sample.url, quote=True)
         title = _html.escape(sample.title, quote=False)
         author = _html.escape(sample.author, quote=False)
-        items.append(f'<li><a href="{href}">{title}</a><span class="author">{author}</span></li>')
+        entry = f'<a href="{href}">{title}</a><span class="author">{author}</span>'
+        items.append(
+            f'<div class="{_html.escape(entry_scope[-1])}">{entry}</div>' if entry_scope else f"<li>{entry}</li>"
+        )
+    if entry_scope:
+        # A wrapper the title selector and the entry scope both start with is
+        # one element on the live page, so it is rendered once (Issue #1311).
+        title_classes = _visible_title_selector_classes(visible_title_selector)
+        shared = 0
+        while shared < min(len(title_classes), len(entry_scope)) - 1 and title_classes[shared] == entry_scope[shared]:
+            shared += 1
+        list_markup = "\n".join(items)
+        for scope_class in reversed(entry_scope[shared:-1]):
+            list_markup = f'<div class="{_html.escape(scope_class)}">\n{list_markup}\n</div>'
+        if shared:
+            list_markup = _render_heading_markup(heading, title_classes[shared:]) + "\n" + sort_markup + list_markup
+            for shared_class in reversed(entry_scope[:shared]):
+                list_markup = f'<div class="{_html.escape(shared_class)}">\n{list_markup}\n</div>'
+            heading_markup = sort_markup = ""
+    else:
+        list_markup = "<ul>\n" + "\n".join(items) + "\n</ul>"
     return (
         "<!DOCTYPE html>\n<html>\n<head>\n<title>"
         + escaped_heading
         + "</title>\n</head>\n<body>\n<main>\n"
         + heading_markup
-        + "\n"
+        + ("\n" if heading_markup else "")
         + sort_markup
-        + "<ul>\n"
-        + "\n".join(items)
-        + "\n</ul>\n</main>\n</body>\n</html>\n"
+        + list_markup
+        + "\n</main>\n</body>\n</html>\n"
     )
 
 
@@ -489,6 +536,91 @@ def validate_helper_sidecar(
         language=language,
         samples=samples,
         author_note_optional=author_note_optional,
+    )
+
+
+def _json_book_list_fixture_pair(
+    evidence: Mapping[str, Any],
+    samples: tuple[EntrySample, ...],
+    helper_values: Mapping[tuple[str, str, str], Mapping[str, str]],
+    *,
+    url: str,
+    slug: str,
+    source_name: str,
+    contract_metadata: Mapping[str, Any],
+    signal_type: str,
+    signal_strength: str,
+    candidate_category: str,
+) -> ReplayFixturePair:
+    """The replay pair of a JSON book list (Issue #1337).
+
+    The page keeps the whole reduced bundle, so a replay reruns the filter,
+    the join and the count guards; the extraction keeps the representative
+    books, each read from its captured row by ISBN.
+    """
+    from autoscout import json_book_list
+
+    list_source = {
+        **contract_metadata,
+        "url": url,
+        "signal_family": signal_type,
+        "expected_signal_strength": signal_strength,
+        "eligible_candidate_category": candidate_category,
+    }
+    try:
+        list_page = json_book_list.page_data(dict(evidence[json_book_list.EVIDENCE_FIELD]), list_source)
+        rows = {
+            row["isbn"]: row
+            for row in json_book_list.validate_bundle(list_page[json_book_list.EVIDENCE_FIELD], list_source)
+        }
+    except (KeyError, TypeError, json_book_list.JsonBookListError) as exc:
+        raise ReplayFixtureError(f"JSON book list evidence is invalid: {exc}") from exc
+    list_page["contract_metadata"] = dict(contract_metadata)
+    page_bytes = _serialize(list_page)
+    capture_sha256 = hashlib.sha256(page_bytes).hexdigest()
+    operation_id = f"replay-fixture:{slug}:{_url_hash(url)}"
+    mentions = []
+    for sample in samples:
+        row = rows.get(sample.identifier)
+        if row is None:
+            raise ReplayFixtureError("JSON book list sample is not a qualifying captured book")
+        entry = _extraction_entry(
+            sample,
+            source_url=url,
+            signal_type=signal_type,
+            signal_strength=signal_strength,
+            candidate_category=candidate_category,
+            helper_values=helper_values[(sample.title, sample.author, sample.url)],
+        )
+        # Identity comes from the captured row, never from the sample's display strings.
+        entry.update(
+            title=row["title"],
+            primary_authors=list(row["primary_authors"]),
+            isbn=row["isbn"],
+            evidence_note=json_book_list.EVIDENCE_NOTE,
+        )
+        mentions.append(entry)
+    # The family's one acceptance rule, as the replay collector applies it to a fixture (#1337).
+    error = code_extraction_violation(list_source, list_page, mentions, representative=True)
+    if error:
+        raise ReplayFixtureError(error)
+    extraction = {
+        "source_name": source_name,
+        "source_url": url,
+        "operation_id": operation_id,
+        "capture_sha256": capture_sha256,
+        "mentions": mentions,
+    }
+    return ReplayFixturePair(
+        url=url,
+        slug=slug,
+        page=list_page,
+        extraction=extraction,
+        page_bytes=page_bytes,
+        extraction_bytes=_serialize(extraction),
+        capture_sha256=capture_sha256,
+        operation_id=operation_id,
+        entry_count=len(mentions),
     )
 
 
@@ -782,6 +914,124 @@ def _retained_ranking_reference_date(
     return parsed.isoformat()
 
 
+def _retained_list_run(
+    page: Mapping[str, Any],
+    evidence: Mapping[str, Any],
+    url: str,
+    contract_family: str,
+    contract_metadata: Mapping[str, Any],
+    heading: str,
+    expected_sort_label: str = "",
+) -> dict[str, Any]:
+    """Return pages 2..n of the accepted page run and how it ended, for the fixture (Issue #1306).
+
+    The fixture keeps every page the probe captured, so replay reads the
+    same run the live collection reads; evidence that does not hold the
+    complete declared run, or a page without the accepted *heading*, is
+    refused. Each later page is minimised as page 1 is: it is drawn again
+    from its qualifying entries (title, primary author and book-level link,
+    parsed as the probe accepted page 1) under the accepted heading, so no
+    review prose, description or page chrome reaches the committed fixture.
+    The minimised run must still read as the declared run (page identity,
+    run end, a new book link on every page), or the fixture is refused.
+    """
+    from autoscout.http_evidence import HttpStatusEvidence
+    from autoscout.source_feasibility import evaluate_captured_source_evidence
+
+    if contract_family not in {"generic", "exact-book-list"}:
+        raise ReplayFixtureError(f"a list page run applies only to an exact book list, not {contract_family}")
+    visible_title_selector = str(
+        evidence.get("visible_title_selector") or contract_metadata.get("visible_title_selector") or ""
+    )
+    entry_scope_selector = str(
+        evidence.get("entry_scope_selector") or contract_metadata.get("entry_scope_selector") or ""
+    )
+    source = {
+        **{key: value for key, value in contract_metadata.items() if key != "contract_family"},
+        "url": url,
+        "metadata_exact_book_list": True,
+        "expected_page_heading": heading,
+    }
+    if visible_title_selector:
+        source["visible_title_selector"] = visible_title_selector
+    if entry_scope_selector:
+        source["entry_scope_selector"] = entry_scope_selector
+    if expected_sort_label:
+        source["expected_sort_label"] = expected_sort_label
+    run_fields = {
+        LIST_PAGES_CAPTURE_FIELD: evidence.get(LIST_PAGES_CAPTURE_FIELD),
+        LIST_PAGE_RUN_END_FIELD: evidence.get(LIST_PAGE_RUN_END_FIELD),
+    }
+    # The run is judged as it was read, the evidence's own page 1 included, before
+    # the fixture minimises it; a run short of a declared book count is refused here (Issue #1316).
+    evidence_run = {**page, "html": str(evidence.get("html") or ""), **run_fields}
+    try:
+        pages = captured_pages(evidence_run, source)
+    except ListPageRunError as exc:
+        raise ReplayFixtureError(f"accepted list page run evidence is incomplete: {exc}") from exc
+    # A later page is one GET the run kept only on 200; the run's HEAD is page 1's.
+    status = HttpStatusEvidence.get_with_head(head_status=_as_status(evidence.get("head_status")), body_status=200)
+    render_metadata = {
+        **contract_metadata,
+        "visible_title_selector": visible_title_selector,
+        "entry_scope_selector": entry_scope_selector,
+    }
+    minimised: list[dict[str, Any]] = []
+    for number, captured in enumerate(pages[1:], start=2):
+        verdict = evaluate_captured_source_evidence(
+            {
+                "source_url": captured["source_page"],
+                "source_page": captured["source_page"],
+                "resolved_url": captured.get("resolved_url") or captured["source_page"],
+                "html": captured["html"],
+                "visible_title_selector": visible_title_selector,
+                "entry_scope_selector": entry_scope_selector,
+                # Book-level links are judged on every page as page 1 was (Issue #1311).
+                LIST_PAGE_BOOK_LINK_PATTERN_FIELD: contract_metadata.get(LIST_PAGE_BOOK_LINK_PATTERN_FIELD),
+            },
+            http_evidence=status,
+            sample_limit=None,
+        )
+        if verdict.outcome != OUTCOME_ACCEPT or not verdict.samples:
+            raise ReplayFixtureError(
+                f"accepted list page run evidence: page {number} exposes no qualifying entries "
+                f"(reason_code={verdict.reason_code}, reason={verdict.reason})"
+            )
+        try:
+            html = (
+                RankingPageEvidence(
+                    rows_html=_render_capture_html(
+                        heading,
+                        verdict.samples,
+                        expected_sort_label,
+                        contract_family=contract_family,
+                        contract_metadata=render_metadata,
+                    )
+                )
+                .sanitized(rows_max_bytes=MAX_RESPONSE_BYTES, identity_max_bytes=MAX_RESPONSE_BYTES)
+                .rows_html
+            )
+        except RankingCaptureError as exc:
+            raise ReplayFixtureError(str(exc)) from exc
+        minimised.append({"page_number": number, "source_page": captured["source_page"], "html": html})
+    # captured_pages() refuses a run without its end record, so it is a mapping here.
+    end = dict(evidence[LIST_PAGE_RUN_END_FIELD])
+    if LIST_PAGE_EXPECTED_BOOKS_FIELD in source:
+        # Page 1 keeps only its samples, so the fixture lists the book links it listed before:
+        # URLs only, so a later page's book that page 1 listed too is counted once.
+        end[MINIMISED_FIRST_PAGE_LINKS_FIELD] = first_page_book_links(pages[0], source)
+    retained = {LIST_PAGES_CAPTURE_FIELD: minimised, LIST_PAGE_RUN_END_FIELD: end}
+    try:
+        captured_pages({**page, **retained}, source)
+    except ListPageRunError as exc:
+        raise ReplayFixtureError(f"the minimised list page run no longer reads as the declared run: {exc}") from exc
+    return retained
+
+
+def _as_status(value: Any) -> int | None:
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
 def build_replay_fixture_pair(
     url: str,
     slug: str,
@@ -859,6 +1109,7 @@ def build_replay_fixture_pair(
         "ipc-top40-csv",
         "perlentaucher-daily-digest",
         "kirkus-coming-soon",
+        "json-book-list",
         "audible-chart",
         "amazon-charts",
         "audiobook-ranking",
@@ -882,18 +1133,20 @@ def build_replay_fixture_pair(
     samples = select_representative_entries(verdict)
     capture_samples = samples
     raw_detail_pages_for_route: list[Any] | None = None
-    retained_rows: tuple[EntrySample, ...] = ()
+    retained_rows: tuple[RankingRow, ...] = ()
+    representative_samples = samples
     if selected_contract_family == "ranking-table":
         retained_rows = tuple(
-            EntrySample(
-                title=row.title,
-                author=row.author,
-                url=row.detail_url if detail_route is not None else url,
-                rank=row.rank,
-                identifier=row.identifier,
-                reporting_period=verdict.reporting_period,
-            )
-            for row in ranking_rows(str(evidence.get("html", "")), ranking_source_metadata, detail_route=detail_route)
+            ranking_rows(str(evidence.get("html", "")), ranking_source_metadata, detail_route=detail_route)
+        )
+        # The page is drawn with the text its rows print, roles and suffixes
+        # included (Issue #1277), so a representative is named by that text too.
+        raw_rows = {(row.rank, row.title, row.author): row for row in retained_rows}
+        representative_samples = tuple(
+            replace(sample, title=row.raw_title, author=row.raw_author)
+            if (row := raw_rows.get((sample.rank, sample.title, sample.author))) is not None
+            else sample
+            for sample in samples
         )
         # Keep catalog-verified authors as derived metadata, rather than
         # fabricating visible author text in a replay of the source page.
@@ -901,8 +1154,8 @@ def build_replay_fixture_pair(
         visible_row_metadata.pop("ranking_author_evidence_json", None)
         capture_samples = tuple(
             EntrySample(
-                title=row.title,
-                author=row.author,
+                title=row.raw_title,
+                author=row.raw_author,
                 url=row.detail_url if detail_route is not None else url,
                 rank=row.rank,
                 identifier=row.identifier,
@@ -1023,6 +1276,20 @@ def build_replay_fixture_pair(
             capture_sha256=capture_sha256,
             operation_id=operation_id,
             entry_count=len(mentions),
+        )
+
+    if selected_contract_family == "json-book-list":
+        return _json_book_list_fixture_pair(
+            evidence,
+            samples,
+            helper_values,
+            url=url,
+            slug=slug,
+            source_name=source_name,
+            contract_metadata=selected_contract_metadata,
+            signal_type=signal_type,
+            signal_strength=signal_strength,
+            candidate_category=candidate_category,
         )
 
     if selected_contract_family == "kirkus-coming-soon":
@@ -1288,6 +1555,12 @@ def build_replay_fixture_pair(
         frontlist_replay = replay_html(str(evidence.get("html", "")), url, [sample.url for sample in samples])
     else:
         frontlist_replay = ""
+    # The linked-list page is laid out as the declared entry rows, and its self-check grounds in them (Issue #1311).
+    entry_scope_selector = (
+        ""
+        if frontlist_replay
+        else str(evidence.get("entry_scope_selector") or selected_contract_metadata.get("entry_scope_selector") or "")
+    )
     try:
         retained_capture = RankingPageEvidence(
             rows_html=frontlist_replay
@@ -1296,9 +1569,9 @@ def build_replay_fixture_pair(
                 capture_samples,
                 expected_sort_label,
                 contract_family=selected_contract_family,
-                contract_metadata=selected_contract_metadata,
+                contract_metadata={**selected_contract_metadata, "entry_scope_selector": entry_scope_selector},
                 detail_route=detail_route,
-                representative_samples=samples,
+                representative_samples=representative_samples,
                 reporting_date_text=reporting_date_text,
                 identifier_literals=identifier_literals,
             ),
@@ -1320,6 +1593,12 @@ def build_replay_fixture_pair(
                 "generated ranking page does not retain every source ranking row "
                 f"(expected {len(retained_rows)}, got {len(generated_rows)})"
             )
+        if ranking_contributors_declared(ranking_source_metadata) and any(
+            (row.title, row.author, row.role_excluded, row.role_error)
+            != (generated.title, generated.author, generated.role_excluded, generated.role_error)
+            for row, generated in zip(retained_rows, generated_rows, strict=True)
+        ):
+            raise ReplayFixtureError("generated ranking page does not parse back to the same clean rows")
         try:
             row_count_error = ranking_raw_row_count_error(ranking_source_metadata, len(generated_rows))
         except ValueError as exc:
@@ -1401,6 +1680,18 @@ def build_replay_fixture_pair(
             for raw_detail in raw_detail_pages
             if isinstance(raw_detail, Mapping) and str(raw_detail.get("detail_url", "")).strip()
         ]
+    if list_page_run_declared(selected_contract_metadata):
+        page.update(
+            _retained_list_run(
+                page,
+                evidence,
+                url,
+                selected_contract_family,
+                selected_contract_metadata,
+                verdict.detected_heading,
+                expected_sort_label,
+            )
+        )
     if retained_reference_date:
         page["reference_date"] = retained_reference_date
     page_bytes = _serialize(page)
@@ -1494,9 +1785,13 @@ def build_replay_fixture_pair(
                 title=entry["title"],
                 authors=entry["primary_authors"],
                 evidence_url=entry["evidence_url"],
+                entry_scope_selector=entry_scope_selector,
+                book_link_pattern=declared_book_link_pattern(selected_contract_metadata),
             ):
                 raise ReplayFixtureError("generated extraction entry is not grounded in the generated page")
-            verified, _reason = evidence_url_verified(page, entry["evidence_url"])
+            verified, _reason = evidence_url_verified(
+                page, entry["evidence_url"], audible_chart=selected_contract_family == "audible-chart"
+            )
             if not verified:
                 raise ReplayFixtureError("generated extraction evidence URL is not present in the generated page")
 

@@ -20,6 +20,7 @@ Both calls read source pages, query the German, French and Spanish national libr
 
 With `--apply` it may also ask the booksellers' portal todostuslibros.com within its weekly ceiling; a preview asks it nothing.
 An unconfirmed proposal is never stored as the original; the procedure is in `docs/operator/pre-collection.md`.
+The same model call renders the title in English for a book from non-English lists that has no English title (#1252), stored fill-only as a machine translation; a book whose original is already settled is asked for that alone, and its original edition is not changed.
 
 ## Booksellers' portal first load (Issue #1140)
 
@@ -46,7 +47,7 @@ A doubtful match is never stored as the work's age; the procedure is in `docs/op
 
 When the weekly config sets `russian_edition_completion: true`, `./scripts/run-weekly` looks for Russian editions of every undecided book itself, after work-age completion, so a weekly run needs no separate step; absent or false, it never does.
 When the operator or the editor asks to look for Russian editions of books already collected, use `./scripts/complete-russian-editions` to preview and `./scripts/complete-russian-editions --apply` to write, then rerender the review.
-Both calls query LiveLib, Wikidata, the Russian State Library and LitRes and call Codex, so in Codex the single tool-level sandbox-permission request is attached to each full `./scripts/complete-russian-editions` invocation, with this Russian rationale:
+Both calls query LiveLib, Wikidata, the Russian State Library and LitRes and call the description model (author spellings, same-work matching), so in Codex the single tool-level sandbox-permission request is attached to each full `./scripts/complete-russian-editions` invocation, with this Russian rationale:
 
 «Для поиска русских изданий нужен сетевой доступ. Разрешить запуск?»
 

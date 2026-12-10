@@ -14,6 +14,7 @@ from autoscout.__main__ import main as cli_main
 from autoscout.git_envelope import LOG_RESIDUE_DIR
 from autoscout.git_envelope import PROGRESS_SNAPSHOT_FILE
 from autoscout.git_envelope import GitRepositoryAdapter
+from autoscout.isbn_completion import ProductionIsbnCompletionStage
 from autoscout.mvp_run_evidence import inspect
 from autoscout.mvp_run_evidence import operation_id
 from autoscout.operator_notice import SECOND_ATTEMPT_JOURNAL
@@ -35,6 +36,7 @@ from autoscout.weekly_workflow import WeeklyWorkflowResult
 from autoscout.weekly_workflow import WorkflowOutcome
 from autoscout.weekly_workflow import _FixedClockAdapter
 from autoscout.weekly_workflow import run_weekly_workflow
+from autoscout.work_age import ProductionWorkAgeCompletionStage
 from tests.test_issue_880_parallel_kirkus import _offline_other_capture  # noqa: F401  (autouse fixture)
 from tests.test_issue_1057_nightly_run import _fixture_run
 from tests.test_issue_1057_nightly_run import _git
@@ -241,9 +243,21 @@ def test_a_first_attempt_still_runs_on_a_date_that_already_completed(tmp_path):
 # ── The command and the morning report ─────────────────────────────────────
 
 
+class _UnreachableNetwork:
+    """A page getter on a machine without network: every page answers ``None``, as a failed fetch does."""
+
+    def get(self, url, *, timeout=None):
+        return None
+
+
 def _command(monkeypatch, adapters, config, output_dir, *, second_attempt):
     import autoscout.cli.weekly as cli
 
+    # The command binds the live ISBN and work-age stages to adapters that
+    # carry none; give it the same stages over an unreachable network, so
+    # no test here waits on, or depends on, a real lookup.
+    adapters.isbn_completion = adapters.isbn_completion or ProductionIsbnCompletionStage(_UnreachableNetwork)
+    adapters.work_age_completion = adapters.work_age_completion or ProductionWorkAgeCompletionStage(_UnreachableNetwork)
     monkeypatch.setattr(weekly_workflow, "weekly_adapters", lambda *args, **kwargs: adapters)
     transport = _Transport()
     code = cli._run_weekly_command(
@@ -677,7 +691,7 @@ def _run_wrapper(tmp_path: Path, job: list[str], hhmm: str) -> list[str]:
     return calls.read_text(encoding="utf-8").splitlines()
 
 
-@pytest.mark.parametrize("hhmm", ["0430", "0515", "1300"])
+@pytest.mark.parametrize("hhmm", ["0300", "0515", "1300"])
 def test_the_wrapper_marks_the_retry_in_the_environment_of_run_weekly_alone(tmp_path, hhmm):
     assert _run_wrapper(tmp_path, ["retry"], hhmm) == [
         "run-weekly [--scheduled] second_attempt=1",
@@ -685,13 +699,13 @@ def test_the_wrapper_marks_the_retry_in_the_environment_of_run_weekly_alone(tmp_
     ]
 
 
-@pytest.mark.parametrize("hhmm", ["0000", "0100", "0429"])
+@pytest.mark.parametrize("hhmm", ["0000", "0100", "0259"])
 def test_the_wrapper_skips_a_retry_started_before_its_time_as_an_earlier_nights(tmp_path, hhmm):
     assert _run_wrapper(tmp_path, ["retry"], hhmm) == []
 
 
 def test_the_wrapper_runs_the_first_attempt_unmarked_at_any_time(tmp_path):
-    assert _run_wrapper(tmp_path, [], "0100") == [
+    assert _run_wrapper(tmp_path, [], "0000") == [
         "run-weekly [--scheduled] second_attempt=unset",
         "doctor [] second_attempt=unset",
     ]
