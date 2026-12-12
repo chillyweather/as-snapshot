@@ -59,7 +59,7 @@ The second award adds a reference the editor can check. The bestseller chart add
 
 This public snapshot includes the offline example above, the [architecture](docs/architecture.md), [decision records](docs/adr/) and selected tests. It omits the editor’s data, live source configuration, publisher integrations and some fixtures. The full command-line workflow and test suite depend on those files and cannot run from this checkout.
 
-In the private project, CI runs offline tests and compares the output of two fixture runs byte for byte. On December 12, 2026, pytest collected **16,664 tests** in the full project. I documented the design in **29 architecture decision records**.
+In the private project, `./scripts/check` runs offline tests and compares the output of two fixture runs byte for byte. On December 12, 2026, pytest collected **16,665 tests** in the full project. I documented the design in **29 architecture decision records**.
 
 ## License
 
