@@ -1,6 +1,6 @@
 # About this repository
 
-This is a public snapshot of AutoScout, a private tool in weekly production use with a real book editor. It is regenerated automatically from the private repository on every change to `main`.
+This snapshot is generated from the private AutoScout repository when a maintainer publishes an update. The scan runs nightly and the editor reviews the list weekly.
 
 Source commit: `2529391dbf5ad8146421018d66032ed8a97fbea3`
 

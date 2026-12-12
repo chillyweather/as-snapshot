@@ -2,146 +2,64 @@
 
 # AutoScout
 
+I built AutoScout with an acquisitions editor who scouts foreign nonfiction. Every night it checks **40 sources in 10 languages**. Each week she reviews one ranked shortlist, with links to the evidence behind each book.
 
-AutoScout finds foreign adult nonfiction books that may be worth acquiring for a Russian trade publisher, and hands an editor one short list a week with the evidence for every entry.
+**44 of her 209 foreign rights requests** were for books she first saw in AutoScout, based on a comparison of scouting reports and publisher records from July to December 5, 2026. I matched titles and dates, so the attribution is an estimate. The records don’t tell us how many requests led to deals.
 
-An acquiring editor has to watch award lists, bestseller charts, curated media lists, reader-interest rankings, audiobook charts, and rights announcements across many countries and languages.
-Most of what appears there is irrelevant: fiction, children's books, titles already published in Russian, or books that cannot be published in that market at all.
-The scanning is the expensive part, and it is the part that repeats every week.
+[Case study](https://dmdz.dev/work/autoscout/) · [Interactive architecture](https://chillyweather.github.io/autoscout-structure-graph/) · [Ranking evaluation](https://blog.dmdz.dev/posts/autoscout-scoring/)
 
-AutoScout does the scanning.
-It collects public signals from configured sources, merges the same book across markets, checks whether a Russian edition already exists, screens for content that is unpublishable in the target market, and produces a ranked, reviewable list.
-The editor decides.
-Every decision is recorded and changes what the next run shows.
+## Which books should she see first?
 
-It is in weekly production use with a real editor.
+The editor used to read nearly the entire list to find the few titles she wanted. I built a scoring rubric around her preferences and kept the new scores hidden for **14 production runs**. That let me compare two orderings of the same books against her decisions without changing what she saw.
 
-## Quick start
+| Measure | Previous order | New order |
+| --- | ---: | ---: |
+| Share of the editor’s picks in the first 40% of the list | 63% | **85%** |
+| Within-run AUC | 0.61 | **0.75** |
 
-Python 3.12 or later, from a clean checkout:
+The new order puts more of her picks near the top. She can still review every candidate and makes every acquisition decision. The evaluation covers one editor’s preferences.
 
-```bash
-pip install -e ".[dev]"
+[Scoring code](autoscout/editorial_fit_shadow.py) · [Benchmark](autoscout/ranking_benchmark.py) · [Tests for the comparison](tests/test_issue_1104_ranking_benchmark.py)
 
-# a full deterministic weekly run against fixtures, no network
-python -m autoscout run-mvp --config configs/weekly-mvp-fixture.json --output-dir tmp/demo
+## Try one decision rule offline
 
-# the editor-facing result, one row per book
-head -3 tmp/demo/editor-facing.csv
-```
+Suppose a book appears on two award lists and then on a bestseller chart. How much independent evidence does it have? AutoScout keeps all three mentions but counts each source family once.
 
-The fixture run is offline and deterministic.
-It exercises source collection, duplicate merging, signal aggregation, Russian-edition checks, visible-risk labelling, editor history, suppression, priority labelling, and the CSV contract, with no live network access.
-
-## How it works
-
-```mermaid
-flowchart LR
-    A[Configured<br/>sources] --> B[Source<br/>Mentions]
-    B --> C[Scouting<br/>Candidates]
-    C --> D[Screening<br/>and ranking]
-    D --> E[Weekly<br/>Report Rows]
-    E --> F[Editor<br/>review]
-    F -.decisions.-> G[(Candidate<br/>History)]
-    G -.-> C
-```
-
-Six source families can surface a book: awards, bestseller and ranking charts, media and curated lists, reader-interest lists, audiobook rankings, and rights or deal mentions.
-General web search cannot: a book enters only when an independent public signal put it there.
-
-Multiple links from one source family count as one Independent Signal.
-Several families count as several.
-That distinction is what separates a genuinely corroborated book from one that is merely linked a lot.
-
-Editor decisions persist.
-A rejected book stays hidden until something material changes, such as a new signal family, a stronger signal, or a change in Russian-edition or risk status.
-
-See [docs/architecture.md](docs/architecture.md) for the layers and design rules, and [GLOSSARY.md](GLOSSARY.md) for the domain vocabulary.
-
-## Engineering
-
-| | |
-|---|---|
-| Source | about 106,000 lines across 151 modules |
-| Tests | about 164,000 lines, 304 files, 14,600 tests, all offline |
-| Type checking | mypy across the package |
-| Decisions | 21 ADRs in [docs/adr](docs/adr) |
-
-Three things are enforced by the merge gate, `./scripts/check`, which a pre-push hook requires on every task branch and CI runs for pull requests and `main`:
-
-**Determinism.**
-The same fixture config run twice produces byte-identical artifacts.
-CI generates two independent runs and compares every artifact.
-Run it yourself:
+From the repository root, run this in a shell with Python 3.12. It uses the included [candidate scoring code](autoscout/scouting_candidates.py) and synthetic data. No installation, API keys or network access are needed.
 
 ```bash
-python -m autoscout run-mvp --config configs/weekly-mvp-fixture.json --output-dir /tmp/a
-python -m autoscout run-mvp --config configs/weekly-mvp-fixture.json --output-dir /tmp/b
-diff -r /tmp/a /tmp/b && echo "identical"
+python3 - <<'PY'
+from autoscout.scoring import add_signal_aggregation
+
+book = {"source_evidence": []}
+for family in ["award", "award", "bestseller"]:
+    book["source_evidence"].append({"source_family": family})
+    add_signal_aggregation(book)
+    print(family, book["independent_signal_count"])
+PY
 ```
 
-**A fully offline suite.**
-No test touches the network. Live collection is opt-in, per source, and off by default.
+Expected output
 
-**Lint, format, and types.**
-`ruff format --check .`, `ruff check .`, `mypy autoscout/`.
-
-```bash
-pip install -e ".[dev]"
-ruff format --check . && ruff check . && mypy autoscout/ && pytest tests/
+```text
+award 1
+award 1
+bestseller 2
 ```
 
-`./scripts/setup-venv` builds this checkout's `.venv` on a uv-managed Python of the version in `.python-version`, with a current OpenSSL (#1247).
-Run `./scripts/check` to execute the full CI gate locally, including the CLI smoke checks and fixture artifact-parity checks.
+The second award adds a reference the editor can check. The bestseller chart adds a different kind of evidence.
 
-## Commands
+## How the weekly review works
 
-```bash
-./scripts/help
-```
+1. **Collect and merge.** The [nightly scan](docs/adr/0022-the-scan-runs-every-night.md) gathers mentions from configured sources and groups records for the same book across markets. Each candidate retains its source links.
+2. **Flag uncertain matches.** A model can mistake a similar title for an existing Russian edition. Hiding that book could cost the editor an opportunity, so the [edition check](docs/adr/0024-russian-edition-finding-is-a-mark.md) shows the possible match and its evidence for her to verify.
+3. **Rank and review.** The fit score orders undecided books. The editor can inspect the evidence, request rights or pass. A title she passed on stays hidden until something material changes, such as a new source family or stronger evidence.
 
-lists every command you can run, grouped by task, with what each one touches: the network, a model, weekly state, or nothing.
-It includes the Claude Code slash commands, such as `/scout-sources` for overnight source scouting, which `./scripts/night-scout` runs in Codex.
+## What you can run here
 
-## Publishing constraints in the target market
+This public snapshot includes the offline example above, the [architecture](docs/architecture.md), [decision records](docs/adr/) and selected tests. It omits the editor’s data, live source configuration, publisher integrations and some fixtures. The full command-line workflow and test suite depend on those files and cannot run from this checkout.
 
-AutoScout serves a publisher in Russia, where several subjects cannot legally be published.
-The tool therefore screens public metadata for signals of a short list of restricted categories fixed in the configuration.
-
-Two things are deliberate about how this works.
-
-It uses public metadata only, never the book's text, and it never decides anything on its own.
-A flagged book stays on the editor's list with a comment and a lower priority label, so a person makes the call with the reason in front of them.
-The status `no visible risk` means no configured signal was found in public material.
-It is not legal clearance and the tool does not present it as such.
-Each row also says whether the screen ran and how completely, so a blank status is never mistaken for a clean one.
-
-This is a constraint of the market the tool serves, recorded here plainly rather than buried in the configuration.
-
-## Documentation
-
-| | |
-|---|---|
-| [GLOSSARY.md](GLOSSARY.md) | Domain vocabulary; the authority on every capitalised term |
-| [docs/architecture.md](docs/architecture.md) | Layers, pipeline path, design rules |
-| [docs/cli-reference.md](docs/cli-reference.md) | Every command, artifact, and data contract |
-| [docs/adr](docs/adr) | 21 architecture decision records |
-| [docs/current-weekly-operator-workflow.md](docs/current-weekly-operator-workflow.md) | Running the weekly workflow |
-| [docs/source-onboarding-runbook.md](docs/source-onboarding-runbook.md) | Adding a source |
-| [.claude/skills/scout-sources/SKILL.md](.claude/skills/scout-sources/SKILL.md) | Overnight source scouting and onboarding with `/scout-sources` or `./scripts/night-scout` |
-| [docs/state-store-cutover-runbook.md](docs/state-store-cutover-runbook.md) | Moving the run server's state to one file per book, then to SQLite (#1077) |
-| [docs/nanode-search-adapter-runbook.md](docs/nanode-search-adapter-runbook.md) | Running the grounded search adapter on the Nanode |
-| [docs/notes](docs/notes) | Historical planning notes, superseded by the ADRs |
-
-## Status
-
-Weekly production use with one editor.
-The source portfolio has 40 active sources in ten languages.
-
-An agent can scout and prepare new sources overnight on request; the operator confirms each one in the morning.
-Since 2026-11-10 the weekly scan also runs from a timer on the operator's home server, every night at 01:00 Asia/Jerusalem, with the Kirkus pass at 00:05 (since 2026-11-26; earlier 02:30 and 01:30; ADR 0021, ADR 0022); the editor can still start a run through her agent, on that server. The timer units are in `deploy/server/`, with install steps in `docs/operator/run-server.md`.
-Not built yet: automatic source-health monitoring and a schedule for night scouting.
-[PLAN.md](PLAN.md) tracks what works today against what is planned.
+In the private project, CI runs offline tests and compares the output of two fixture runs byte for byte. On December 12, 2026, pytest collected **16,664 tests** in the full project. I documented the design in **29 architecture decision records**.
 
 ## License
 
